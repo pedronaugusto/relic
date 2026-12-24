@@ -15,6 +15,7 @@ const history = @import("history.zig");
 const rebase = @import("../rebase/rebase.zig");
 const program = @import("../process.zig").program;
 const Grants = @import("../repo/grants.zig").Grants;
+const Repository = @import("../repo/repo.zig").Repository;
 
 const Pair = history.Pair;
 const who = history.who;
@@ -343,6 +344,47 @@ test "a commit a rebase drops as empty is not rewritten, so its note is not copi
     }.f);
 }
 
+/// `side`: `first` and a commit to fold into it, whose change `main` makes
+/// too with more beside it, so it is dropped as empty; then `second` and one
+/// to fold into it.
+fn emptiedChainScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try commitFile(io, repo, "x", "old\n");
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    try commitFile(io, repo, "f1", "first");
+    try commitFile(io, repo, "x", "new\n");
+    try repo.exec(io, &.{ "commit", "-q", "--amend", "-m", "fixup! first" });
+    try commitFile(io, repo, "f2", "second");
+    try repo.writeFile(io, "f2", "second, fixed");
+    try repo.exec(io, &.{ "commit", "-q", "-am", "fixup! second" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "x", "new\n");
+    try repo.exec(io, &.{ "add", "x" });
+    try commitFile(io, repo, "y", "main makes the change and more\n");
+    try repo.exec(io, &.{ "checkout", "-q", "side" });
+}
+
+test "a fixup dropped as empty ends its chain, and the next chain's commit keeps its own message, as git's" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, emptiedChainScript);
+            defer pair.deinit();
+            try pair.git.exec(io, &.{ "rebase", "--autosquash", "main" });
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .autosquash = true, .upstream_name = "main", .onto_name = "main", .grants = .none });
+            defer outcome.deinit();
+            try expect.equal(.done, outcome.result);
+            try expectSame(&pair, io);
+            const subject = try pair.ours.line(io, &.{ "log", "-1", "--format=%s" });
+            defer gpa.free(subject);
+            try std.testing.expectEqualStrings("second", subject);
+        }
+    }.f);
+}
+
 /// `side`: a commit, one to fold into it, one whose change to `f` meets
 /// `main`'s, and one more; `main` changes `f` its own way.
 fn chainScript(io: Io, repo: *testgit.Repo) anyerror!void {
@@ -420,4 +462,204 @@ test "a fixup or squash that fails and is skipped leaves the chain as git 2.56's
         }
         try expectSame(&pair, io);
     }
+}
+
+test "a rebase git runs with a strategy relic has not is given up all the same, back to where it began" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, chainScript);
+    defer pair.deinit();
+    const picks = try chainSheet(gpa, io, &pair.git, &.{.{ "pick", "side~3" }});
+    defer gpa.free(picks);
+    const sheet = try std.mem.concat(gpa, u8, &.{ picks, "break\n" });
+    defer gpa.free(sheet);
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try history.gitRebaseInteractive(io, r, sheet, &.{ "-s", "ours", "main" });
+        const named = try r.readFile(io, ".git/rebase-merge/strategy");
+        defer gpa.free(named);
+        try std.testing.expectEqualStrings("ours\n", named);
+    }
+    try pair.git.exec(io, &.{ "rebase", "--abort" });
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        // Going on would replay commits with it, and is still refused.
+        try expect.failure(error.UnsupportedStrategy, rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none }));
+        try expect.equal(null, try rebase.abort(gpa, io, &repo, .{ .who = who, .grants = .none }));
+        try std.testing.expect(!try rebase.inProgress(io, &repo));
+    }
+    try expectSame(&pair, io);
+}
+
+const Emptied = struct {
+    fn edit(_: *rebase.Messages, _: rebase.MessageKind, _: []const u8) ?[]const u8 {
+        return "";
+    }
+};
+
+test "a reword or a squash refused its message stands applied, and going on keeps the message it had, as git's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct { sheet: []const [2][]const u8, onto: []const u8 = "main" };
+    for ([_]Case{
+        // Replayed, then refused.
+        .{ .sheet = &.{ .{ "reword", "side~3" }, .{ "pick", "side~2" } } },
+        // Reused as it is, then refused.
+        .{ .sheet = &.{ .{ "reword", "side~3" }, .{ "pick", "side~2" } }, .onto = "side~4" },
+        // The last of a chain, and one before the next commit.
+        .{ .sheet = &.{ .{ "pick", "side~3" }, .{ "squash", "side~2" } } },
+        .{ .sheet = &.{ .{ "pick", "side~3" }, .{ "squash", "side~2" }, .{ "pick", "side" } } },
+    }) |case| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, chainScript);
+        defer pair.deinit();
+        const sheet = try chainSheet(gpa, io, &pair.git, case.sheet);
+        defer gpa.free(sheet);
+        errdefer std.debug.print("onto {s}, sheet:\n{s}", .{ case.onto, sheet });
+        try pair.git.writeFile(io, ".git/relic-message", "");
+        const editor = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "copy-file .git/relic-message");
+        defer gpa.free(editor);
+        try pair.env.put("GIT_EDITOR", editor);
+        try history.gitRebaseInteractive(io, &pair.git, sheet, &.{case.onto});
+        var messages: rebase.Messages = .{ .vtable = &.{ .edit = Emptied.edit } };
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            try expect.failure(error.EmptyMessage, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, case.onto), .{ .who = who, .onto_name = case.onto, .todo = sheet, .messages = &messages, .grants = .none }));
+        }
+        try expectSame(&pair, io);
+        const untouched = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "silent");
+        defer gpa.free(untouched);
+        try pair.env.put("GIT_EDITOR", untouched);
+        try pair.git.exec(io, &.{ "rebase", "--continue" });
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var outcome = try rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        }
+        try expectSame(&pair, io);
+    }
+}
+
+test "a command with a line break in it is refused before anything is written, as git refuses it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, settingsScript);
+    defer pair.deinit();
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const main = try history.oidOf(gpa, io, &pair.ours, "main");
+    // Changes an autostash would put aside.
+    try pair.ours.writeFile(io, "a", "changed");
+    for ([_][]const u8{ "true\ntrue", "", " \t" }) |command| {
+        const options: rebase.Options = .{ .who = who, .exec = &.{ "true", command }, .autostash = true, .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .none } };
+        try expect.failure(error.InvalidExecCommand, rebase.start(gpa, io, &repo, main, options));
+        try expect.failure(error.InvalidExecCommand, rebase.plan(gpa, io, &repo, main, options));
+        try std.testing.expect(!try rebase.inProgress(io, &repo));
+        const kept = try pair.ours.readFile(io, "a");
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("changed", kept);
+        try history.gitMayFail(io, &pair.git, &.{ "rebase", "--exec", command, "main" });
+        try expect.failure(error.FileNotFound, pair.git.dir.access(io, ".git/rebase-merge", .{}));
+    }
+}
+
+test "what rebase.instructionFormat puts on lines of its own are lines of the sheet, as git's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |merges| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, settingsScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.setConfig(io, "rebase.instructionFormat", "%s%nexec echo ran >> .git/exec-log");
+        }
+        try pair.git.exec(io, if (merges) &.{ "rebase", "--rebase-merges", "main" } else &.{ "rebase", "main" });
+        const main = try history.oidOf(gpa, io, &pair.ours, "main");
+        const options: rebase.Options = .{
+            .who = who,
+            .onto_name = "main",
+            .rebase_merges = if (merges) .no_rebase_cousins else null,
+            .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .none },
+        };
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        // A program of the format's is one the caller has to grant.
+        var ungranted = options;
+        ungranted.grants = .none;
+        try expect.failure(error.ExecNotPermitted, rebase.start(gpa, io, &repo, main, ungranted));
+        try std.testing.expect(!try rebase.inProgress(io, &repo));
+        {
+            var outcome = try rebase.start(gpa, io, &repo, main, options);
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+        }
+        try expectSame(&pair, io);
+        const theirs = try pair.git.readFile(io, ".git/exec-log");
+        defer gpa.free(theirs);
+        const ours = try pair.ours.readFile(io, ".git/exec-log");
+        defer gpa.free(ours);
+        try std.testing.expectEqualStrings(theirs, ours);
+    }
+
+    // A line that is no instruction ends it: git dies on its own sheet.
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, settingsScript);
+    defer pair.deinit();
+    try pair.ours.setConfig(io, "rebase.instructionFormat", "%s%nnot an instruction");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    try expect.failure(error.InvalidTodoLine, rebase.start(gpa, io, &repo, try history.oidOf(gpa, io, &pair.ours, "main"), .{ .who = who, .grants = .none }));
+    try std.testing.expect(!try rebase.inProgress(io, &repo));
+}
+
+test "a branch another worktree has checked out, or is rebasing, is not rebased from here, as git refuses it" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, settingsScript);
+            defer pair.deinit();
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "worktree", "add", "-q", "wt", "part" });
+            const main = try history.oidOf(gpa, io, &pair.ours, "main");
+            const part = try history.oidOf(gpa, io, &pair.ours, "part");
+            var options: rebase.Options = .{ .who = who, .onto_name = "main", .branch = "part", .grants = .none };
+            for ([_]bool{ false, true }) |rebasing| {
+                // Its `HEAD` is then detached, and only its state names it.
+                if (rebasing) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+                    try history.gitMayFail(io, r, &.{ "-C", "wt", "rebase", "--exec", "false", "main" });
+                };
+                for ([_]?rebase.Backend{ null, .apply }) |backend| {
+                    options.backend = backend;
+                    pair.git.report_failures = false;
+                    try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "rebase", if (backend == null) "--merge" else "--apply", "main", "part" }));
+                    pair.git.report_failures = true;
+                    var repo = try pair.open(io);
+                    defer repo.deinit(io);
+                    try expect.failure(error.BranchCheckedOut, rebase.start(gpa, io, &repo, main, options));
+                    try std.testing.expect(!try rebase.inProgress(io, &repo));
+                }
+                try std.testing.expect(part.eql(try history.oidOf(gpa, io, &pair.ours, "part")));
+            }
+            for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "-C", "wt", "rebase", "--abort" });
+
+            // The worktree that has it rebases it.
+            options.backend = null;
+            try pair.git.exec(io, &.{ "-C", "wt", "rebase", "main", "part" });
+            const at = try pair.ours.dir.openDir(io, "wt", .{});
+            defer at.close(io);
+            var repo = try Repository.open(gpa, io, at, .{});
+            defer repo.deinit(io);
+            var outcome = try rebase.start(gpa, io, &repo, main, options);
+            defer outcome.deinit();
+            try expect.equal(rebase.Outcome.Result.done, outcome.result);
+            const theirs = try history.oidOf(gpa, io, &pair.git, "part");
+            try std.testing.expect(theirs.eql(try history.oidOf(gpa, io, &pair.ours, "part")));
+        }
+    }.f);
 }

@@ -153,7 +153,15 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: 
     try ex.run();
 }
 
-const Named = struct { name: []const u8, oid: Oid, type: object.Type };
+const Named = struct {
+    name: []const u8,
+    oid: Oid,
+    type: object.Type,
+
+    fn order(name: []const u8, r: Named) std.math.Order {
+        return std.mem.order(u8, name, r.name);
+    }
+};
 
 const Exporter = struct {
     gpa: Allocator,
@@ -269,7 +277,7 @@ const Exporter = struct {
         // `string_list_sort_u`: by name, one of each.
         try sorting.stable(Named, ex.gpa, ex.extra_refs.items, {}, struct {
             fn lessThan(_: void, a: Named, b: Named) bool {
-                return std.mem.order(u8, a.name, b.name) == .lt;
+                return Named.order(a.name, b) == .lt;
             }
         }.lessThan);
         var kept: usize = 0;
@@ -373,16 +381,15 @@ const Exporter = struct {
         }
 
         const refname = ex.sources.get(oid) orelse "";
-        for (ex.extra_refs.items, 0..) |r, i| if (std.mem.eql(u8, r.name, refname)) {
-            _ = ex.extra_refs.orderedRemove(i);
-            break;
-        };
+        // `collectTips` left them by name.
+        if (std.sort.binarySearch(Named, ex.extra_refs.items, refname, Named.order)) |i| _ = ex.extra_refs.orderedRemove(i);
         const mark = try ex.markNext(oid, .commit);
-        var reencoded: ?[]const u8 = null;
+        var reencoded: ?[]u8 = null;
+        defer if (reencoded) |utf8| ex.gpa.free(utf8);
         if (encoding) |e| switch (ex.options.reencode) {
             .abort => return error.EncodedCommit,
             .no => {},
-            .yes => reencoded = try text_encoding.reencode(ex.arena(), message, "UTF-8", e),
+            .yes => reencoded = try text_encoding.reencode(ex.gpa, message, "UTF-8", e),
         };
         if (parents.len == 0) try ex.w.print("reset {s}\n", .{refname});
         try ex.w.print("commit {s}\nmark :{d}\n", .{ refname, mark });

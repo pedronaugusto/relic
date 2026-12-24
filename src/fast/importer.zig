@@ -200,8 +200,9 @@ pub const Options = struct {
     import_marks_if_exists: bool = false,
     /// `--export-marks`: where the marks are written at the end.
     export_marks: ?[]const u8 = null,
-    /// `--relative-marks`: marks files named relative to
-    /// `.git/info/fast-import` rather than to `cwd`.
+    /// `--relative-marks`: these marks files are named relative to
+    /// `.git/info/fast-import` rather than to `cwd`. Those a stream names go
+    /// by its own `feature relative-marks`.
     relative_marks: bool = false,
     /// What marks file paths are relative to, for both the options and the
     /// stream's features; `null` is the process's working directory.
@@ -427,12 +428,12 @@ const Importer = struct {
     signed_tags: SignMode, // an option, from the command line or a feature line
     force: bool,
     require_done: bool,
-    relative_marks: bool,
-    import_marks: ?[]const u8,
-    import_marks_if_exists: bool,
+    relative_marks: bool = false,
+    import_marks: ?MarksFile = null,
+    import_marks_if_exists: bool = false,
     import_marks_from_stream: bool = false,
     import_marks_done: bool = false,
-    export_marks: ?[]const u8,
+    export_marks: ?MarksFile = null,
     ignore_case: bool,
     quote_path: bool,
     empty_tree: Oid,
@@ -458,10 +459,6 @@ const Importer = struct {
             .signed_tags = options.signed_tags orelse .verbatim,
             .force = options.force,
             .require_done = options.require_done,
-            .relative_marks = options.relative_marks,
-            .import_marks = options.import_marks,
-            .import_marks_if_exists = options.import_marks_if_exists,
-            .export_marks = options.export_marks,
             .ignore_case = try config.getBool("core.ignorecase", false),
             .quote_path = try config.getBool("core.quotepath", true),
             .empty_tree = kind.emptyTree(),
@@ -609,30 +606,38 @@ const Importer = struct {
         if (o.signed_tags) |m| imp.signed_tags = m;
         if (o.force) imp.force = true;
         if (o.require_done) imp.require_done = true;
-        if (o.export_marks) |p| imp.export_marks = try imp.marksPath(p);
+        if (o.relative_marks) imp.relative_marks = true;
+        if (o.export_marks) |p| imp.export_marks = try imp.marksFile(p);
         if (o.import_marks) |p| {
-            imp.import_marks = try imp.marksPath(p);
+            imp.import_marks = try imp.marksFile(p);
             imp.import_marks_if_exists = o.import_marks_if_exists;
         }
         imp.seen_data_command = true;
         if (imp.import_marks != null) try imp.readMarks();
     }
 
-    fn marksPath(imp: *Importer, path: []const u8) Error![]const u8 {
-        if (!imp.relative_marks or std.Io.Dir.path.isAbsolute(path)) return imp.arena().dupe(u8, path);
-        return imp.arena().print("info/fast-import/{s}", .{path});
-    }
+    /// A marks file: its path, from the repository where the name was given
+    /// under `relative-marks`, else from the working directory.
+    const MarksFile = struct {
+        path: []const u8,
+        in_repository: bool,
 
-    /// Whether a marks path is relative to the repository rather than to
-    /// the working directory.
-    fn marksInRepository(imp: *Importer, path: []const u8) bool {
-        return std.mem.startsWith(u8, path, "info/fast-import/") and imp.relative_marks;
+        fn directory(f: MarksFile, imp: *const Importer) Io.Dir {
+            if (f.in_repository) return imp.repo.commonDirectory();
+            return if (imp.options.cwd) |cwd| cwd.get() else Io.Dir.cwd();
+        }
+    };
+
+    /// git's `make_fast_import_path`: what `name` names, by the setting in
+    /// force where it is given.
+    fn marksFile(imp: *Importer, name: []const u8) Error!MarksFile {
+        if (!imp.relative_marks or std.Io.Dir.path.isAbsolute(name)) return .{ .path = try imp.arena().dupe(u8, name), .in_repository = false };
+        return .{ .path = try imp.arena().print("info/fast-import/{s}", .{name}), .in_repository = true };
     }
 
     fn readMarks(imp: *Importer) Error!void {
-        const path = imp.import_marks.?;
-        const dir = if (imp.marksInRepository(path)) imp.repo.commonDirectory() else if (imp.options.cwd) |cwd| cwd.get() else Io.Dir.cwd();
-        const bytes = fast_input.file(imp.io, dir, path, imp.gpa, .marks) catch |err| switch (err) {
+        const from = imp.import_marks.?;
+        const bytes = fast_input.file(imp.io, from.directory(imp), from.path, imp.gpa, .marks) catch |err| switch (err) {
             error.FileNotFound => {
                 if (!imp.import_marks_if_exists) return error.FileNotFound;
                 imp.import_marks_done = true;
@@ -654,14 +659,14 @@ const Importer = struct {
     }
 
     fn dumpMarks(imp: *Importer) Error!void {
-        const path = imp.export_marks orelse return;
+        const to = imp.export_marks orelse return;
         if (imp.import_marks != null and !imp.import_marks_done) return;
         // A mark may name an object no ref does: durable first, as before a ref.
         try imp.repo.objectDatabase().syncBatch(imp.io);
-        const dir = if (imp.marksInRepository(path)) imp.repo.commonDirectory() else if (imp.options.cwd) |cwd| cwd.get() else Io.Dir.cwd();
-        if (std.Io.Dir.path.dirname(path)) |parent| try dir.createDirPath(imp.io, parent);
+        const dir = to.directory(imp);
+        if (std.Io.Dir.path.dirname(to.path)) |parent| try dir.createDirPath(imp.io, parent);
         var buffer: [4096]u8 = undefined;
-        var lock = try fs.LockFile.open(imp.gpa, imp.io, dir, .{ .sub_path = path, .buffer = &buffer }, .{ .sync = .none });
+        var lock = try fs.LockFile.open(imp.gpa, imp.io, dir, .{ .sub_path = to.path, .buffer = &buffer }, .{ .sync = .none });
         defer lock.deinit(imp.io);
         imp.marks.write(imp.gpa, lock.writer()) catch |err| return lock.failure(err);
         try lock.commit(imp.io);
@@ -738,7 +743,7 @@ const Importer = struct {
             try imp.importMarksFeature(arg, true);
         } else if (afterPrefix(text, "export-marks=")) |arg| {
             if (!imp.options.allow_unsafe_features) return error.UnsafeFeature;
-            imp.export_marks = try imp.marksPath(arg);
+            imp.export_marks = try imp.marksFile(arg);
         } else if (std.mem.eql(u8, text, "relative-marks")) {
             imp.relative_marks = true;
         } else if (std.mem.eql(u8, text, "no-relative-marks")) {
@@ -757,7 +762,7 @@ const Importer = struct {
     fn importMarksFeature(imp: *Importer, path: []const u8, if_exists: bool) Error!void {
         if (!imp.options.allow_unsafe_features) return error.UnsafeFeature;
         if (imp.import_marks != null and imp.import_marks_from_stream) return error.DuplicateImportMarks;
-        imp.import_marks = try imp.marksPath(path);
+        imp.import_marks = try imp.marksFile(path);
         imp.import_marks_if_exists = if_exists;
         imp.import_marks_from_stream = true;
     }
@@ -1202,7 +1207,10 @@ const Importer = struct {
         var path_buf: [hash.max_hex_len * 3 / 2]u8 = undefined;
         if (try imp.removePath(&b.root, fanoutPath(hex, old_fanout.*, &path_buf), null, false)) b.num_notes -%= 1;
         if (oid.isZero()) return;
-        b.num_notes += 1;
+        // A note deleted and added again in one commit is counted out twice,
+        // as its entry stands until the tree is written: git's count wraps
+        // below nothing and back.
+        b.num_notes +%= 1;
         _ = try imp.setPath(b.root, fanoutPath(hex, fanoutFor(b.num_notes), &path_buf), oid, 0o100644, null);
     }
 
@@ -1682,12 +1690,15 @@ const Importer = struct {
         if (depth > imp.repo.objectDatabase().maxTreeDepth()) return error.TreeTooDeep;
         try imp.load(node);
         const entries = &node.entries.?;
+        // The trees below first, each entry where it was: one that cannot be
+        // written leaves every held tree in one entry alone.
+        for (entries.items) |*e| if (e.sub) |sub| {
+            e.oid = try imp.storeTreeAt(sub, depth + 1);
+        };
         var kept: usize = 0;
         for (entries.items) |e| {
             if (e.mode == 0) continue;
-            var c = e;
-            if (e.sub) |sub| c.oid = try imp.storeTreeAt(sub, depth + 1);
-            entries.items[kept] = c;
+            entries.items[kept] = e;
             kept += 1;
         }
         entries.shrinkRetainingCapacity(kept);

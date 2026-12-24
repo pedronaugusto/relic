@@ -137,7 +137,7 @@ pub fn file(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Inputs, options: O
     const start = try s.node(commit);
     const found = (try db.treeEntry(io, start.tree, path)) orelse return error.PathNotFound;
     if (!found.mode.isBlob()) return error.PathNotFound;
-    const origin = try s.origin(start, path, found.oid);
+    const origin = try s.origin(start, path, .{ .mode = found.mode, .oid = found.oid });
     const line_count = try lineCount(try s.textFor(origin));
     try origin.suspects.ensureTotalCapacity(s.gpa, line_count);
     for (0..line_count) |i| origin.suspects.appendAssumeCapacity(.{ .final = @intCast(i), .at = @intCast(i) });
@@ -291,6 +291,9 @@ const Suspect = struct { final: u32, at: u32, ignored: bool = false, unblamable:
 const Origin = struct {
     commit: Oid,
     path: []const u8,
+    /// As the entry it was found by has it: a tree may hold an entry its
+    /// own path does not lead to, one named `a/b` beside a directory `a`.
+    mode: object.Mode,
     blob: Oid,
     /// The walk's `gpa`'s, freed once every line is passed on or settled.
     suspects: std.ArrayList(Suspect) = .empty,
@@ -380,13 +383,14 @@ const Scoreboard = struct {
         try s.queue.push(s.arena, n);
     }
 
-    /// The origin for `path` in `n`, made the first time it is asked for.
-    fn origin(s: *Scoreboard, n: *Node, path: []const u8, blob: Oid) Error!*Origin {
+    /// The origin for `path` in `n`, whose tree has `entry` there, made the
+    /// first time it is asked for.
+    fn origin(s: *Scoreboard, n: *Node, path: []const u8, entry: odb_mod.TreeEntry) Error!*Origin {
         for (n.origins.items) |o| {
             if (std.mem.eql(u8, o.path, path)) return o;
         }
         const o = try s.arena.create(Origin);
-        o.* = .{ .commit = n.oid, .path = try s.arena.dupe(u8, path), .blob = blob };
+        o.* = .{ .commit = n.oid, .path = try s.arena.dupe(u8, path), .mode = entry.mode, .blob = entry.oid };
         try n.origins.append(s.arena, o);
         return o;
     }
@@ -403,7 +407,7 @@ const Scoreboard = struct {
             const tc = s.options.textconv orelse break :convert null;
             const a = s.scratch.allocator();
             const drivers = s.options.drivers;
-            const driver = try drivers.of(a, s.io, .{ .path = o.path, .mode = try s.modeAt(o) });
+            const driver = try drivers.of(a, s.io, .{ .path = o.path, .mode = o.mode });
             const conversion = (try driver.conversion(drivers.config)) orelse break :convert null;
             const written = try tc.convert(a, s.io, .{ .conversion = conversion, .path = o.path, .blob = o.blob, .bytes = found.bytes });
             break :convert try owner.dupe(u8, written);
@@ -481,14 +485,9 @@ const Scoreboard = struct {
     /// it is a file of the same kind there.
     fn samePath(s: *Scoreboard, parent: *Node, o: *const Origin) Error!?*Origin {
         const entry = (try s.db.treeEntry(s.io, parent.tree, o.path)) orelse return null;
-        if (!sameKind(entry.mode, try s.modeAt(o))) return null;
-        const found = try s.origin(parent, o.path, entry.oid);
+        if (!sameKind(entry.mode, o.mode)) return null;
+        const found = try s.origin(parent, o.path, .{ .mode = entry.mode, .oid = entry.oid });
         return found;
-    }
-
-    fn modeAt(s: *Scoreboard, o: *const Origin) Error!object.Mode {
-        const n = s.nodes.get(o.commit.bytes).?;
-        return (try s.db.treeEntry(s.io, n.tree, o.path)).?.mode;
     }
 
     /// git's `find_rename`: the file this one was renamed from, among the
@@ -526,7 +525,7 @@ const Scoreboard = struct {
         const wanted = target orelse return null;
         _ = try rename.detect(a, s.io, s.db, &queue, .{ .drivers = s.options.drivers });
         if (!wanted.renamed) return null;
-        const found = try s.origin(parent, wanted.one.path, wanted.one.oid);
+        const found = try s.origin(parent, wanted.one.path, .{ .mode = .canonical(wanted.one.mode), .oid = wanted.one.oid });
         return found;
     }
 

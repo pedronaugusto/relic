@@ -3882,12 +3882,12 @@ pub const Written = struct {
 
 /// Write one tree entry into the working tree the way `checkout` writes it:
 /// a file through `conv` -- `ident`, line endings and the smudge filter or
-/// relic's own LFS, as the attributes say -- with the executable bit set
-/// where the platform has one, a symlink made or written as a file
-/// holding its target, a gitlink's submodule moved by `rules.submodules` or
-/// else made as an empty directory. Whatever is at
-/// `path` is replaced; the directories above it are made. `conv` must not
-/// be one that may hand a file over late.
+/// relic's own LFS, as the attributes say, those of the directories above
+/// `path` read here -- with the executable bit set where the platform has
+/// one, a symlink made or written as a file holding its target, a gitlink's
+/// submodule moved by `rules.submodules` or else made as an empty
+/// directory. Whatever is at `path` is replaced; the directories above it
+/// are made. `conv` must not be one that may hand a file over late.
 pub const WriteEntryOptions = struct { db: *Odb, conv: *convert.Session, path: []const u8, mode: object.Mode, oid: Oid, rules: Rules };
 pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions) Self.Error!Written {
     const db = options.db;
@@ -3914,7 +3914,10 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
             var scratch: std.heap.ArenaAllocator = .init(gpa);
             defer scratch.deinit();
             const a = scratch.allocator();
-            const applied: attributes.Attributes = if (rules.attrs) |attrs| try attrs.lookup(a, path, .file) else .{ .items = &.{} };
+            const applied: attributes.Attributes = if (rules.attrs) |attrs| blk: {
+                try attrs.enter(io, wt, path);
+                break :blk try attrs.lookup(a, path, .file);
+            } else .{ .items = &.{} };
             const executable = mode == .exec;
             var blob = try FileBlob.open(gpa, io, db, conv, path, oid, applied);
             defer blob.deinit(gpa, io, db);
@@ -3926,6 +3929,7 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
                 .filtered => |bytes| try writeFile(io, wt, checked, .{ .bytes = bytes }, executable),
                 .streamed => |*streamed| try writeFile(io, wt, checked, .{ .stream = streamed }, executable),
             }
+            if (rules.attrs) |attrs| attrs.written(path);
         },
         .tree => return error.UnsupportedEntry,
     }
@@ -4576,12 +4580,12 @@ fn foundDiffers(
     defer if (!entered) attrs.leave();
     const applied = try attrs.lookup(a, entry.path, .file);
     if (try streamsIn(rules.big_file_bytes, found, .{ .session = &conv, .path = entry.path, .applied = applied })) return !try namedAs(io, wt, path, entry);
-    const bytes = input.file(io, wt, path.bytes, a, .blob) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => return true,
+    const converted = conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = applied }, .{ .storing = .hash_only }) catch |err| switch (err) {
+        // One that cannot be read is not what the entry says.
+        error.FileNotFound, error.NotDir, error.IsDir, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied, error.FileBusy, error.InputOutput, error.StreamTooLong => return true,
+        else => |e| return e,
     };
-    const content = (try conv.toGit(a, .{ .path = entry.path, .bytes = bytes, .applied = applied }, .{ .storing = .hash_only })).bytes;
+    const content = converted.bytes;
     return !hash.Hasher.object(index.kind, "blob", content).eql(entry.oid);
 }
 
@@ -4891,8 +4895,10 @@ const SparseUpdate = struct {
         } else null;
         const conversion: ?Conversion = if (applied) |each| .{ .session = conv, .path = entry.path, .applied = each } else null;
         if (try streamsIn(rules.big_file_bytes, found, conversion)) return !(try hashFile(io, wt, kind, path)).eql(entry.oid);
-        const raw = try fs.readFileSized(a, io, wt, path.bytes, .{ .size = found.size, .max_bytes = 1 << 31 });
-        const content = if (applied) |each| (try conv.toGit(a, .{ .path = entry.path, .bytes = raw, .applied = each }, .{ .storing = .hash_only })).bytes else raw;
+        const content = if (applied) |each|
+            (try conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = each }, .{ .storing = .hash_only })).bytes
+        else
+            try fs.readFileSized(a, io, wt, path.bytes, .{ .size = found.size, .max_bytes = 1 << 31 });
         return !hash.Hasher.object(kind, "blob", content).eql(entry.oid);
     }
 

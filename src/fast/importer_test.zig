@@ -308,6 +308,58 @@ test "an incremental import reads the marks, continues a branch from itself, and
     try expect.equal(@as(usize, 0), forced.rejected.len);
 }
 
+test "each marks file is where the setting in force at its name puts it, as git's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const body = "blob\nmark :1\ndata 2\nx\n";
+    const relative = "feature relative-marks\n";
+    const plain = "feature no-relative-marks\n";
+    const out = "feature export-marks=out\n";
+    // Where git leaves the marks, and nowhere else.
+    const inside = ".git/info/fast-import/out";
+    const cases = [_]struct { []const u8, []const []const u8, fast_import.Options, []const u8 }{
+        .{ relative ++ out ++ plain ++ body, &.{}, .{ .hooks = null, .who = who }, inside },
+        .{ out ++ relative ++ body, &.{}, .{ .hooks = null, .who = who }, "out" },
+        .{ relative ++ body, &.{"--export-marks=out"}, .{ .hooks = null, .who = who, .export_marks = "out" }, inside },
+        .{ plain ++ body, &.{ "--relative-marks", "--export-marks=out" }, .{ .hooks = null, .who = who, .relative_marks = true, .export_marks = "out" }, inside },
+        .{ out ++ body, &.{"--relative-marks"}, .{ .hooks = null, .who = who, .relative_marks = true }, "out" },
+    };
+    for (cases) |case| {
+        var pair: Pair = try .init(gpa, io);
+        defer pair.deinit();
+        var args: std.ArrayList([]const u8) = .empty;
+        defer args.deinit(gpa);
+        try args.append(gpa, "--allow-unsafe-features");
+        try args.appendSlice(gpa, case[1]);
+        var options = case[2];
+        options.allow_unsafe_features = true;
+        var report = try pair.import(gpa, io, case[0], args.items, options);
+        report.deinit();
+        const want = try pair.theirs.readFile(io, case[3]);
+        defer gpa.free(want);
+        const got = try pair.mine.readFile(io, case[3]);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(want, got);
+        const other = if (std.mem.eql(u8, case[3], "out")) inside else "out";
+        try expect.failure(error.FileNotFound, pair.mine.dir.access(io, other, .{}));
+    }
+
+    // A file to read, named while the setting is on.
+    var pair: Pair = try .init(gpa, io);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.theirs, &pair.mine }) |r| {
+        const blob = try r.runInput(io, &.{ "hash-object", "-w", "--stdin" }, "x\n");
+        defer gpa.free(blob);
+        const marks = try gpa.print(":7 {s}", .{blob});
+        defer gpa.free(marks);
+        try r.dir.createDirPath(io, ".git/info/fast-import");
+        try r.writeFile(io, ".git/info/fast-import/in", marks);
+    }
+    const reads = relative ++ "feature import-marks=in\n" ++ plain ++ "commit refs/heads/main\ncommitter A <a> 1 +0000\ndata 0\nM 100644 :7 f\n\n";
+    var report = try pair.import(gpa, io, reads, &.{"--allow-unsafe-features"}, .{ .hooks = null, .who = who, .allow_unsafe_features = true });
+    report.deinit();
+}
+
 test "a notes ref changes its fanout as git's does, both ways" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -330,6 +382,31 @@ test "a notes ref changes its fanout as git's does, both ways" {
     const notes = try pair.mine.run(io, &.{ "ls-tree", "-r", "--name-only", "refs/notes/commits~1" });
     defer gpa.free(notes);
     try std.testing.expect(std.mem.findScalar(u8, notes, '/') != null);
+}
+
+test "a note deleted and added again in one commit is the note git leaves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const zero = "0000000000000000000000000000000000000000";
+    const begin = "commit refs/notes/commits\ncommitter N <n@example.com> 1700009000 +0000\ndata 0\n";
+    const one = "N inline :1\ndata 4\none\n";
+    const two = "N inline :1\ndata 4\ntwo\n";
+    const gone = "N " ++ zero ++ " :1\n";
+    for ([_][]const u8{
+        begin ++ one ++ gone ++ two ++ "\n",
+        begin ++ one ++ "\n" ++ begin ++ gone ++ two ++ "\n",
+        begin ++ one ++ gone ++ gone ++ "\n" ++ begin ++ two ++ "\n",
+    }) |notes| {
+        var pair: Pair = try .init(gpa, io);
+        defer pair.deinit();
+        const stream = try std.mem.concat(gpa, u8, &.{ "commit refs/heads/main\nmark :1\ncommitter C <c@example.com> 1700000000 +0000\ndata 0\n\n", notes });
+        defer gpa.free(stream);
+        var report = try pair.import(gpa, io, stream, &.{}, .{ .hooks = null, .who = who });
+        report.deinit();
+        const left = try pair.mine.run(io, &.{ "notes", "show", "main" });
+        defer gpa.free(left);
+        try std.testing.expectEqualStrings("two\n", left);
+    }
 }
 
 test "rfc2822 dates, signatures kept or dropped, and signed tags as the mode says" {
@@ -486,6 +563,51 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     try both.appendSlice(gpa, "b\n");
     var copy_input: Io.Reader = .fixed(both.items);
     try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &copy_input, .{ .hooks = null, .who = who }));
+}
+
+test "an import that runs out of memory anywhere lets go of each tree it holds once, an `ls` of a changed tree among them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    // What `ls` answers of is a copy: a file gone, a directory unchanged
+    // after it, and one changed after that.
+    const stream =
+        \\blob
+        \\mark :1
+        \\data 2
+        \\x
+        \\commit refs/heads/main
+        \\mark :2
+        \\committer A <a> 1 +0000
+        \\data 0
+        \\M 100644 :1 a
+        \\M 100644 :1 b/x
+        \\M 100644 :1 z/y
+        \\
+        \\commit refs/heads/main
+        \\committer A <a> 2 +0000
+        \\data 0
+        \\from :2
+        \\D a
+        \\M 100644 :1 z/f
+        \\ls ""
+        \\
+        \\
+    ;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        var input: Io.Reader = .fixed(stream);
+        if (fast_import.import(failing.allocator(), io, &repo, &input, .{ .hooks = null, .who = who, .force = true })) |imported| {
+            var report = imported;
+            report.deinit();
+            break;
+        } else |err| try expect.equal(error.OutOfMemory, err);
+    }
+    try std.testing.expect(fail_index != 0);
 }
 
 /// How many loose objects and packs `git count-objects -v` finds.

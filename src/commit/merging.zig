@@ -831,7 +831,9 @@ fn verifySignatures(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository,
         defer verdict.deinit();
         const by = verdict.signer orelse "";
         const refused: ?Error = switch (verdict.result) {
-            .good => if (!verdict.verified(signer.min_trust) or
+            // git calls both good here; only how far the key is trusted
+            // sets them apart.
+            .good, .good_untrusted => if (!verdict.verified(signer.min_trust) or
                 (check_trust and @backingInt(verdict.trust) < @backingInt(signing_mod.Trust.marginal))) error.UntrustedSignature else null,
             .bad => error.BadSignature,
             else => error.MissingSignature,

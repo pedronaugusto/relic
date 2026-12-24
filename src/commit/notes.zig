@@ -42,6 +42,7 @@ const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
+const reach = @import("../maintenance/reach.zig");
 const message = @import("../object/message.zig");
 const diff = @import("../diff/diff.zig");
 const textconv_mod = @import("../diff/textconv.zig");
@@ -656,8 +657,9 @@ pub const Notes = struct {
 
     /// `commit_notes`: when anything changed, a commit of the tree on top
     /// of the ref, and the ref moved to it with `notes: <msg>` in its log.
-    /// `null` when nothing changed. `runner`'s `reference-transaction` hook
-    /// is told of the move.
+    /// `null` when nothing changed, and `error.NotACommit` where the ref is
+    /// on a tag or another object no commit can stand on. `runner`'s
+    /// `reference-transaction` hook is told of the move.
     pub fn commit(t: *Notes, io: Io, msg: []const u8, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!?Oid {
         if (!t.dirty) return null;
         var text: std.ArrayList(u8) = .empty;
@@ -665,6 +667,7 @@ pub const Notes = struct {
         try text.appendSlice(t.gpa, msg);
         if (text.items.len != 0 and text.items[text.items.len - 1] != '\n') try text.append(t.gpa, '\n');
         const parent = try t.repo.refStore().readOid(t.gpa, io, t.ref);
+        if (parent) |p| if ((try t.repo.objectDatabase().readHeader(io, p)).type != .commit) return error.NotACommit;
         const parents: []const Oid = if (parent) |p| &.{p} else &.{};
         const result = try t.commitWith(io, parents, text.items, who);
         const log = try std.mem.concat(t.gpa, u8, &.{ "notes: ", text.items });
@@ -688,6 +691,12 @@ pub const Notes = struct {
 
     /// `prune_notes`: drop every note on an object the repository does not
     /// have. The objects pruned are returned, the caller's.
+    ///
+    /// An object counts as gone only once the packs were listed again, as
+    /// another process may have brought it, or packed it, since. In a
+    /// partial clone it is not gone while its promisor remotes are promised
+    /// to have it, whether or not they can be asked now, nor where
+    /// `Odb.lazy` is installed and one of them gives it.
     pub const PruneOptions = struct { dry_run: bool = false };
     pub fn prune(t: *Notes, gpa: Allocator, io: Io, options: Notes.PruneOptions) Self.Error![]Oid {
         const dry_run = options.dry_run;
@@ -697,15 +706,58 @@ pub const Notes = struct {
         errdefer gone.deinit(gpa);
         var i = all.len;
         // git collects them onto the front of a list.
+        const db = t.repo.objectDatabase();
         while (i > 0) {
             i -= 1;
-            if (try t.repo.objectDatabase().exists(io, all[i].object)) continue;
+            if (try db.exists(io, all[i].object)) continue;
             try gone.append(gpa, all[i].object);
         }
+        if (gone.items.len != 0) {
+            try db.refresh(io);
+            try keepMissing(db, io, &gone);
+        }
+        if (gone.items.len != 0) try t.keepUnpromised(io, &gone);
         if (!dry_run) for (gone.items) |o| {
             _ = try t.remove(io, o);
         };
         return gone.toOwnedSlice(gpa);
+    }
+
+    /// Take from `oids` what `db` holds.
+    fn keepMissing(db: *odb_mod.Odb, io: Io, oids: *std.ArrayList(Oid)) ErrorNamespace.Error!void {
+        var kept: usize = 0;
+        for (oids.items) |oid| {
+            if (try db.exists(io, oid)) continue;
+            oids.items[kept] = oid;
+            kept += 1;
+        }
+        oids.shrinkRetainingCapacity(kept);
+    }
+
+    /// Take from `oids`, none of them here, what a partial clone's promisor
+    /// remotes keep. What they promised needs no asking. What they did not
+    /// is asked for one at a time, as git asks, since a server refuses a
+    /// whole request for one object it lacks: here a refusal is the answer.
+    fn keepUnpromised(t: *Notes, io: Io, oids: *std.ArrayList(Oid)) ErrorNamespace.Error!void {
+        const db = t.repo.objectDatabase();
+        var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
+        defer arena_state.deinit();
+        const promised = (try reach.promisedObjects(t.gpa, arena_state.allocator(), io, t.repo)) orelse return;
+        var kept: usize = 0;
+        for (oids.items) |oid| {
+            if (promised.contains(oid)) continue;
+            if (db.lazy != null) {
+                if (db.fetchMissing(io, &.{oid})) |_| {
+                    if (try db.exists(io, oid)) continue;
+                } else |err| switch (err) {
+                    error.PromisorFetchFailed => {},
+                    else => |e| return e,
+                }
+            }
+            oids.items[kept] = oid;
+            kept += 1;
+        }
+        oids.shrinkRetainingCapacity(kept);
     }
 
     /// git's `combine_notes_*` into `cur`.
@@ -735,19 +787,12 @@ pub const Notes = struct {
                 var lines: std.ArrayList([]const u8) = .empty;
                 defer lines.deinit(t.gpa);
                 var held: [2]?[]u8 = .{ null, null };
-                defer for (held) |h| if (h) |b| t.gpa.free(b);
-                for ([_]Oid{ cur.*, new }, 0..) |oid, k| {
+                defer for (held) |h| if (h) |b| t.repo.objectDatabase().allocator().free(b);
+                for ([_]Oid{ cur.*, new }, &held) |oid, *slot| {
                     if (oid.isZero()) continue;
-                    const found = t.repo.objectDatabase().read(io, oid) catch |err| switch (err) {
-                        error.ObjectNotFound => return error.CombineFailed,
-                        else => |e| return e,
-                    };
-                    if (found.type != .blob) {
-                        t.repo.objectDatabase().allocator().free(found.bytes);
-                        return error.CombineFailed;
-                    }
-                    held[k] = found.bytes;
-                    var it = std.mem.splitScalar(u8, found.bytes, '\n');
+                    const bytes = (try t.readBlob(io, oid)) orelse return error.CombineFailed;
+                    slot.* = bytes;
+                    var it = std.mem.splitScalar(u8, bytes, '\n');
                     while (it.next()) |line| if (line.len != 0) try lines.append(t.gpa, line);
                 }
                 byte_order.bytes([]const u8, lines.items);
@@ -1244,7 +1289,8 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, objects: []const Oid, o
 }
 
 /// `git notes prune`: drop the notes on objects the repository does not
-/// have. The objects are returned, the caller's.
+/// have, as `Notes.prune` finds them. The objects are returned, the
+/// caller's.
 pub const PruneOptions = struct { ref: ?[]const u8 = null, who: object.Signature, dry_run: bool = false, hooks: ?*hooks_mod.Runner };
 pub fn prune(gpa: Allocator, io: Io, repo: *Repository, options: PruneOptions) Self.Error![]Oid {
     const dry_run = options.dry_run;
@@ -1493,7 +1539,8 @@ fn pairPosition(pairs: []const Pair, obj: Oid) struct { index: usize, occupied: 
 }
 
 /// `git notes merge <remote>`: merge the remote notes ref into the local
-/// one, moving the local ref unless there are conflicts.
+/// one, moving the local ref unless there are conflicts. A side that names
+/// no commit is `error.NotACommit`.
 pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, options: MergeOptions) Self.Error!MergeOutcome {
     const local_ref = try refFor(gpa, repo, options.ref);
     defer gpa.free(local_ref);
@@ -1534,26 +1581,34 @@ pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, o
         },
     };
 
+    // `lookup_commit_reference` of each side: a tag is followed to its
+    // commit, and whatever else is no notes history to merge.
+    const db = repo.objectDatabase();
+    const ours: ?Oid = if (local) |oid| (try db.peelTo(io, oid, .commit)) orelse return error.NotACommit else null;
+    const theirs: ?Oid = if (remote) |oid| (try db.peelTo(io, oid, .commit)) orelse return error.NotACommit else null;
+
     var conflicts: std.ArrayList(Oid) = .empty;
     errdefer conflicts.deinit(gpa);
     var result: Oid = undefined;
     if (local == null and remote == null) return error.BothRefsEmpty;
+    // Where one side is not there the ref takes the other's name as it is,
+    // a tag's too, as git's does.
     if (local == null) {
         result = remote.?;
     } else if (remote == null) {
         result = local.?;
     } else {
-        const bases = try rev_walk.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = local.?, .b = remote.? }, .{});
+        const bases = try rev_walk.mergeBases(gpa, io, db, .{ .a = ours.?, .b = theirs.? }, .{});
         defer gpa.free(bases);
         const base: ?Oid = if (bases.len == 0) null else bases[0];
-        if (base != null and remote.?.eql(base.?)) {
-            result = local.?;
-        } else if (base != null and local.?.eql(base.?)) {
-            result = remote.?;
+        if (base != null and theirs.?.eql(base.?)) {
+            result = ours.?;
+        } else if (base != null and ours.?.eql(base.?)) {
+            result = theirs.?;
         } else {
             const base_tree: ?Oid = if (base) |b| try repo.commitTree(io, b) else null;
-            try mergeFromDiffs(gpa, io, repo, &t, strategy, base_tree, try repo.commitTree(io, local.?), try repo.commitTree(io, remote.?), local_ref, remote_ref, &commit_msg, &conflicts);
-            result = try t.commitWith(io, &.{ local.?, remote.? }, commit_msg.items, options.who);
+            try mergeFromDiffs(gpa, io, repo, &t, strategy, base_tree, try repo.commitTree(io, ours.?), try repo.commitTree(io, theirs.?), local_ref, remote_ref, &commit_msg, &conflicts);
+            result = try t.commitWith(io, &.{ ours.?, theirs.? }, commit_msg.items, options.who);
         }
     }
     const moving: head_mod.MoveInputs = .{ .new = result, .expected = .any };
@@ -1800,6 +1855,7 @@ pub fn mergeAbort(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Self.Er
 }
 
 const testgit = @import("../testing/git.zig");
+const testremote = @import("../testing/remote.zig");
 const ref_names = @import("../names.zig").ref;
 
 const fixture_when: i64 = 1_700_000_000;
@@ -2181,6 +2237,217 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
             }
         }
     }.inFormat);
+}
+
+test "prune keeps the notes on objects another process packed since the repository was opened, and drops those on objects that are gone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 3);
+    defer t.deinit();
+    var objects: [3]Oid = undefined;
+    try t.blobs(io, &objects);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    var repo = try Repository.open(gpa, io, t.ours.dir, .{});
+    defer repo.deinit(io);
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        for (objects) |o| try r.exec(io, &.{ "notes", "add", "-m", "note", hexOf(o, &hex) });
+        // Two of them in a pack `repo` has not listed, and the last nowhere.
+        const packed_names = try gpa.print("{f}\n{f}\n", .{ objects[0], objects[1] });
+        defer gpa.free(packed_names);
+        gpa.free(try r.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, packed_names));
+        for (objects) |o| {
+            const name = hexOf(o, &hex);
+            const path = try gpa.print(".git/objects/{s}/{s}", .{ name[0..2], name[2..] });
+            defer gpa.free(path);
+            try r.dir.deleteFile(io, path);
+        }
+    }
+    const listed = try prune(gpa, io, &repo, .{ .who = fixture_who, .dry_run = true, .hooks = null });
+    defer gpa.free(listed);
+    try expect.equalSlices(Oid, &.{objects[2]}, listed);
+    try t.git.exec(io, &.{ "notes", "prune" });
+    const gone = try prune(gpa, io, &repo, .{ .who = fixture_who, .hooks = null });
+    defer gpa.free(gone);
+    try expect.equalSlices(Oid, &.{objects[2]}, gone);
+    try t.expectSameState(io, &.{"refs/notes/commits"});
+}
+
+test "prune in a partial clone keeps the notes on what its promisor remote has, and drops those on what nobody has" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 3);
+    defer t.deinit();
+    var objects: [3]Oid = undefined;
+    try t.blobs(io, &objects);
+    const promised, const unasked, const nowhere = objects;
+    var hex: [hash.max_hex_len]u8 = undefined;
+
+    // The remote has the first two.
+    var remote = try testgit.Repo.init(gpa, io, &.{});
+    defer remote.deinit();
+    for ([_][]const u8{ "uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant" }) |name| try remote.exec(io, &.{ "config", name, "true" });
+    const text = try t.git.run(io, &.{ "cat-file", "blob", hexOf(unasked, &hex) });
+    defer gpa.free(text);
+    for ([_]Oid{ promised, unasked }) |o| {
+        const bytes = try t.git.run(io, &.{ "cat-file", "blob", hexOf(o, &hex) });
+        defer gpa.free(bytes);
+        gpa.free(try remote.runInput(io, &.{ "hash-object", "-w", "--stdin" }, bytes));
+    }
+    const url = try testremote.absolutePath(gpa, io, remote.dir);
+    defer gpa.free(url);
+
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        for (objects) |o| try r.exec(io, &.{ "notes", "add", "-m", "note", hexOf(o, &hex) });
+        // A tree of the remote's pack names the first: that promises it.
+        const listing = try gpa.print("100644 blob {s}\tp\n", .{hexOf(promised, &hex)});
+        defer gpa.free(listing);
+        const tree = try r.runInput(io, &.{"mktree"}, listing);
+        defer gpa.free(tree);
+        const name = try r.runInput(io, &.{ "pack-objects", "-q", ".git/objects/pack/pack" }, tree);
+        defer gpa.free(name);
+        const mark = try gpa.print(".git/objects/pack/pack-{s}.promisor", .{std.mem.trimEnd(u8, name, "\r\n")});
+        defer gpa.free(mark);
+        try r.writeFile(io, mark, "");
+        try r.exec(io, &.{ "config", "remote.origin.promisor", "true" });
+        try r.exec(io, &.{ "config", "remote.origin.partialclonefilter", "blob:none" });
+        try r.exec(io, &.{ "config", "remote.origin.url", url });
+        for (objects) |o| {
+            const digits = hexOf(o, &hex);
+            const path = try gpa.print(".git/objects/{s}/{s}", .{ digits[0..2], digits[2..] });
+            defer gpa.free(path);
+            try r.dir.deleteFile(io, path);
+        }
+    }
+
+    // Gives the object `has`, and refuses a request for any other.
+    const Promisor = struct {
+        lazy: odb_mod.Odb.Lazy = .{ .vtable = &.{ .fetch = fetch } },
+        db: *odb_mod.Odb,
+        has: Oid,
+        bytes: []const u8,
+
+        fn fetch(lazy: *odb_mod.Odb.Lazy, i: Io, oids: []const Oid) odb_mod.Odb.Lazy.FetchError!void {
+            const p: *@This() = @fieldParentPtr("lazy", lazy);
+            for (oids) |oid| if (!oid.eql(p.has)) return error.PromisorFetchFailed;
+            _ = p.db.write(i, .blob, p.bytes) catch return error.PromisorFetchFailed;
+        }
+    };
+    var repo = try Repository.open(gpa, io, t.ours.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    // With nobody to ask, what was promised is still there to be had.
+    const unreached = try prune(gpa, io, &repo, .{ .who = fixture_who, .dry_run = true, .hooks = null });
+    defer gpa.free(unreached);
+    try expect.equal(2, unreached.len);
+    for (unreached) |oid| try std.testing.expect(!oid.eql(promised));
+
+    var promisor: Promisor = .{ .db = db, .has = unasked, .bytes = text };
+    db.lazy = &promisor.lazy;
+    defer db.lazy = null;
+    try t.git.exec(io, &.{ "notes", "prune" });
+    const gone = try prune(gpa, io, &repo, .{ .who = fixture_who, .hooks = null });
+    defer gpa.free(gone);
+    try expect.equalSlices(Oid, &.{nowhere}, gone);
+    try t.expectSameState(io, &.{"refs/notes/commits"});
+}
+
+test "a note combined line by line is freed by the allocator that read it, in a merge and in a rewrite's copy" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Neither allocator may be given what the other one made.
+    var repo_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    {
+        var repo = try Repository.create(repo_gpa.allocator(), io, tmp.dir, .{ .default_branch = "main", .bare = true });
+        defer repo.deinit(io);
+        const gpa = std.testing.allocator;
+        const db = repo.objectDatabase();
+        const old = try db.write(io, .blob, "old\n");
+        const new = try db.write(io, .blob, "new\n");
+        inline for (.{ .{ default_ref, "b\na\n" }, .{ "refs/notes/other", "c\na\n" } }) |side| {
+            for ([_]Oid{ old, new }) |o| _ = try add(gpa, io, &repo, o, .{ .hooks = null, .who = fixture_who, .ref = side[0], .contents = &.{.{ .text = side[1] }} });
+        }
+        var outcome = try merge(gpa, io, &repo, "other", .{ .hooks = null, .who = fixture_who, .strategy = .cat_sort_uniq });
+        outcome.deinit();
+        const merged = (try show(gpa, io, &repo, null, old)).?;
+        defer gpa.free(merged);
+        try std.testing.expectEqualStrings("a\nb\nc\n", merged);
+
+        _ = try add(gpa, io, &repo, new, .{ .hooks = null, .who = fixture_who, .force = true, .contents = &.{.{ .text = "z\n" }} });
+        _ = try repo.writeConfig(io, .local, &.{
+            .{ .set = .{ .name = "notes.rewriteRef", .value = default_ref } },
+            .{ .set = .{ .name = "notes.rewriteMode", .value = "cat_sort_uniq" } },
+        }, .{});
+        try copyForRewrite(gpa, io, &repo, &.{.{ .old = old, .new = new }}, .{ .command = .amend, .who = fixture_who, .hooks = null });
+        const copied = (try show(gpa, io, &repo, null, new)).?;
+        defer gpa.free(copied);
+        try std.testing.expectEqualStrings("a\nb\nc\nz\n", copied);
+    }
+    try expect.equal(0, repo_gpa.deinit());
+}
+
+test "notes merge follows a tag to its commit, and refuses a side that is none, as git notes merge does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 3);
+    defer t.deinit();
+    var objects: [3]Oid = undefined;
+    try t.blobs(io, &objects);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        try r.exec(io, &.{ "notes", "add", "-m", "one", hexOf(objects[0], &hex) });
+        try r.exec(io, &.{ "tag", "-a", "-m", "t", "v1", "refs/notes/commits" });
+        try r.exec(io, &.{ "notes", "add", "-m", "two", hexOf(objects[1], &hex) });
+        try r.exec(io, &.{ "tag", "-a", "-m", "t", "v2", "refs/notes/commits" });
+        try r.exec(io, &.{ "update-ref", "refs/notes/x", "HEAD:a" });
+    }
+    var repo = try Repository.open(gpa, io, t.ours.dir, .{});
+    defer repo.deinit(io);
+    // The ref as it stands before each merge, or none, and what is merged.
+    const Case = struct { local: ?[]const u8, remote: []const u8, merges: bool };
+    for ([_]Case{
+        .{ .local = null, .remote = "v1", .merges = true },
+        .{ .local = null, .remote = "x", .merges = false },
+        .{ .local = null, .remote = "HEAD^{tree}", .merges = false },
+        .{ .local = "v1^{commit}", .remote = "v2", .merges = true },
+        .{ .local = "v2^{commit}", .remote = "v1", .merges = true },
+        .{ .local = "v2^{commit}", .remote = "HEAD:a", .merges = false },
+        .{ .local = "v1", .remote = "v2", .merges = true },
+        .{ .local = "v1", .remote = "none", .merges = true },
+    }) |case| {
+        for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+            if (case.local) |local| try r.exec(io, &.{ "update-ref", "refs/notes/commits", local }) else try r.exec(io, &.{ "update-ref", "-d", "refs/notes/commits" });
+        }
+        const said = try gitOrFailed(io, &t.git, &.{ "notes", "merge", case.remote });
+        defer gpa.free(said);
+        try expect.equal(!case.merges, std.mem.eql(u8, said, "<failed>"));
+        if (case.merges) {
+            var outcome = try merge(gpa, io, &repo, case.remote, .{ .hooks = null, .who = fixture_who });
+            outcome.deinit();
+        } else try expect.failure(error.NotACommit, merge(gpa, io, &repo, case.remote, .{ .hooks = null, .who = fixture_who }));
+        try t.expectSame(io, &.{ "rev-parse", "--verify", "-q", "refs/notes/commits" });
+    }
+    // Two histories that parted, theirs named by a tag: the merge's parents
+    // are commits.
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        try r.exec(io, &.{ "update-ref", "refs/notes/commits", "v1^{commit}" });
+        try r.exec(io, &.{ "notes", "add", "-m", "three", hexOf(objects[2], &hex) });
+    }
+    gpa.free(try gitOrFailed(io, &t.git, &.{ "notes", "merge", "v2" }));
+    var outcome = try merge(gpa, io, &repo, "v2", .{ .hooks = null, .who = fixture_who });
+    outcome.deinit();
+    try t.expectSameState(io, &.{"refs/notes/commits"});
+
+    // No note goes on top of a tag: a commit's parents are commits.
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| try r.exec(io, &.{ "update-ref", "refs/notes/commits", "v1" });
+    const refused = try gitOrFailed(io, &t.git, &.{ "notes", "add", "-m", "three", hexOf(objects[2], &hex) });
+    defer gpa.free(refused);
+    try std.testing.expectEqualStrings("<failed>", refused);
+    try expect.failure(error.NotACommit, add(gpa, io, &repo, objects[2], .{ .hooks = null, .who = fixture_who, .contents = &.{.{ .text = "three" }} }));
+    try t.expectSame(io, &.{ "rev-parse", "refs/notes/commits" });
 }
 
 test "fuzz: any tree reads as notes or a named error, and edits keep exactly the notes a map keeps" {

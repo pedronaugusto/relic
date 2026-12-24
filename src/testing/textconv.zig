@@ -194,3 +194,52 @@ test "a textconv that fails is error.TextconvFailed, where git diff dies" {
     const tc: textconv.Textconv = .{ .programs = .{ .environ = &pair.env } };
     try expect.failure(error.TextconvFailed, ourPatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc }));
 }
+
+test "a textconv program runs in the directory it is given, where git runs it: the top of the working tree" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try r.setConfig(io, "diff.top.textconv", "cat .git/heading");
+        try r.writeFile(io, ".git/info/attributes", "* diff=top\n");
+        try r.writeFile(io, ".git/heading", "read from the top\n");
+    }
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    var attrs = try repo.loadAttrs(io);
+    defer attrs.deinit();
+    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(pair.ours.dir), .config = repo.configuration() };
+    const tc: textconv.Textconv = .{ .programs = .{ .environ = &pair.env }, .dir = .of(repo.topDirectory()) };
+    try expectSamePatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc });
+    const text = try ourPatches(gpa, io, &pair, &repo, .{ .drivers = drivers, .textconv = &tc });
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "read from the top") != null);
+}
+
+test "under --binary a binary file's converted patch names its objects in full, as git diff's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    var attrs = try attributes.Attrs.init(gpa, .{});
+    defer attrs.deinit();
+    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = .of(pair.ours.dir), .config = repo.configuration() };
+    const tc: textconv.Textconv = .{ .programs = .{ .environ = &pair.env } };
+    const old = try repo.commitTree(io, try history.oidOf(gpa, io, &pair.ours, "HEAD~3"));
+    const new = try repo.commitTree(io, try history.oidOf(gpa, io, &pair.ours, "HEAD~2"));
+    var changes = try diff.tree(gpa, io, repo.objectDatabase(), .{ .old = old, .new = new }, .{});
+    defer changes.deinit();
+    for ([_]bool{ false, true }) |binary| {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try diff.unified(gpa, io, &out.writer, .{ .db = repo.objectDatabase(), .changes = changes.items, .drivers = drivers, .textconv = &tc }, .{ .binary_patches = binary });
+        const theirs = try pair.git.run(io, &.{ "diff", "--no-color", if (binary) "--binary" else "--patch", "HEAD~3", "HEAD~2" });
+        defer gpa.free(theirs);
+        try std.testing.expectEqualStrings(theirs, out.written());
+    }
+}

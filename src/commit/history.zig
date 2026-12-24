@@ -241,7 +241,10 @@ pub const DropInputs = struct {
 /// refused. Where `HEAD`'s branch moves to another tree, the index and the
 /// working tree follow it two ways, as git's `reset_working_tree` takes
 /// them: checked before any ref moves, so a change of the caller's in the
-/// way refuses the drop, and made after.
+/// way refuses the drop, and made after. With `UpdateRefs.head`, dropping
+/// the commit the checked-out branch is on moves that branch through `HEAD`
+/// and leaves the index and the files, the dropped change staged, as git
+/// leaves them.
 pub fn drop(gpa: Allocator, io: Io, repo: *Repository, inputs: DropInputs, options: Options) Self.Error!Outcome {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();

@@ -85,6 +85,28 @@ test "a submodule's change is git diff --submodule's: its log, or its own diff, 
     }
 }
 
+test "a submodule's own programs run at the top of the submodule, on files written out as a checkout writes them" {
+    var git = try move_test.fixture(false);
+    defer git.deinit();
+    try git.writeFile(io, ".git/modules/sub/info/attributes", "u diff=conv\ns diff=ext text eol=crlf\n");
+    // Both read the submodule's `t`, which is nowhere else.
+    try git.exec(io, &.{ "-C", "sub", "config", "diff.conv.textconv", "cat t" });
+    try git.exec(io, &.{ "-C", "sub", "config", "diff.ext.command", "cat t \"$5\"; :" });
+    const theirs = try git.run(io, &.{ "diff", "--no-color", "--submodule=diff", "one", "two" });
+    defer gpa.free(theirs);
+    try std.testing.expect(std.mem.find(u8, theirs, "t1\ns2\r\n") != null);
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var changes = try diff.tree(gpa, io, repo.objectDatabase(), .{ .old = try treeOf(&repo, &git, "one"), .new = try treeOf(&repo, &git, "two") }, .{});
+    defer changes.deinit();
+    var writer = try submodule_diff.DiffWriter.init(gpa, &repo, .{ .environ = &git.isolated.? });
+    var ours: Io.Writer.Allocating = .init(gpa);
+    defer ours.deinit();
+    try diff.unified(gpa, io, &ours.writer, .{ .db = repo.objectDatabase(), .changes = changes.items, .submodules = writer.writer() }, .{ .submodule = .diff });
+    try std.testing.expectEqualStrings(theirs, ours.written());
+}
+
 test "diff.submodule is read as git reads it: a format it does not know keeps the last, no value is refused" {
     const config_mod = @import("../config/config.zig");
     var config = try config_mod.Config.parseText(gpa, "[diff]\n\tsubmodule = log\n\tsubmodule = nonsense\n", .local);

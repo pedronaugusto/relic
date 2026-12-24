@@ -30,6 +30,7 @@ const repo_mod = @import("../repo/repo.zig");
 const walk_mod = @import("../walk/walk.zig");
 const pretty = @import("../pretty/pretty.zig");
 const attributes = @import("../patterns.zig").attributes;
+const convert = @import("../checkout/convert.zig");
 const gitlink = @import("../discover.zig").gitlink;
 const program = @import("../process.zig").program;
 const submodule = @import("submodule.zig");
@@ -43,8 +44,9 @@ pub const DiffWriter = struct {
     /// The superproject, whose working tree the submodules are in.
     repo: *Repository,
     /// The permission to run a submodule's textconv and external diff
-    /// programs in an inline diff, as git's child `git diff` runs them;
-    /// `null` runs none.
+    /// programs in an inline diff, as git's child `git diff` runs them: at
+    /// the top of the submodule, each file an external diff is given written
+    /// out through the submodule's filters. `null` runs none.
     programs: ?program.Programs,
     /// What a commit's subject is written in: the superproject's
     /// `i18n.logOutputEncoding`, as git's `get_log_output_encoding` is.
@@ -130,8 +132,20 @@ pub const DiffWriter = struct {
             .submodule = .diff,
         });
         var nested = try DiffWriter.init(d.gpa, sub, d.programs);
-        const textconv: ?textconv_mod.Textconv = if (d.programs) |p| .{ .programs = p } else null;
-        const external: ?external_mod.External = if (d.programs) |p| .{ .programs = p, .command = try external_mod.configured(config) } else null;
+        const textconv: ?textconv_mod.Textconv = if (d.programs) |p| .{ .programs = p, .dir = .of(sub.topDirectory()) } else null;
+        const work = if (d.programs != null) sub.workDirectory() else null;
+        var state: ?Repository.WorktreeState = if (work != null) try sub.loadWorktree(io, .{ .filters = .configured, .attributes = .global }) else null;
+        defer if (state) |*s| s.deinit(io);
+        var conv: ?convert.Session = if (state) |*s| blk: {
+            const rules = s.rules();
+            break :blk .open(d.gpa, io, .{ .wt = .of(work.?), .kind = kind, .core = rules.core, .filters = rules.filters, .programs = d.programs });
+        } else null;
+        defer if (conv) |*c| c.deinit(io);
+        const external: ?external_mod.External = if (d.programs) |p| .{
+            .programs = p,
+            .command = try external_mod.configured(config),
+            .worktree = if (conv) |*c| .{ .dir = .of(work.?), .conv = c } else null,
+        } else null;
         try diff.unified(d.gpa, io, w, .{
             .db = db,
             .changes = changes.items,

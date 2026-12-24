@@ -538,12 +538,22 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     if (r.options.allow_ff and !r.options.no_commit) {
         const ff = if (parent) |p| (head.oid != null and p.eql(head.oid.?)) else head.oid == null;
         if (ff) {
+            // A merge goes round what is staged beside it; a pick does not.
+            if (try three_way.indexDiffers(arena, io, repo.objectDatabase(), index, head_tree)) |path| {
+                if (r.options.blocked) |b| b.set(path);
+                return error.DirtyIndex;
+            }
             const their_tree = commit.tree;
             var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked, .grants = r.options.grants });
             defer outcome.deinit();
-            try locked_index.commit(io);
             const log = try arena.print("{s}: fast-forward", .{r.action.name()});
-            try head_mod.advance(io, repo, head, oid, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+            {
+                // A cancel waits until `HEAD` is where the index is.
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                try locked_index.commit(io);
+                try head_mod.advance(io, repo, head, oid, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+            }
             try updateAbortSafety(gpa, io, repo);
             try r.made.append(arena, oid);
             return .committed;
@@ -595,17 +605,21 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
         .blocked = r.options.blocked,
     });
     defer outcome.deinit();
-    try locked_index.commit(io);
-    try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
-
-    if (!outcome.isClean()) try noteConflicts(r, &msg, outcome.conflicts);
-    try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", msg.items);
-
-    // The pseudo-ref a continuation reads the commit back from.
     const clean = outcome.isClean();
-    switch (r.action) {
-        .pick => if (!r.options.no_commit) try repo.refStore().root().write(repo.allocator(), io, .cherry_pick_head, .{ .oid = oid, .hooks = r.options.grants.hooks }),
-        .revert => if ((r.options.no_commit and clean) or !clean) try repo.refStore().root().write(repo.allocator(), io, .revert_head, .{ .oid = oid, .hooks = r.options.grants.hooks }),
+    if (!clean) try noteConflicts(r, &msg, outcome.conflicts);
+    {
+        // A cancel waits until the pick in the index is on record: without
+        // its pseudo-ref nothing could go on from it or abort it.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try locked_index.commit(io);
+        try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = r.options.grants.hooks });
+        try state_file.write(io, repo.gitDirectory(), "MERGE_MSG", msg.items);
+        // The pseudo-ref a continuation reads the commit back from.
+        switch (r.action) {
+            .pick => if (!r.options.no_commit) try repo.refStore().root().write(repo.allocator(), io, .cherry_pick_head, .{ .oid = oid, .hooks = r.options.grants.hooks }),
+            .revert => if (r.options.no_commit or !clean) try repo.refStore().root().write(repo.allocator(), io, .revert_head, .{ .oid = oid, .hooks = r.options.grants.hooks }),
+        }
     }
     if (!clean) {
         try updateAbortSafety(gpa, io, repo);

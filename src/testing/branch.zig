@@ -129,6 +129,51 @@ test "a new branch tracks what git's tracks under each branch.autoSetupMerge and
     }.f);
 }
 
+fn mergeBaseScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try script(io, repo);
+    try repo.exec(io, &.{ "checkout", "-q", "topic" });
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "topic goes on" });
+    try repo.exec(io, &.{ "checkout", "-q", "--orphan", "apart" });
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "apart" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "main goes on" });
+}
+
+test "a branch starts at the merge base <a>...<b> names, as git's does, and tracks nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, mergeBaseScript);
+    defer pair.deinit();
+    // By which a start that is a branch would be tracked.
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.setConfig(io, "branch.autoSetupMerge", "always");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const options: branch.Options = .{ .hooks = null, .who = who };
+    for ([_][]const u8{ "main...topic", "topic...", "...topic", "...", "main...topic^0" }, 0..) |start, i| {
+        errdefer std.debug.print("{s}\n", .{start});
+        var buf: [8]u8 = undefined;
+        const name = try std.mem.print(&buf, "mb{d}", .{i});
+        try pair.git.exec(io, &.{ "branch", name, start });
+        var made = try branch.create(gpa, io, &repo, .{ .name = name, .start = start }, options);
+        defer made.deinit();
+        try std.testing.expect(made.upstream == null);
+        try expectSameLog(&pair, io, name);
+    }
+    var tracking = options;
+    tracking.track = .explicit;
+    pair.git.report_failures = false;
+    for ([_][]const u8{ "main...nothing", "main..topic", "main...apart", "main^{tree}...topic" }) |start| {
+        errdefer std.debug.print("{s}\n", .{start});
+        try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "no", start }));
+        try expect.failure(error.NotAValidObjectName, branch.create(gpa, io, &repo, .{ .name = "no", .start = start }, options));
+    }
+    try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "branch", "--track", "no", "main...topic" }));
+    pair.git.report_failures = true;
+    try expect.failure(error.UpstreamNotBranch, branch.create(gpa, io, &repo, .{ .name = "no", .start = "main...topic" }, tracking));
+    try expectSame(&pair, io);
+}
+
 test "--set-upstream-to sets an existing branch's upstream as git's does, and refuses a start that is no branch" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

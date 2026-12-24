@@ -2614,6 +2614,45 @@ test "an exec line runs only through the programs the caller hands in" {
     }.inFormat);
 }
 
+test "going on without programs is refused with the exec line still to run" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, sheetScript);
+    defer pair.deinit();
+    const sheet = try sheetFor(gpa, io, &pair.git, &.{ "pick side~4", "break", "exec echo ran >> exec-log", "pick side~3" });
+    defer gpa.free(sheet);
+    try pair.ours.writeFile(io, ".git/info/exclude", "exec-log\n");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const granted: rebase.Options = .{ .who = who, .onto_name = "main", .todo = sheet, .grants = .{ .programs = .{ .environ = &pair.env }, .hooks = null, .filters = .none } };
+    const ungranted: rebase.Options = .{ .who = who, .grants = .none };
+    {
+        var outcome = try rebase.start(gpa, io, &repo, try oidOf(gpa, io, &pair.ours, "main"), granted);
+        defer outcome.deinit();
+        try expect.equal(rebase.Stop.@"break", outcome.stopped.?);
+    }
+    const left = try pair.ours.readFile(io, ".git/rebase-merge/git-rebase-todo");
+    defer gpa.free(left);
+    // A skip is refused before it takes away what is there.
+    try pair.ours.writeFile(io, "base", "changed\n");
+    try expect.failure(error.ExecNotPermitted, rebase.skip(gpa, io, &repo, ungranted));
+    const base = try pair.ours.readFile(io, "base");
+    defer gpa.free(base);
+    try std.testing.expectEqualStrings("changed\n", base);
+    try pair.ours.exec(io, &.{ "checkout", "-q", "--", "base" });
+    try expect.failure(error.ExecNotPermitted, rebase.proceed(gpa, io, &repo, ungranted));
+    const after = try pair.ours.readFile(io, ".git/rebase-merge/git-rebase-todo");
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(left, after);
+    var outcome = try rebase.proceed(gpa, io, &repo, granted);
+    defer outcome.deinit();
+    try expect.equal(rebase.Outcome.Result.done, outcome.result);
+    const ran = try pair.ours.readFile(io, "exec-log");
+    defer gpa.free(ran);
+    try std.testing.expectEqualStrings("ran\n", ran);
+}
+
 test "a sheet an exec line edits is worked through as it was left, as git's is" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
@@ -5279,7 +5318,9 @@ test "a merge verifying signatures takes a good one and refuses a missing, unkno
             const Case = struct { name: []const u8, refused: ?merging.Error, config: []const []const u8 = &.{} };
             const cases = [_]Case{
                 .{ .name = "unsigned", .refused = error.MissingSignature },
-                .{ .name = "stranger", .refused = error.MissingSignature },
+                .{ .name = "stranger", .refused = error.UntrustedSignature },
+                // `ssh-keygen` itself accepted it for nobody.
+                .{ .name = "stranger", .refused = error.UntrustedSignature, .config = &.{ "gpg.minTrustLevel", "never" } },
                 .{ .name = "forged", .refused = error.BadSignature },
                 .{ .name = "signed", .refused = error.UntrustedSignature, .config = &.{ "gpg.minTrustLevel", "ultimate" } },
                 .{ .name = "signed", .refused = null },
@@ -5332,6 +5373,59 @@ test "a merge verifying signatures takes a good one and refuses a missing, unkno
             try expectSameState(&pair, io, &merge_state, &main_logs);
         }
     }.inFormat);
+}
+
+test "a merge verifying signatures takes a key nobody certified only where gpg.minTrustLevel does, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, cleanScript);
+    defer pair.deinit();
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try gpa.dupe(u8, buf[0..try home.dir.realPath(io, &buf)]);
+    defer gpa.free(dir);
+    var gnupg: testgit.GnupgHome = try .init(gpa, io);
+    defer gnupg.deinit(io);
+    if (!try makeSigningKey(&pair, io, dir, gnupg.environValue(), .openpgp)) return error.SkipZigTest;
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        try r.exec(io, &.{ "tag", "before" });
+        try r.exec(io, &.{ "checkout", "-q", "-b", "signed", "clean" });
+        try r.exec(io, &.{ "commit", "-q", "-S", "--allow-empty", "-m", "signed" });
+        try r.exec(io, &.{ "checkout", "-q", "main" });
+        try r.setConfig(io, "commit.gpgSign", "false");
+    }
+    // The key stays, and that it is the person's own is forgotten: gpg says
+    // `TRUST_UNDEFINED`, which git ranks below `never`.
+    {
+        var keys = try Io.Dir.openDirAbsolute(io, gnupg.path(), .{});
+        defer keys.close(io);
+        try keys.deleteFile(io, "trustdb.gpg");
+    }
+    const programs: program.Programs = .{ .environ = &pair.env };
+    for ([_]?[]const u8{ null, "undefined", "never", "marginal" }, [_]bool{ false, true, false, false }) |level, taken| {
+        errdefer std.debug.print("gpg.minTrustLevel {s}\n", .{level orelse "unset"});
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try r.exec(io, &.{ "reset", "-q", "--hard", "before" });
+            if (level) |l| try r.setConfig(io, "gpg.minTrustLevel", l);
+        }
+        const merge_args = [_][]const u8{ "merge", "--verify-signatures", "--no-edit", "signed" };
+        if (taken) try pair.git.exec(io, &merge_args) else {
+            pair.git.report_failures = false;
+            try expect.failure(error.GitFailed, pair.git.exec(io, &merge_args));
+            pair.git.report_failures = true;
+        }
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        const target = try merging.resolve(gpa, io, &repo, "signed");
+        const options: merging.Options = .{ .who = who, .verify_signatures = true, .signing = .{ .programs = programs }, .grants = .none };
+        if (taken) {
+            var outcome = try merging.start(gpa, io, &repo, target, options);
+            defer outcome.deinit();
+            try expect.equal(@as(usize, 1), outcome.signatures.len);
+        } else try expect.failure(error.UntrustedSignature, merging.start(gpa, io, &repo, target, options));
+    }
 }
 
 //=========================================================================

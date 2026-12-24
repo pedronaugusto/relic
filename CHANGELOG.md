@@ -98,6 +98,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.fetch.Update.Result` gains `not_written`, and `fetch` no longer returns `error.RefNameConflict`, `error.LockHeld` and the like for one ref it could not write: the update says `.not_written` and `Outcome.anyRejected` is true. Migration: ask `anyRejected` after a fetch, and give a `switch` over the result the new case. An atomic fetch still returns the error.
 - `transport.bundle.verify` and `transport.bundle.ReceiveInputs.known` take a `transport.bundle.Known` -- the ref tips, and whether the repository is a partial clone -- where they took the tips alone (`refs`).
 - `transport.smart_http.Options.from_user` is gone: it was asked only of redirects, which are never the person's word. `transport.Options.from_user` is as it was.
+- `commit.rebase.start` and `commit.rebase.plan` refuse an `exec` command that is empty or has a line break in it, as git does: `error.InvalidExecCommand`, before anything is written. Migration: give each line a command of its own, and name the error in a `switch` without an `else`.
+  - The sets that gain it: `commit.rebase.Error`, `submodule.Error`, `transport.pull.Error`.
+- `commit.rebase.start` with a `branch` another worktree has checked out, rebases or bisects is `error.BranchCheckedOut`, the worktree's path in `commit.rebase.Options.blocked`, as git refuses it; the branch was moved under that worktree. Migration: rebase it from there, and name the error in a `switch` without an `else`.
+  - The sets that gain it: `commit.rebase.Error`, `transport.pull.Error`.
 
 ### Added
 
@@ -148,6 +152,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.fetch_pack.Request.refs`: every ref tip, where `tips` are fewer.
 - `transport.push.RefResult.expected`, what the ref's lease expected the remote to hold; `transport.Session.PushRequest.expected` and `transport.remote_helper.PushCommand.expected` carry it to a remote helper.
 - `report.progress.sanitizeAfter`: `sanitize` into what a buffer has left.
+- `patch.am.Options.rerere_autoupdate`: `git am --rerere-autoupdate` and `--no-rerere-autoupdate`, remembered by a stopped session as git remembers it.
+- `diff.textconv.Textconv.dir`: where the `textconv` programs run. Give it `repo.topDirectory()` to run them where git does, so that a command such as `./tools/words.sh` is found.
+- `repo.rev_parse.resolveMergeBase`: what `resolve` gives, or the merge base `<a>...<b>` names, as `git branch`, `git switch` and `git rebase --onto` read a revision.
+- `diff.Change.isDirectory`, and `diff.FilePair.binary_bytes`: whether a side's bytes are binary, converted by a `textconv` or not.
 
 ### Changed
 
@@ -330,6 +338,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP redirect is not followed to a transport `protocol.<name>.allow` leaves to `user`, the one it came over included, as git refuses it: where a redirect leads is not what the person named. `error.TransportNotAllowed`.
 - The ssh program's kind is read from its name as git reads it where `GIT_SSH_COMMAND` or `core.sshCommand` quotes a path with a space, and where `GIT_SSH_VARIANT` or `ssh.variant` is `auto`: PuTTY's plink so given was refused a URL with a port.
 - `refs.Rejected.name` is the name the edit was given where it is the ref a symbolic one names that was refused. A push or a fetch that moves a ref through a symbolic one says that it was refused, where it was reported written.
+- `commit.notes.merge` with `cat_sort_uniq`, and `commit.notes.copyForRewrite` under `notes.rewriteMode=cat_sort_uniq`, free the notes they read with the repository's allocator, where they freed them with the call's: an invalid free when the two differ.
+- `commit.notes.prune` keeps the notes on objects another process packed since the repository was opened, and in a partial clone those on what its promisor remote has, as `git notes prune` does. It dropped both.
+- `commit.notes.merge` follows a tag to the commit it names, and a side that names a tree or a blob is `error.NotACommit`, as git refuses it; the notes ref was moved to it. No notes commit is made on top of a tag, which git refuses too.
+- `commit.stash.push`, `create` and every autostash read a file under relic's own LFS in pieces, as `git add` does: it was held whole, and one past 2 GiB was `error.StreamTooLong`. So do `worktree.engine.differsFromIndex`, which took such a file for changed, and the update of a sparse checkout.
+- `diff.blame.file` goes on through a file whose path does not lead to it, an entry named `a/b` beside a directory `a`, where it panicked.
+- `fast.importer.import` takes a stream that deletes a note and adds it again in one commit; it panicked.
+- `fast.importer.import`: an `ls` of a changed tree that is canceled, or cannot be written, no longer frees a tree it holds twice.
+- `fast.importer.import`: a marks file is where the `relative-marks` in force at its name puts it, as git has it, and `fast.importer.Options.relative_marks` goes for the options' names alone. A `no-relative-marks` later in the stream moved it from `.git/info/fast-import` to the working directory.
+- `fast.exporter.write` over many refs looks each commit's ref up by name rather than going through every ref for every commit.
+- `fast.exporter.write` with `reencode = .yes` holds a message in UTF-8 while its commit is written, not to the end of the export.
+- `patch.apply.apply` with the index as a target, or with `intent_to_add`, refuses a file whose name is a directory of the index, or that goes below one of its files, as `git apply` does, and before a file is written. The index was left with both, and no tree could be made from it.
+- `worktree.engine.writeEntry` reads the `.gitattributes` of the directories above the file it writes. `patch.apply.apply` with the index as a target put a file missing from the working tree back without its directory's encoding or line endings, and then refused the patch for it.
+- `patch.apply.apply`: a cancel that comes once every file is written leaves the patch applied, its index written and no `.relic-` file behind.
+- `commit.rebase.start` and `commit.rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
+- `commit.rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
+- `commit.rebase.proceed` and `commit.rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `commit.rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.
+- `commit.rebase.start` and `commit.rebase.proceed`: a `reword`, a `squash` or any pick refused after its change was applied, by a hook, an empty message or a signing program, leaves the rebase stopped at it, as git does, and `proceed` goes on with the message it had. It was put back on the sheet and applied again on top of itself, or left staged changes no `proceed` took.
+- A `rebase.instructionFormat` with a line break in it, `%s%nexec make` for one, puts lines of its own on the sheet, as git's does; `commit.rebase.start` and `commit.rebase.plan` panicked. A line that is no instruction is `error.InvalidTodoLine`.
+- `commit.rebase.start` with `rebase_merges`: a merge left out because `HEAD` has all of it already is in `commit.rebase.Outcome.rewritten` as what `HEAD` is, its notes are copied and `post-rewrite` is told, as git does.
+- `commit.rebase.Options.rerere_autoupdate` counts with the apply backend too; there only `rerere.autoUpdate` decided whether a resolution rerere knew was staged.
+- `commit.merging.start` and `commit.merging.verify`, verifying signatures: a good signature by a key nobody certified, or by an SSH key the allowed signers do not name, is `error.UntrustedSignature`, where it was `error.MissingSignature`. The OpenPGP key's is taken where `gpg.minTrustLevel` is `undefined`, and one marked as never to be trusted where it is `never` too, as git takes them.
+- Scoring a rename holds a few megabytes at most beyond the blob. It held sixteen bytes and more for every line, gigabytes for a large blob of short lines.
+- `submodule.DiffWriter` runs a submodule's `textconv` and external diff programs at the top of the submodule, and gives an external diff files as a checkout writes them.
+- `commit.branch.create` takes `<a>...<b>` as its start, the merge base of the two, as `git branch` does; it was `error.NotAValidObjectName`.
+- `commit.sequencer.pick` with `allow_ff` refuses with `error.DirtyIndex` when anything is staged, before `HEAD` moves, as `git cherry-pick --ff` does. It moved the branch and left the change staged, or stopped halfway through a sequence.
+- A `commit.sequencer.pick` or `commit.sequencer.revert` that conflicts and is canceled is in progress once its conflicts are in the index, so `abort`, `skip` and `proceed` find it; a fast-forwarding one moves the index and `HEAD` both, or neither.
+- `diff.unified` writes no patch for a directory's own change, which `diff.TreeOptions.trees` and `max_depth` list, and `diff.numstat` and `diff.stat.files` count none, as git does; the tree objects' bytes were diffed. `diff.Change.isDirectory` tells one.
+- Under `diff.Options.binary_patches` the patch of a binary file's converted text names its objects in full, as `git diff --binary` does.
+- No compiled pattern is leaked when memory runs out as a diff driver's, a grep's or `pack.island`'s patterns are read.
 
 ## [0.31.1] - 2026-12-23
 

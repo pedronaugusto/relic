@@ -17,6 +17,7 @@
 const Self = @This();
 
 const std = @import("std");
+const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -63,6 +64,11 @@ pub const Cache = struct {
 /// drivers' programs, and where their texts are kept.
 pub const Textconv = struct {
     programs: program.Programs,
+    /// Where the programs run, which its owner keeps open: a command such
+    /// as `./tools/words.sh` is found from there. git's is the top of the
+    /// working tree, and the git directory of a repository without one:
+    /// `Repository.topDirectory`. `null` runs them where the process runs.
+    dir: ?aegis.own.Unowned(Io.Dir) = null,
     cache: ?*Cache = null,
 
     /// `file`'s bytes as its driver's `textconv` writes them. The result
@@ -84,7 +90,11 @@ pub const Textconv = struct {
     fn run(t: *const Textconv, a: Allocator, io: Io, command: []const u8, file: File) Self.Error![]const u8 {
         var temp = try fs.TempFile.create(a, io, t.programs.environ, .{ .suffix = try a.print("_{s}", .{fs.TempFile.nameOf(file.path)}) }, file.bytes);
         defer temp.remove(io);
-        var outcome = try program.run(a, io, t.programs, .{ .argv = &.{ command, temp.path }, .shell = true }, .{});
+        var outcome = try program.run(a, io, t.programs, .{
+            .argv = &.{ command, temp.path },
+            .shell = true,
+            .cwd = if (t.dir) |dir| .{ .dir = dir } else .inherit,
+        }, .{});
         if (!outcome.succeeded()) return error.TextconvFailed;
         return outcome.stdout;
     }

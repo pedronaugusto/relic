@@ -154,7 +154,8 @@ pub const Created = struct {
 pub const Inputs = struct {
     /// The new branch's short name.
     name: []const u8,
-    /// Any revision; a branch's name, to track it.
+    /// Any revision; a branch's name, to track it; `<a>...<b>`, the merge
+    /// base of the two, an empty side `HEAD`.
     start: []const u8,
 };
 
@@ -258,7 +259,8 @@ pub const Start = struct { oid: Oid, ref: ?[]const u8 };
 
 /// What `resolveStart` is asked.
 pub const StartInputs = struct {
-    /// Any revision; a branch's name, to track it.
+    /// Any revision; a branch's name, to track it; `<a>...<b>`, the merge
+    /// base of the two, an empty side `HEAD`.
     start: []const u8,
     /// `--track`: the start must be a branch.
     explicit: bool = false,
@@ -273,7 +275,7 @@ pub const StartInputs = struct {
 pub fn resolveStart(a: Allocator, io: Io, repo: *Repository, inputs: StartInputs) Self.Error!Start {
     const start = inputs.start;
     const explicit = inputs.explicit;
-    const named = rev_parse.resolve(a, io, repo.revisionSource(), start, .{ .clock = inputs.clock }) catch |err| switch (err) {
+    const named = rev_parse.resolveMergeBase(a, io, repo.revisionSource(), start, .{ .clock = inputs.clock }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return if (explicit) error.UpstreamNotBranch else error.NotAValidObjectName,

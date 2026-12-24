@@ -5,6 +5,7 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const repeat = @import("shakedown").corpus.repeat;
+const shakedown = @import("shakedown");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -14,6 +15,7 @@ const fs = @import("../fs/fs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
 const suite = @import("../testing/helpers.zig");
+const testing_io = @import("../testing/io.zig");
 
 const Repository = repo_mod.Repository;
 
@@ -202,6 +204,164 @@ fn changeMany(p: *Pair, io: Io) !void {
 
 test {
     _ = @import("input.zig");
+}
+
+test "a file is not put in the index beside a directory of its name, nor the other way round" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const made = "\nnew file mode 100644\n--- /dev/null\n+++ b/";
+    const below = "diff --git a/n/x b/n/x" ++ made ++ "n/x\n@@ -0,0 +1 @@\n+new\n";
+    const above = "diff --git a/n b/n" ++ made ++ "n\n@@ -0,0 +1 @@\n+new\n";
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "n", below, "n/x" },
+        .{ "n/x", above, "n" },
+    }) |case| {
+        const held, const patch, const new = case;
+        for ([_]struct { []const []const u8, apply_mod.Options }{
+            .{ &.{"--cached"}, .{ .target = .cached, .grants = .none } },
+            .{ &.{"--index"}, .{ .target = .index, .grants = .none } },
+            .{ &.{"-N"}, .{ .intent_to_add = true, .grants = .none } },
+        }) |way| {
+            var p = try Pair.init(gpa, io);
+            defer p.deinit();
+            try p.write(io, held, "held\n");
+            try p.both(io, &.{ "add", "-A" });
+            try p.both(io, &.{ "commit", "-q", "-m", "base" });
+            // Nothing in the working tree is in the way.
+            for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+                try r.dir.deleteFile(io, held);
+                if (std.mem.eql(u8, held, "n/x")) try r.dir.deleteDir(io, "n");
+            }
+
+            var git_dir = try p.git.gitDir(io);
+            defer git_dir.close(io);
+            try git_dir.writeFile(io, .{ .sub_path = "relic-test.patch", .data = patch });
+            var captured = try p.git.capture(io, &.{ "apply", way[0][0], ".git/relic-test.patch" });
+            defer captured.deinit(gpa);
+            try expect.equal(@as(@TypeOf(captured.code), 128), captured.code);
+
+            var repo = try Repository.open(gpa, io, p.ours.dir, .{});
+            defer repo.deinit(io);
+            var diag: apply_mod.Diagnostic = .init(gpa);
+            defer diag.deinit();
+            var options = way[1];
+            options.diagnostics = &diag;
+            try expect.failure(error.PatchDoesNotApply, apply_mod.apply(gpa, io, &repo, patch, options));
+            try expect.equal(apply_mod.Reason.already_in_index, diag.failures.items[0].reason);
+
+            const theirs = try p.git.run(io, &.{ "ls-files", "-s" });
+            defer gpa.free(theirs);
+            const ours = try p.ours.run(io, &.{ "ls-files", "-s" });
+            defer gpa.free(ours);
+            try std.testing.expectEqualStrings(theirs, ours);
+            // git has written the file by the time its index refuses it.
+            try expect.failure(error.FileNotFound, p.ours.dir.access(io, new, .{}));
+        }
+    }
+
+    // One that takes the other away has room.
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, "n", "held\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    const gone = "diff --git a/n b/n\ndeleted file mode 100644\n--- a/n\n+++ /dev/null\n@@ -1 +0,0 @@\n-held\n";
+    try compare(&p, io, gone ++ below, &.{"--cached"}, .{ .target = .cached, .grants = .none });
+}
+
+test "a file missing from the working tree comes back as its own directory's attributes have it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, "enc/.gitattributes", "*.txt working-tree-encoding=UTF-16BE\n*.crlf text eol=crlf\n");
+    try p.write(io, "enc/a.txt", "\x00o\x00n\x00e\x00\n");
+    try p.write(io, "enc/b.crlf", "one\r\n");
+    try p.write(io, "z.txt", "one\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "tag", "base" });
+    // The last file of the patch is in another directory than those.
+    const patch = try makePatch(&p, io, &.{}, struct {
+        fn change(q: *Pair, i: Io) anyerror!void {
+            try q.git.writeFile(i, "enc/a.txt", "\x00t\x00w\x00o\x00\n");
+            try q.git.writeFile(i, "enc/b.crlf", "two\r\n");
+            try q.git.writeFile(i, "z.txt", "two\n");
+        }
+    }.change);
+    defer gpa.free(patch);
+    for ([_]bool{ true, false }) |check| {
+        for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+            for ([_][]const u8{ "enc/a.txt", "enc/b.crlf" }) |name| try r.dir.deleteFile(io, name);
+        }
+        const args: []const []const u8 = if (check) &.{ "--index", "--check" } else &.{"--index"};
+        try compare(&p, io, patch, args, .{ .target = .index, .check = check, .grants = .none });
+    }
+}
+
+test "a patch that takes files away and makes others, canceled anywhere, is applied whole, the index with it, or not at all" {
+    const gpa = std.testing.allocator;
+    const Sweep = struct {
+        source: testgit.Repo,
+        patch: []const u8,
+        before: []const u8,
+        after: []const u8,
+        copy: ?testgit.Repo = null,
+
+        pub fn setUp(s: *@This(), _: *shakedown.FaultIo) !void {
+            const io = std.testing.io;
+            s.copy = try testgit.Repo.copyOfUnrefreshed(gpa, io, &s.source);
+            // One time for each run, the index after its files.
+            const at: Io.Timestamp = .{ .nanoseconds = @as(i96, testgit.fixture_date) * std.time.ns_per_s };
+            for ([_][]const u8{ "d1/a", "d2/b", "e", "keep" }) |name| {
+                try fs.setTimestamps(io, s.copy.?.dir, name, .{ .modify_timestamp = .{ .new = at } });
+            }
+            try fs.setTimestamps(io, s.copy.?.dir, ".git/index", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = at.nanoseconds + 10 * std.time.ns_per_s } } });
+        }
+        pub fn tearDown(s: *@This()) void {
+            if (s.copy) |*c| c.deinit();
+            s.copy = null;
+        }
+        pub fn run(s: *@This(), io: Io) !void {
+            var repo = try Repository.open(gpa, io, s.copy.?.dir, .{});
+            defer repo.deinit(io);
+            var unwritable: testing_io.Unwritable = .init(std.testing.io, .{});
+            _ = try repo.timestampResolution(unwritable.io());
+            var outcome = try apply_mod.apply(gpa, io, &repo, s.patch, .{ .target = .index, .grants = .none });
+            outcome.deinit();
+        }
+        pub fn check(s: *@This(), io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            // No old file stands aside, and the index has what the files do.
+            const now = try snapshot(gpa, std.testing.io, &s.copy.?);
+            defer gpa.free(now);
+            const whole = std.mem.eql(u8, now, s.after);
+            if (!whole) try std.testing.expectEqualStrings(s.before, now);
+            if (result) |_| try std.testing.expect(whole) else |_| {}
+            try testing_io.cancelKept(io, result, injected);
+        }
+    };
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    for ([_][]const u8{ "d1/a", "d2/b", "e", "keep" }) |name| try p.write(io, name, "one\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    try p.both(io, &.{ "tag", "base" });
+    const patch = try makePatch(&p, io, &.{}, struct {
+        fn change(q: *Pair, i: Io) anyerror!void {
+            try q.git.exec(i, &.{ "rm", "-q", "-r", "d1", "d2", "e" });
+            try q.git.writeFile(i, "e/f", "two\n");
+        }
+    }.change);
+    defer gpa.free(patch);
+    const before = try snapshot(gpa, io, &p.git);
+    defer gpa.free(before);
+    try compare(&p, io, patch, &.{"--index"}, .{ .target = .index, .grants = .none });
+    const after = try snapshot(gpa, io, &p.git);
+    defer gpa.free(after);
+    try reset(&p, io);
+    var s: Sweep = .{ .source = p.ours, .patch = patch, .before = before, .after = after };
+    try testing_io.everyCancel(gpa, io, &s);
 }
 
 test "a patch with every kind of change applies as git applies it, to the working tree, the index or the index alone" {

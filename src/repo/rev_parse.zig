@@ -116,6 +116,26 @@ pub fn range(gpa: Allocator, io: Io, source: Source, args: []const []const u8, o
     return .{ .gpa = gpa, .starts = try starts.toOwnedSlice(gpa) };
 }
 
+/// What `resolve` gives, or for `<a>...<b>` the one merge base of the two,
+/// an empty side `HEAD`: git's `repo_get_oid_mb`, by which `git branch`,
+/// `git switch` and `git rebase --onto` read where to start. Two with no
+/// merge base, or with several, are `error.BadRevision`.
+pub fn resolveMergeBase(gpa: Allocator, io: Io, source: Source, expr: []const u8, options: Options) RangeError!Oid {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var r: Resolver = .{ .gpa = gpa, .a = arena_state.allocator(), .io = io, .src = source, .clock = options.clock };
+    const dots = std.mem.find(u8, expr, "...") orelse return r.withContext(expr, .any);
+    const left = expr[0..dots];
+    const right = expr[dots + 3 ..];
+    const bases = try rev_walk.mergeBases(gpa, io, source.odb, .{
+        .a = try r.commitAt(try r.withContext(if (left.len == 0) "HEAD" else left, .committish)),
+        .b = try r.commitAt(try r.withContext(if (right.len == 0) "HEAD" else right, .committish)),
+    }, .{});
+    defer gpa.free(bases);
+    if (bases.len != 1) return error.BadRevision;
+    return bases[0];
+}
+
 /// A short name taken as git takes it for a ref: `repo_dwim_ref`.
 pub const Dwim = struct {
     /// How many of git's rules name a ref: all of them are tried, unless

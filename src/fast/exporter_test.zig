@@ -345,6 +345,32 @@ test "the marks file is written without reading the objects marked again" {
     try expect.equal(@as(usize, 1), std.mem.count(u8, marks, "\n"));
 }
 
+test "a message put in UTF-8 is held for its own commit alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const text = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(text);
+    @memset(text, 'a');
+    @memcpy(text[0..4], "caf\xe9");
+    const commits = 12;
+    for (0..commits) |_| gpa.free(try git.runInput(io, &.{ "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "--allow-empty", "-F", "-" }, text));
+    const head = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    const tips = [_]fast_export.Tip{.{ .name = "refs/heads/main", .oid = try Oid.parse(.sha1, head) }};
+
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var counting: shakedown.alloc.Counting = .init(gpa);
+    var sink: Io.Writer.Discarding = .init(&.{});
+    try fast_export.write(counting.allocator(), io, &sink.writer, &repo, .{ .tips = &tips, .reencode = .yes });
+    try expect.equal(@as(usize, 0), counting.live_bytes);
+    // One message in work, in characters and in bytes, is some six times
+    // its size; keeping each one adds that size for every commit.
+    try std.testing.expect(counting.peak_bytes < 10 * text.len);
+}
+
 fn sortedLines(gpa: Allocator, text: []const u8) ![]u8 {
     var lines: std.ArrayList([]const u8) = .empty;
     defer lines.deinit(gpa);
