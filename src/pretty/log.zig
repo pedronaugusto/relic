@@ -297,6 +297,12 @@ fn sigLines(w: *std.Io.Writer, good: bool, text: []const u8, ctx: Context) std.I
     }
 }
 
+/// What git says of a signature: the program's words, or, where it was
+/// never to be asked, that there is none.
+fn signatureText(v: *const signing.Verdict) []const u8 {
+    return if (v.reached_program) v.output else "No signature\n";
+}
+
 /// git's `show_signature`: nothing for a commit with no signature.
 fn showSignature(a: Allocator, io: Io, db: *odb_mod.Odb, w: *std.Io.Writer, raw: []const u8, ctx: Context) (Self.Error || std.Io.Writer.Error)!void {
     const kind = db.objectFormat();
@@ -305,8 +311,7 @@ fn showSignature(a: Allocator, io: Io, db: *odb_mod.Odb, w: *std.Io.Writer, raw:
     const signer = ctx.signer orelse return error.SignatureNeedsSigner;
     var verdict = try signing.verifyCommit(io, signer, kind, raw);
     defer verdict.deinit();
-    const ok = verdict.verified(signer.min_trust);
-    try sigLines(w, ok, if (!ok and verdict.output.len == 0) "No signature\n" else verdict.output, ctx);
+    try sigLines(w, verdict.verified(signer.min_trust), signatureText(&verdict), ctx);
 }
 
 /// git's `show_mergetag`: for each tag a merge records, what it tags
@@ -332,10 +337,10 @@ fn showMergetags(a: Allocator, io: Io, db: *odb_mod.Odb, w: *std.Io.Writer, comm
         if (split) |*s| {
             s.deinit(a);
             const signer = ctx.signer orelse return error.SignatureNeedsSigner;
-            var verdict = try signing.verifyTag(io, signer, kind, h.value);
+            var verdict = try signing.verifyTag(io, signer, h.value);
             defer verdict.deinit();
             ok = verdict.verified(signer.min_trust);
-            try message.appendSlice(a, if (verdict.output.len != 0) verdict.output else "No signature\n");
+            try message.appendSlice(a, signatureText(&verdict));
         }
         try sigLines(w, ok, message.items, ctx);
     }

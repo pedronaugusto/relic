@@ -75,6 +75,9 @@ pub const Error = error{
     NoSigningKey,
     /// SSH verification needs `gpg.ssh.allowedSignersFile`.
     AllowedSignersFileMissing,
+    /// A signed commit with no committer that reads, or a tag with no such
+    /// tagger, to say when it was signed: git checks no such signature.
+    UndatedSignature,
     /// A signature in none of the formats git knows.
     UnknownSignature,
     /// `ssh-keygen -lf` named no fingerprint for the SSH signing key, which
@@ -210,6 +213,16 @@ pub const Verdict = struct {
     /// principal the allowed signers name. A key the allowed signers do not
     /// name is `U` and not accepted, which is why git fails its check.
     accepted: bool = false,
+    /// Why the signature could not be checked, or not to the end: a missing
+    /// setting (`AllowedSignersFileMissing`), an object that does not say
+    /// when it was signed, a program that did not start. `result` is then
+    /// what git records for it, `N`, or `B` for an SSH signature once
+    /// `ssh-keygen` was to be asked, and `verified` is false.
+    unchecked: ?ErrorNamespace.Error = null,
+    /// Whether the signature came as far as the program that checks it,
+    /// started or not: a log's `--show-signature` says `No signature` of
+    /// one that did not.
+    reached_program: bool = false,
 
     /// Release the verdict.
     pub fn deinit(v: *Verdict) void {
@@ -502,9 +515,17 @@ pub const Signer = struct {
         }
     }
 
+    /// Errors from `verify`: a signature in no format git knows, which git
+    /// dies on. One that could not be checked is a verdict,
+    /// `Verdict.unchecked`.
+    pub const VerifyError = error{UnknownSignature} || Allocator.Error || Io.Cancelable;
+
     /// Check `signature` over `payload`. `signed_at` is the committer's or
     /// the tagger's time, which an SSH check holds the key's validity to.
-    pub fn verify(signer: *Signer, io: Io, payload: []const u8, signature: []const u8, signed_at: ?i64) Self.Error!Verdict {
+    ///
+    /// As in git, a check that cannot be made is an answer too, so one
+    /// commit does not end the log it is in: `Verdict.unchecked` says why.
+    pub fn verify(signer: *Signer, io: Io, payload: []const u8, signature: []const u8, signed_at: ?i64) VerifyError!Verdict {
         const format = Format.of(signature) orelse return error.UnknownSignature;
         var arena_instance: std.heap.ArenaAllocator = .init(signer.gpa);
         errdefer arena_instance.deinit();
@@ -513,10 +534,15 @@ pub const Signer = struct {
         // The program for the signature's own format, which need not be the
         // one this repository signs with.
         const program_name = signer.format_programs.get(format);
-        switch (format) {
-            .openpgp, .x509 => try signer.verifyGpg(arena, io, program_name, format, payload, signature, &verdict),
-            .ssh => try signer.verifySsh(arena, io, program_name, payload, signature, signed_at, &verdict),
-        }
+        const checked = switch (format) {
+            .openpgp, .x509 => signer.verifyGpg(arena, io, program_name, format, payload, signature, &verdict),
+            .ssh => signer.verifySsh(arena, io, program_name, payload, signature, signed_at, &verdict),
+        };
+        checked catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => |e| verdict.unchecked = e,
+        };
         verdict.arena = arena_instance.state;
         return verdict;
     }
@@ -533,6 +559,7 @@ pub const Signer = struct {
     ) ErrorNamespace.Error!void {
         var sig_file = try TempFile.create(arena, io, signer.programs.environ, .{ .prefix = ".git_vtag_tmp" }, signature);
         defer sig_file.remove(io);
+        verdict.reached_program = true;
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(arena, program_name);
         if (format == .openpgp) try argv.append(arena, "--keyid-format=long");
@@ -562,6 +589,11 @@ pub const Signer = struct {
         const allowed = signer.allowed_signers orelse return error.AllowedSignersFileMissing;
         var sig_file = try TempFile.create(arena, io, signer.programs.environ, .{ .prefix = ".git_vtag_tmp" }, signature);
         defer sig_file.remove(io);
+        // From here on whatever is not `Good` is bad, as git has it, no
+        // `ssh-keygen` to ask included.
+        verdict.reached_program = true;
+        verdict.result = .bad;
+        verdict.trust = .never;
 
         // A key's validity window is compared with the time the object says
         // it was signed. git writes that time in the local zone; it is
@@ -884,27 +916,33 @@ pub fn signTag(io: Io, signer: *Signer, kind: hash.Kind, fields: object.Tag.Fiel
 }
 
 /// Errors from `verifyCommit`.
-pub const VerifyCommitError = Error || object.ParseError;
+pub const VerifyCommitError = Signer.VerifyError;
 
 /// Check a commit's signature: `git verify-commit`, or `%G?` in a log.
 pub fn verifyCommit(io: Io, signer: *Signer, kind: hash.Kind, bytes: []const u8) VerifyCommitError!Verdict {
     var split = (try splitCommit(signer.gpa, kind, bytes)) orelse return .{ .gpa = signer.gpa, .arena = .{} };
     defer split.deinit(signer.gpa);
-    var parsed = try object.Commit.parse(signer.gpa, kind, bytes);
-    defer parsed.deinit();
-    return signer.verify(io, split.payload, split.signature, parsed.committer.when_secs);
+    return verifySigned(io, signer, split, "committer");
 }
 
 /// Errors from `verifyTag`.
-pub const VerifyTagError = Error || object.ParseError;
+pub const VerifyTagError = Signer.VerifyError;
 
 /// Check a tag's signature: `git verify-tag`.
-pub fn verifyTag(io: Io, signer: *Signer, kind: hash.Kind, bytes: []const u8) VerifyTagError!Verdict {
+pub fn verifyTag(io: Io, signer: *Signer, bytes: []const u8) VerifyTagError!Verdict {
     var split = (try splitTag(signer.gpa, bytes)) orelse return .{ .gpa = signer.gpa, .arena = .{} };
     defer split.deinit(signer.gpa);
-    var parsed = try object.Tag.parse(signer.gpa, kind, bytes);
-    defer parsed.deinit();
-    return signer.verify(io, split.payload, split.signature, if (parsed.tagger) |t| t.when_secs else null);
+    return verifySigned(io, signer, split, "tagger");
+}
+
+/// Check a commit's or a tag's signature, made when the ident of `header`
+/// says. As git's `parse_payload_metadata` has it, an object where that
+/// line is missing or no ident is not checked at all.
+fn verifySigned(io: Io, signer: *Signer, split: Signed, header: []const u8) Signer.VerifyError!Verdict {
+    const undated: Verdict = .{ .gpa = signer.gpa, .arena = .{}, .unchecked = error.UndatedSignature };
+    const line = object.findHeader(split.payload, 0, header) orelse return undated;
+    const ident = object.Signature.parse(split.payload[line.start..line.end]) catch return undated;
+    return signer.verify(io, split.payload, split.signature, ident.when_secs);
 }
 
 /// A literal SSH key in place of a file: `key::<key>`, or a line that

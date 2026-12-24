@@ -199,7 +199,7 @@ fn verifyHere(k: *Keyed, io: Io, rev: []const u8, tag: bool) !signing.Verdict {
     var signer = try signing.Signer.init(k.gpa, io, repo.configuration(), repo.topDirectory(), k.programs());
     defer signer.deinit();
     return if (tag)
-        signing.verifyTag(io, &signer, repo.objectFormat(), found.bytes)
+        signing.verifyTag(io, &signer, found.bytes)
     else
         signing.verifyCommit(io, &signer, repo.objectFormat(), found.bytes);
 }
@@ -738,15 +738,16 @@ fn logSignatures(format: signing.Format) !void {
     }
 }
 
-/// A commit with `signature` in its header, that no key made: what a program
-/// says of it is the test's to choose. Its name, the caller's.
-fn commitSignedAs(repo: *testgit.Repo, io: Io, committer: []const u8, signature: []const u8) ![]u8 {
+/// A commit with `value` as its header `name`, after the `committer` line: a
+/// signature no key made, so what a program says of it is the test's to
+/// choose. Its name, the caller's.
+fn commitWith(repo: *testgit.Repo, io: Io, committer: []const u8, name: []const u8, value: []const u8) ![]u8 {
     const gpa = repo.gpa;
     const tree = try repo.line(io, &.{"write-tree"});
     defer gpa.free(tree);
-    const folded = try std.mem.replaceOwned(u8, gpa, signature, "\n", "\n ");
+    const folded = try std.mem.replaceOwned(u8, gpa, value, "\n", "\n ");
     defer gpa.free(folded);
-    const text = try gpa.print("tree {s}\nauthor A <a@b> 1 +0000\n{s}gpgsig {s}\n\nmsg\n", .{ tree, committer, folded });
+    const text = try gpa.print("tree {s}\nauthor A <a@b> 1 +0000\n{s}{s} {s}\n\nmsg\n", .{ tree, committer, name, folded });
     defer gpa.free(text);
     const out = try repo.runInput(io, &.{ "hash-object", "-t", "commit", "-w", "--literally", "--stdin" }, text);
     defer gpa.free(out);
@@ -784,7 +785,7 @@ test "a log shows a signature in the colour of a good one where git verify-commi
     const io = testing.io;
     var k = try Keyed.create(gpa, io, .ssh, &.{});
     defer k.destroy(io);
-    const rev = try commitSignedAs(&k.repo, io, committer_line, pgp_signature);
+    const rev = try commitWith(&k.repo, io, committer_line, "gpgsig", pgp_signature);
     defer gpa.free(rev);
     const answers = try std.Io.Dir.path.join(gpa, &.{ k.home, if (builtin.target.os.tag == .windows) "gpg.exe" else "gpg" });
     defer gpa.free(answers);
@@ -803,6 +804,79 @@ test "a log shows a signature in the colour of a good one where git verify-commi
             }
         }
     }
+}
+
+test "a signature that cannot be checked ends no log and no listing: each says of it what git's says" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var k = try Keyed.create(gpa, io, .ssh, &.{});
+    defer k.destroy(io);
+    const zero = &@as([40]u8, @splat('0'));
+    const tag = "object " ++ zero ++ "\ntype commit\ntag v\n";
+    const cases = [_]struct { committer: []const u8 = committer_line, name: []const u8 = "gpgsig", value: []const u8 }{
+        // Its program is not there.
+        .{ .value = pgp_signature },
+        // With no allowed signers, and then with them and no `ssh-keygen`.
+        .{ .value = ssh_signature },
+        // Nothing says when it was signed.
+        .{ .committer = "", .value = pgp_signature },
+        .{ .committer = "committer C\n", .value = ssh_signature },
+        // The same of the tags a merge records.
+        .{ .name = "mergetag", .value = tag ++ "tagger T <t@u> 1 +0000\n\nm\n" ++ pgp_signature },
+        .{ .name = "mergetag", .value = tag ++ "tagger T <t@u> 1 +0000\n\nm\n" ++ ssh_signature },
+        .{ .name = "mergetag", .value = tag ++ "\nm\n" ++ pgp_signature },
+        .{ .name = "mergetag", .value = "no tag\n" ++ pgp_signature },
+    };
+    var revs: [cases.len][]u8 = undefined;
+    var made: usize = 0;
+    defer for (revs[0..made]) |rev| gpa.free(rev);
+    for (cases, &revs, 0..) |case, *rev, i| {
+        rev.* = try commitWith(&k.repo, io, case.committer, case.name, case.value);
+        made += 1;
+        const branch = try gpa.print("refs/heads/b{d}", .{i});
+        defer gpa.free(branch);
+        try k.repo.exec(io, &.{ "update-ref", branch, rev.* });
+    }
+    const gone = try std.Io.Dir.path.join(gpa, &.{ k.home, "gone" });
+    defer gpa.free(gone);
+    try k.config(io, "gpg.program", gone);
+    try k.config(io, "gpg.ssh.program", gone);
+    for ([_]bool{ false, true }) |allowed| {
+        if (allowed) {
+            try k.repo.writeFile(io, "keys/allowed", "");
+            const path = try std.Io.Dir.path.join(gpa, &.{ k.home, "allowed" });
+            defer gpa.free(path);
+            try k.config(io, "gpg.ssh.allowedSignersFile", path);
+        }
+        var repo = try k.open(io);
+        defer repo.deinit(io);
+        var signer = try signing.Signer.init(gpa, io, repo.configuration(), repo.topDirectory(), k.programs());
+        defer signer.deinit();
+        for (revs) |rev| {
+            errdefer std.debug.print("{s}, allowed signers {}\n", .{ rev, allowed });
+            try expectSameShown(k, io, rev);
+            const theirs = try k.repo.run(io, &.{ "log", "-1", "--format=[%G?][%GG][%GS][%GK][%GT]", rev });
+            defer gpa.free(theirs);
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var ours: std.ArrayList(u8) = .empty;
+            try pretty.formatCommit(arena.allocator(), io, .{ .db = repo.objectDatabase(), .oid = try Oid.parse(.sha1, rev), .format = "[%G?][%GG][%GS][%GK][%GT]" }, &ours, .{ .signer = &signer });
+            try testing.expectEqualStrings(std.mem.trimEnd(u8, theirs, "\r\n"), ours.items);
+        }
+        const format = "%(refname) %(signature:grade) %(signature:trustlevel)|%(signature)|";
+        const theirs = try k.repo.run(io, &.{ "for-each-ref", "--format=" ++ format });
+        defer gpa.free(theirs);
+        var ours: Io.Writer.Allocating = .init(gpa);
+        defer ours.deinit();
+        try refs_filter.listRefs(gpa, io, &ours.writer, &repo, .{ .format = format, .context = .{ .signer = &signer } });
+        try testing.expectEqualStrings(theirs, ours.written());
+    }
+
+    // The verdict says why, and never that the signature holds.
+    var verdict = try verifyHere(k, io, revs[2], false);
+    defer verdict.deinit();
+    try testing.expect(verdict.unchecked.? == error.UndatedSignature);
+    try testing.expect(!verdict.verified(.undefined));
 }
 
 test "a log's --show-signature lines are git log's, mergetags and all, for ssh signatures" {

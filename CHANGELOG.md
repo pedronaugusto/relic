@@ -83,6 +83,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.fetch.Error` and `transport.push.Error` hold `repo.hooks.InitError`. Migration: add its names to a switch without an `else`.
 - `relic_lfs.api.go_json` is gone, as strand's `json.Accept` is. Migration: read an answer with `relic_lfs.api.parseJson`.
 - `repo.state.append` and `repo.state.AppendError` may return `std.Io.File.ReadPositionalError`: the last byte of the log is read first. Migration: add its names to a switch without an `else`.
+- `commit.signing.Signer.verify`, `commit.signing.verifyCommit` and `commit.signing.verifyTag` answer a signature that could not be checked with a `Verdict` whose `unchecked` is the error they returned, and fail only with `UnknownSignature`, `OutOfMemory` and `Canceled`. Migration: `if (verdict.unchecked) |err| return err;` where you want the error.
+- `commit.signing.verifyTag` takes no hash kind. Migration: drop the argument.
 - Nothing is to do for these, unless you make the value yourself:
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
@@ -90,6 +92,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `commit.signing.Verdict.unchecked` and `commit.signing.Verdict.reached_program`: why a signature could not be checked, and whether its program was to be asked.
 - `object.Commit.author_line`, `object.Commit.Fields.author_line` and `repo.Repository.CommitRequest.author_line`: a commit's author line byte for byte, to write into another commit in place of `author`.
 - `odb.Options.use_commit_graph` and `odb.Options.max_tree_depth`, `odb.Odb.configureReads`, `odb.Odb.maxTreeDepth`.
 - `rev_walk.GraphUse`.
@@ -128,6 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A log, a ref listing or an archive goes on past a commit whose signature cannot be checked, for want of `gpg.ssh.allowedSignersFile`, of the program or of a committer to date it, and says of it what git says: `N`, `No signature`. It ended with an error.
 - `pretty.log.writeEntry` with `show_signature` shows a good signature in the colour of one though its key has no trust or has expired, as `git log` does.
 - A cherry-pick, a rebase, `commit.replay` and `commit.history` copy the author's line as it stands, as git does. A commit whose author has no name was `error.InvalidSignature`, and quotes, commas and dots around a name were dropped.
 - `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
