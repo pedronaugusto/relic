@@ -1269,9 +1269,9 @@ pub const Repository = struct {
     /// than `splitIndex.maxPercentChange` allows (20 percent unless set; 0
     /// always, 100 never) are not in it, has a new shared index written
     /// first, and the old ones `splitIndex.sharedIndexExpire` (two weeks)
-    /// has passed are removed. Returns the name of the shared index the
-    /// main file goes on standing on, which git freshens after the write.
-    fn writeSharedIfDue(repo: *Repository, io: Io, index: *index_mod.Index, options: index_mod.WriteOptions) WriteIndexError!?[hash.max_hex_len + 16]u8 {
+    /// has passed are to go. Returns those, for once the main file is in
+    /// place, or null where no new one was due.
+    fn writeSharedIfDue(repo: *Repository, io: Io, index: *index_mod.Index, options: index_mod.WriteOptions) WriteIndexError!?index_mod.Index.ExpiredShared {
         // An index put in the place of the one read has not been asked.
         repo.tweakSplitIndex(index);
         const split = index.split orelse return null;
@@ -1287,31 +1287,11 @@ pub const Repository = struct {
             100 => false,
             else => entries * max_percent < not_shared * 100,
         };
-        if (split.base) |base| if (!too_many) {
-            const prefix = "sharedindex.";
-            var name: [hash.max_hex_len + 16]u8 = @splat(0);
-            var hex: [hash.max_hex_len]u8 = undefined;
-            const digits = base.hex(&hex);
-            @memcpy(name[0..prefix.len], prefix);
-            @memcpy(name[prefix.len..][0..digits.len], digits);
-            return name;
-        };
+        if (split.base != null and !too_many) return null;
         const written_at = try index.writeShared(io, repo.gitDirectory(), .{ .lock = repo.indexLock(), .format = options });
         const text = config.get("splitindex.sharedindexexpire") orelse "2.weeks.ago";
         const expire = date_mod.parseExpiry(text, .{ .now = written_at }) orelse return error.MalformedValue;
-        try index.removeSharedBefore(io, repo.gitDirectory(), expire);
-        return null;
-    }
-
-    /// git's `freshen_shared_index`: the shared index a write stood on is
-    /// dated now, so that it outlives its expiry while it is in use.
-    /// A failure is a warning, as git's; a cancel is returned.
-    fn freshenShared(repo: *Repository, io: Io, name: *const [hash.max_hex_len + 16]u8) Io.Cancelable!void {
-        const path = std.mem.sliceTo(name, 0);
-        fs.setTimestamps(io, repo.gitDirectory(), path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => std.log.warn("could not freshen shared index '{s}': {t}", .{ path, err }),
-        };
+        return try index.expiredShared(io, repo.gitDirectory(), expire);
     }
 
     /// Which writes are synced, and how.
@@ -2464,10 +2444,17 @@ pub const Repository = struct {
             // What the index names is durable before the index is, as before a
             // ref (`refs.Transaction.commit`).
             try repo.objectDatabase().syncBatch(io);
-            const freshen = try repo.writeSharedIfDue(io, &locked.index, options);
+            var expired = try repo.writeSharedIfDue(io, &locked.index, options);
+            defer if (expired) |*files| files.deinit();
             try locked.index.commitTo(io, &locked.lock, options);
-            // Only once the file that stands on it is in place, as git's.
-            if (freshen) |name| try repo.freshenShared(io, &name);
+            // Only now that the main file stands on its shared index: what
+            // it stood on before may go, and what it stands on still is
+            // dated now, a failure there a warning, as git's.
+            if (expired) |*files| return files.remove(io, repo.gitDirectory());
+            locked.index.freshenShared(io, repo.gitDirectory()) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => std.log.warn("could not freshen the shared index: {t}", .{err}),
+            };
         }
 
         /// Give the lock up, the index file as it was unless `commit` put

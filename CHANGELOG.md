@@ -87,6 +87,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Their types have public names now, `repo.date.Context`, `repo.date.Clock` and `repo.date.Mode`: `maintenance.CountInputs.clock`, `maintenance.GcOptions.clock`, `maintenance.ReflogExpireOptions.clock`, `maintenance.RunOptions.clock`, `pretty.Context.clock`, `pretty.Context.date_mode`, `pretty.log.Choice.date_mode`, `pretty.refs.Context.clock`.
   - So has `repo.pathspec.Pathspec`: `diff.IndexOptions.paths`, `diff.TreeOptions.paths`, `rev_walk.Walk.paths`, `rev_walk.last_modified.Options.paths`, `rev_walk.path_walk.Options.paths`, `rev_walk.path_walk.PathWalk.paths`, `transport.backfill.Inputs.paths`.
   - `transport.Session.impl` has a `hooks` more, for a remote helper.
+- `index.Index.removeSharedBefore` is gone. Migration: ask `index.Index.expiredShared` before the main file is written, and call its `remove` once the file is in place.
 
 ### Added
 
@@ -114,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.FilterSource.none` and `transport.clone.FilterSource.none`: no filter runs, and a required one is refused.
 - An operation given `hooks` tells `reference-transaction` of the refs it moves, root refs such as `ORIG_HEAD` and `AUTO_MERGE` included.
 - `transport.push.Options.hooks` runs the repository's `pre-push`, after the program's own `pre_push` check.
+- `index.Index.freshenShared`: the shared file of a split index dated now.
 
 ### Changed
 
@@ -162,6 +164,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: its shared file is named by its checksum, which is always taken. The all-zero name it was given reads as no shared file, so the next read found the index empty. git 2.56 loses the entries this way.
 - `worktree.sparse_checkout` with `index.sparse` leaves a split index full, as git does. It moved the files, then failed with `error.SparseSplitIndex` and left the index as it was.
+- A split index whose write fails or is canceled keeps the shared file it stands on: files past `splitIndex.sharedIndexExpire` go once the new index is in place. Reading a split index dates its shared file now, as git does, so one read every day does not expire.
 
 ## [0.31.1] - 2026-12-23
 
