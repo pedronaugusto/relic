@@ -538,11 +538,10 @@ pub fn remove(
             const standing: Standing = if (options.delete_files) try validate(arena, io, admin, named) else .gone;
             if (standing == .other) return error.CorruptWorktree;
             if (!options.force and try hasSubmodules(arena, io, common_dir, admin, named)) return error.WorktreeHasSubmodules;
-            const cwd: Io.Dir = .cwd();
             // One that is gone has no files to delete.
-            if (standing == .ours) cwd.deleteTree(io, named.work) catch |err| switch (err) {
-                // Stopped: the worktree stays registered, for a removal
-                // asked again to finish.
+            if (standing == .ours) deleteFiles(io, named.work) catch |err| switch (err) {
+                // Stopped: the worktree stays registered, its `.git` file
+                // too, for a removal asked again to finish.
                 error.Canceled => return error.Canceled,
                 else => files_error = err,
             };
@@ -553,6 +552,39 @@ pub fn remove(
     admin_open = false;
     try worktrees_dir.deleteTree(io, name);
     if (files_error) |err| return err;
+}
+
+/// Delete the working tree at `path`, its `.git` file after everything else:
+/// that file is what says the rest is this worktree's to delete, so a
+/// removal that stopped can be asked again.
+fn deleteFiles(io: Io, path: []const u8) Io.Dir.DeleteTreeError!void {
+    const cwd: Io.Dir = .cwd();
+    open: {
+        var work = cwd.openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            // A link to it: the link goes, and nothing behind it.
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => break :open,
+            else => |e| return e,
+        };
+        defer work.close(io);
+        // Again until a pass finds nothing: names may be passed over while
+        // others go.
+        var again = true;
+        while (again) {
+            again = false;
+            var it = work.iterate();
+            while (try it.next(io)) |entry| {
+                if (std.mem.eql(u8, entry.name, ".git")) continue;
+                try work.deleteTree(io, entry.name);
+                again = true;
+            }
+        }
+    }
+    // The file and the directory go together, a cancel waiting: without the
+    // one, the other is nobody's.
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    try cwd.deleteTree(io, path);
 }
 
 /// What `prune` is asked: git's `worktree prune` options.

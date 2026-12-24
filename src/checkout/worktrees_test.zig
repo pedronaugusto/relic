@@ -405,3 +405,40 @@ test "a worktree whose gitdir file cannot be read is left out of the list, and t
     defer gone.deinit();
     try expect.equal(1, gone.deleted.len);
 }
+
+test "a removal that is canceled can be asked again and finishes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main");
+    var main_dir = try tmp.dir.openDir(io, "main", .{ .iterate = true });
+    defer main_dir.close(io);
+    var repo = try repo_mod.Repository.create(gpa, io, main_dir, .{ .default_branch = "main" });
+    defer repo.deinit(io);
+    const Remove = struct {
+        linked: Linked,
+
+        pub fn setUp(r: *@This(), _: *shakedown.FaultIo) !void {
+            try r.linked.add();
+        }
+        pub fn run(r: *@This(), run_io: Io) !void {
+            try worktrees.remove(std.testing.allocator, run_io, r.linked.repo.commonDirectory(), "x", .{});
+        }
+        pub fn check(r: *@This(), check_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            if (result) |_| {} else |_| r.run(std.testing.io) catch |err| switch (err) {
+                // The cancel landed once all of it had gone.
+                error.WorktreeNotFound => {},
+                else => |e| return e,
+            };
+            try std.testing.expect(!try r.linked.there("linked"));
+            try std.testing.expect(!try r.linked.there("main/.git/worktrees/x"));
+            try testing_io.cancelKept(check_io, result, injected);
+        }
+        pub fn tearDown(r: *@This()) void {
+            r.linked.clear();
+        }
+    };
+    var r: Remove = .{ .linked = .{ .repo = &repo, .parent = tmp.dir } };
+    try testing_io.everyCancel(gpa, io, &r);
+}
