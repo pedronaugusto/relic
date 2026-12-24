@@ -1043,3 +1043,57 @@ test "a table being merged is no table to a pack beside it, which cleans up what
     defer tags.deinit();
     try expect.equal(@as(usize, 73), tags.entries.len);
 }
+
+test "a ref past the first block of the top of a table's index is read, in a table git wrote" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
+    defer git.deinit();
+    try git.setConfig(io, "reftable.blockSize", "256");
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const head = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    for (0..400) |i| try input.print(gpa, "create refs/tags/t{d:0>3} {s}\n", .{ i, head });
+    try runWithInput(io, &git, &.{ "update-ref", "--stdin" }, input.items);
+    try git.exec(io, &.{"pack-refs"});
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    for (0..400) |i| {
+        var name: [32]u8 = undefined;
+        try std.testing.expect(try repo.refStore().read(gpa, io, try std.mem.print(&name, "refs/tags/t{d:0>3}", .{i})) != null);
+    }
+    var tags = try repo.refStore().list(gpa, io, "refs/tags/");
+    defer tags.deinit();
+    try expect.equal(@as(usize, 400), tags.entries.len);
+}
+
+test "refs with names too long for two to share a block are written, and git reads them" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const head = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var names: [6]["refs/heads/".len + 2100]u8 = undefined;
+    {
+        var tx = repo.beginRefs();
+        defer tx.deinit(io);
+        for (&names, "abcdef") |*name, letter| {
+            name["refs/heads/".len..].* = @splat(letter);
+            name[0.."refs/heads/".len].* = "refs/heads/".*;
+            try tx.create(name, .{ .direct = try hash_mod.Oid.parse(.sha1, head) });
+        }
+        try tx.commit(io, null);
+    }
+    for (&names) |*name| {
+        const read = try git.line(io, &.{ "rev-parse", "--verify", name });
+        defer gpa.free(read);
+        try std.testing.expectEqualStrings(head, read);
+    }
+}
