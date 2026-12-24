@@ -26,9 +26,18 @@ pub const Error = error{
 const dir_name = "lfs";
 const name = "lfs/locks.json";
 
+/// The largest list `read` takes, and so the bound of one `Table.save`
+/// writes.
+const max_list = 64 << 20;
+
+/// The longest path a lock is taken on. It is more than any system opens,
+/// and far less than a packet of the ssh protocol holds, where one path that
+/// did not fit would end every listing.
+pub const max_path = 4096;
+
 /// The locks as they are now, in `arena`.
 pub fn read(arena: Allocator, io: Io, git_dir: Io.Dir) Error![]const locks.Lock {
-    const bytes = (try fs.readFileAlloc(arena, io, git_dir, name, 64 << 20)) orelse return &.{};
+    const bytes = (try fs.readFileAlloc(arena, io, git_dir, name, max_list)) orelse return &.{};
     const page = locks.parseListPage(arena, .init(bytes)) catch return error.LfsStoreFailed;
     return page.locks;
 }
@@ -58,12 +67,20 @@ pub const Table = struct {
         return t;
     }
 
+    /// Errors from `save`.
+    pub const SaveError = Error || error{
+        /// The list is longer than `read` would take back: the locks are
+        /// left as they were.
+        TooManyLocks,
+    };
+
     /// Replace the locks with `list`.
-    pub fn save(t: *Table, list: []const locks.Lock) Error!void {
+    pub fn save(t: *Table, list: []const locks.Lock) SaveError!void {
         locks.writeLockList(t.file.writer(), list) catch |err| switch (err) {
             error.WriteFailed => return t.file.file_writer.err orelse error.WriteFailed,
             error.UnwritableTime => return error.UnwritableTime,
         };
+        if (t.file.file_writer.logicalPos() >= max_list) return error.TooManyLocks;
         try t.file.commit(t.io);
     }
 

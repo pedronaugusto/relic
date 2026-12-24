@@ -366,6 +366,7 @@ pub const Session = struct {
     fn lock(s: *Session, arena: Allocator, req: Request, user: Who) Error!void {
         // Kept as JSON keeps it, so the lock is found by the same path again.
         const path = try go_text.replaced(arena, req.arg("path") orelse return s.status(400, &.{}, &.{"no path"}));
+        if (path.len > lock_store.max_path) return s.status(400, &.{}, &.{"the path is too long"});
         var table = try lock_store.Table.take(s.gpa, arena, s.io, s.git_dir.get(), s.shared);
         defer table.deinit();
         for (table.list) |l| if (go_text.same(l.path, path)) {
@@ -379,7 +380,10 @@ pub const Session = struct {
             .owner = user.name,
             .locked_at = .{ .unix = s.options.caller.now() },
         };
-        try table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list, &.{taken} }));
+        table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
+            error.TooManyLocks => return s.status(507, &.{}, &.{"the repository holds no more locks"}),
+            else => |e| return e,
+        };
         try s.status(201, try lockArgs(arena, taken), null);
     }
 
@@ -417,7 +421,11 @@ pub const Session = struct {
             if (!force) return s.status(403, &.{}, &.{"the lock is someone else's"});
             if (try s.allowed(.force_unlock) == null) return;
         }
-        try table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] }));
+        table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
+            // One fewer than was read.
+            error.TooManyLocks => return error.LfsStoreFailed,
+            else => |e| return e,
+        };
         try s.status(200, try lockArgs(arena, held), null);
     }
 

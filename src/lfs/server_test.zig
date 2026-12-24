@@ -574,3 +574,39 @@ test "a batch asks the store about several of its objects at a time, a bounded n
         try expect.equal(i == 17, std.mem.find(u8, text[at..next], "\"code\":404") != null);
     }
 }
+
+test "a lock's path has a bound, and one longer than a system opens is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const w = try World.init(gpa, io);
+    defer w.deinit();
+    var store_dir = try w.tmp.dir.openDir(io, "store", .{});
+    defer store_dir.close(io);
+    var directory: server.Directory = .{ .dir = .of(store_dir) };
+    try w.serve(directory.store());
+    const url = try gpa.print("{s}/info/lfs/locks", .{w.url});
+    defer gpa.free(url);
+    var client: uplink.Client = .init(gpa, .{});
+    defer client.deinit(io);
+    for ([_]struct { usize, std.http.Status }{ .{ 70_000, .unprocessable_entity }, .{ 4097, .unprocessable_entity }, .{ 4096, .created } }) |case| {
+        const path = try gpa.alloc(u8, case[0]);
+        defer gpa.free(path);
+        @memset(path, 'p');
+        const body = try gpa.print("{{\"path\":\"{s}\"}}", .{path});
+        defer gpa.free(body);
+        var response = try client.send(io, .{
+            .method = .post,
+            .url = url,
+            .headers = &.{
+                .{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" },
+                // ada:secret
+                .{ .name = "Authorization", .value = "Basic YWRhOnNlY3JldA==" },
+            },
+            .body = .{ .bytes = body },
+        });
+        defer response.deinit(io);
+        const text = try response.collect(gpa, io, .limited(1 << 20));
+        defer gpa.free(text);
+        try expect.equal(case[1], response.status);
+    }
+}

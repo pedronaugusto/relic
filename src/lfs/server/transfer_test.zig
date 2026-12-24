@@ -502,3 +502,22 @@ test "an object the store holds cut short is asked for again, and replaced" {
     try store.vtable.write.?(store.context, io, "repo.git", &.{ .oid = oid, .size = content.len }, &again);
     try testing.expectEqual(@as(?u64, content.len), try store.size(io, "repo.git", &oid));
 }
+
+test "a lock's path that no listing could carry is refused, and the listing goes on" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var open: Open = undefined;
+    try open.init(gpa, io, "");
+    defer open.deinit(gpa, io);
+    // As long as a request's packet takes it, and too long for a listing's
+    // line, which has the lock's id beside it.
+    const long = try gpa.alloc(u8, pkt_line.max_data - 1);
+    defer gpa.free(long);
+    @memset(long, 'p');
+    @memcpy(long[0.."path=".len], "path=");
+    const said = try open.answers(gpa, io, &.{ &.{"version 1"}, &.{ "lock", long }, &.{ "lock", "path=a.bin" }, &.{"list-lock"}, &.{"quit"} });
+    defer gpa.free(said);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "status 400\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "\nlock "));
+    try testing.expect(std.mem.endsWith(u8, said, "status 200\n==\n"));
+}

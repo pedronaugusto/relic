@@ -505,6 +505,7 @@ const Call = struct {
             error.MalformedResponse => return message(c.io, c.response, .unprocessable_entity, "Unprocessable Entity"),
         };
         if (asked.path.len == 0) return message(c.io, c.response, .unprocessable_entity, "A lock needs a path");
+        if (asked.path.len > lock_store.max_path) return message(c.io, c.response, .unprocessable_entity, "The path is too long");
         var table = try c.takeLocks();
         defer table.deinit();
         for (table.list) |l| if (std.mem.eql(u8, l.path, asked.path)) {
@@ -518,7 +519,10 @@ const Call = struct {
             .owner = c.user,
             .locked_at = .{ .unix = c.b.options.caller.now() },
         };
-        try table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list, &.{taken} }));
+        table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
+            error.TooManyLocks => return message(c.io, c.response, .insufficient_storage, "The repository holds no more locks"),
+            else => |e| return e,
+        };
         return c.lockAnswer(.created, taken, null);
     }
 
@@ -576,7 +580,11 @@ const Call = struct {
             if (!asked.force) return c.lockAnswer(.forbidden, held, "lock is owned by someone else");
             if (!try c.allowed(.force_unlock)) return;
         }
-        try table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] }));
+        table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
+            // One fewer than was read.
+            error.TooManyLocks => return error.LfsStoreFailed,
+            else => |e| return e,
+        };
         return c.lockAnswer(.ok, held, null);
     }
 
