@@ -981,7 +981,7 @@ fn searchFile(s: *const Searcher, sc: *Scratch, fmt: *const Format, item: *const
                 peek_bol = peek.at;
                 if (peek.ends) show_function = false;
             }
-            if (show_function or (last_hit != 0 and lno <= last_hit + fmt.after)) {
+            if (show_function or (last_hit != 0 and lno - last_hit <= fmt.after)) {
                 try showLine(&st, line, lno, if (col) |c| c + 1 else 0, '-');
             }
         }

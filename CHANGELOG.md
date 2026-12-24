@@ -131,6 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `grep` takes any `after`, `maxInt(usize)` for everything after a match among them. The sum overflowed.
 - On Linux a file under `working-tree-encoding=UTF-16LE-BOM` with no byte order mark is read in the machine's byte order, as git reads it there. It was read big-endian and stored as other characters.
 - A date's `format:` takes the flags `-`, `_` and `0` before a conversion (`%-d`, `%_H`), as the C library does for git. It was written as it stands.
 - `commit.trailer.process` and `commit.trailer.amend`, and so a commit whose message is kept verbatim, put a trailer after a blank line where the text has no final newline, as `git interpret-trailers` and `git commit -m` do. It became the last line of the paragraph above.
