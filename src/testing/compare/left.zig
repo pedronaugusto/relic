@@ -71,11 +71,39 @@ pub const Left = struct {
         return null;
     }
 
+    /// The file or the link the working tree has at `path`.
+    pub fn fileAt(l: *const Left, path: []const u8) ?File {
+        for (l.files) |file| if (file.area == .tree and std.mem.eql(u8, file.path, path)) return file;
+        return null;
+    }
+
     pub fn conflictAt(l: *const Left, path: []const u8) bool {
         for (l.staged) |entry| if (entry.stage != 0 and std.mem.eql(u8, entry.path, path)) return true;
         return false;
     }
 };
+
+/// A moment that has these files and entries and nothing else, for a test of
+/// a rule.
+pub fn made(arena: Allocator, files: []const File, staged: []const Staged) !Left {
+    var out: Left = .{ .parts = .initFill(&.{}), .files = files, .staged = staged, .named = .empty, .on_disk = .empty, .embedded = .empty, .stopped = false };
+    var tree: std.ArrayList([]const u8) = .empty;
+    for (files) |file| {
+        try tree.append(arena, try arena.print("work/{s} file \"{s}\"", .{ file.path, file.name }));
+        try out.on_disk.put(arena, file.name, {});
+    }
+    var index: std.ArrayList([]const u8) = .empty;
+    for (staged) |entry| {
+        try index.append(arena, try arena.print("H 100644 {s} {d}\t{s}", .{ entry.name, entry.stage, entry.path }));
+        if (!entry.submodule) try out.named.put(arena, entry.name, .blob);
+        if (entry.stage != 0) out.stopped = true;
+    }
+    order.bytes([]const u8, tree.items);
+    order.bytes([]const u8, index.items);
+    out.parts.set(.tree, tree.items);
+    out.parts.set(.index, index.items);
+    return out;
+}
 
 /// `everything` lists every object the database has too, named or not, for
 /// what a gc, a repack or a prune is to keep and to drop.

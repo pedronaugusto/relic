@@ -234,6 +234,13 @@ pub const State = struct {
         ignored: bool = false,
     };
 
+    /// The plainest there is, for a test that says itself what differs.
+    pub const plain: State = made: {
+        var state: State = .{ .format = .files, .settings = .{}, .submodule = .{}, .ahead = false, .refreshed = true, .drawn = @splat(.{ .head = .one, .target = .one }) };
+        state.drawn[@backingInt(Place.sub)] = .{ .head = .absent, .target = .absent };
+        break :made state;
+    };
+
     pub fn at(state: *const State, place: Place) *const At {
         return &state.drawn[@backingInt(place)];
     }

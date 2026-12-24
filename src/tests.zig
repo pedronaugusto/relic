@@ -219,6 +219,7 @@ test {
         _ = @import("testing/every_cancel.zig");
         _ = @import("testing/compare.zig");
         _ = @import("testing/compare/state.zig");
+        _ = @import("testing/compare/kept.zig");
         _ = @import("testing/compare/on_purpose.zig");
         _ = @import("testing/canceled_text.zig");
         _ = @import("testing/streamed_objects.zig");

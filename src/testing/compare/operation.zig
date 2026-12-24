@@ -63,9 +63,12 @@ pub const Gives = struct {
     staged: bool = false,
     /// Changes in the files the index names.
     tracked: bool = false,
-    /// What a merge wrote into a file it left in conflict.
+    /// The file and the sides of a path in conflict, those that git takes
+    /// too: `rm --cached` leaves the file.
     conflicted: bool = false,
-    /// What the index has for a path with no file on the disk any more.
+    /// What the index has for a path with no file on the disk any more,
+    /// where git takes it too: it does not where a directory stands there,
+    /// or where a link above leads to a file.
     vanished: bool = false,
     /// Files the index does not name, those that git takes too.
     untracked: bool = false,
