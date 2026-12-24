@@ -656,8 +656,9 @@ pub const Notes = struct {
 
     /// `commit_notes`: when anything changed, a commit of the tree on top
     /// of the ref, and the ref moved to it with `notes: <msg>` in its log.
-    /// `null` when nothing changed. `runner`'s `reference-transaction` hook
-    /// is told of the move.
+    /// `null` when nothing changed, and `error.NotACommit` where the ref is
+    /// on a tag or another object no commit can stand on. `runner`'s
+    /// `reference-transaction` hook is told of the move.
     pub fn commit(t: *Notes, io: Io, msg: []const u8, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!?Oid {
         if (!t.dirty) return null;
         var text: std.ArrayList(u8) = .empty;
@@ -665,6 +666,7 @@ pub const Notes = struct {
         try text.appendSlice(t.gpa, msg);
         if (text.items.len != 0 and text.items[text.items.len - 1] != '\n') try text.append(t.gpa, '\n');
         const parent = try t.repo.refStore().readOid(t.gpa, io, t.ref);
+        if (parent) |p| if ((try t.repo.objectDatabase().readHeader(io, p)).type != .commit) return error.NotACommit;
         const parents: []const Oid = if (parent) |p| &.{p} else &.{};
         const result = try t.commitWith(io, parents, text.items, who);
         const log = try std.mem.concat(t.gpa, u8, &.{ "notes: ", text.items });
@@ -1515,7 +1517,8 @@ fn pairPosition(pairs: []const Pair, obj: Oid) struct { index: usize, occupied: 
 }
 
 /// `git notes merge <remote>`: merge the remote notes ref into the local
-/// one, moving the local ref unless there are conflicts.
+/// one, moving the local ref unless there are conflicts. A side that names
+/// no commit is `error.NotACommit`.
 pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, options: MergeOptions) Self.Error!MergeOutcome {
     const local_ref = try refFor(gpa, repo, options.ref);
     defer gpa.free(local_ref);
@@ -1556,26 +1559,34 @@ pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, o
         },
     };
 
+    // `lookup_commit_reference` of each side: a tag is followed to its
+    // commit, and whatever else is no notes history to merge.
+    const db = repo.objectDatabase();
+    const ours: ?Oid = if (local) |oid| (try db.peelTo(io, oid, .commit)) orelse return error.NotACommit else null;
+    const theirs: ?Oid = if (remote) |oid| (try db.peelTo(io, oid, .commit)) orelse return error.NotACommit else null;
+
     var conflicts: std.ArrayList(Oid) = .empty;
     errdefer conflicts.deinit(gpa);
     var result: Oid = undefined;
     if (local == null and remote == null) return error.BothRefsEmpty;
+    // Where one side is not there the ref takes the other's name as it is,
+    // a tag's too, as git's does.
     if (local == null) {
         result = remote.?;
     } else if (remote == null) {
         result = local.?;
     } else {
-        const bases = try rev_walk.mergeBases(gpa, io, repo.objectDatabase(), .{ .a = local.?, .b = remote.? }, .{});
+        const bases = try rev_walk.mergeBases(gpa, io, db, .{ .a = ours.?, .b = theirs.? }, .{});
         defer gpa.free(bases);
         const base: ?Oid = if (bases.len == 0) null else bases[0];
-        if (base != null and remote.?.eql(base.?)) {
-            result = local.?;
-        } else if (base != null and local.?.eql(base.?)) {
-            result = remote.?;
+        if (base != null and theirs.?.eql(base.?)) {
+            result = ours.?;
+        } else if (base != null and ours.?.eql(base.?)) {
+            result = theirs.?;
         } else {
             const base_tree: ?Oid = if (base) |b| try repo.commitTree(io, b) else null;
-            try mergeFromDiffs(gpa, io, repo, &t, strategy, base_tree, try repo.commitTree(io, local.?), try repo.commitTree(io, remote.?), local_ref, remote_ref, &commit_msg, &conflicts);
-            result = try t.commitWith(io, &.{ local.?, remote.? }, commit_msg.items, options.who);
+            try mergeFromDiffs(gpa, io, repo, &t, strategy, base_tree, try repo.commitTree(io, ours.?), try repo.commitTree(io, theirs.?), local_ref, remote_ref, &commit_msg, &conflicts);
+            result = try t.commitWith(io, &.{ ours.?, theirs.? }, commit_msg.items, options.who);
         }
     }
     const moving: head_mod.MoveInputs = .{ .new = result, .expected = .any };
@@ -2308,6 +2319,68 @@ test "a note combined line by line is freed by the allocator that read it, in a 
         try std.testing.expectEqualStrings("a\nb\nc\nz\n", copied);
     }
     try expect.equal(0, repo_gpa.deinit());
+}
+
+test "notes merge follows a tag to its commit, and refuses a side that is none, as git notes merge does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var t: Twin = undefined;
+    try Twin.init(gpa, io, &t, .files, 3);
+    defer t.deinit();
+    var objects: [3]Oid = undefined;
+    try t.blobs(io, &objects);
+    var hex: [hash.max_hex_len]u8 = undefined;
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        try r.exec(io, &.{ "notes", "add", "-m", "one", hexOf(objects[0], &hex) });
+        try r.exec(io, &.{ "tag", "-a", "-m", "t", "v1", "refs/notes/commits" });
+        try r.exec(io, &.{ "notes", "add", "-m", "two", hexOf(objects[1], &hex) });
+        try r.exec(io, &.{ "tag", "-a", "-m", "t", "v2", "refs/notes/commits" });
+        try r.exec(io, &.{ "update-ref", "refs/notes/x", "HEAD:a" });
+    }
+    var repo = try Repository.open(gpa, io, t.ours.dir, .{});
+    defer repo.deinit(io);
+    // The ref as it stands before each merge, or none, and what is merged.
+    const Case = struct { local: ?[]const u8, remote: []const u8, merges: bool };
+    for ([_]Case{
+        .{ .local = null, .remote = "v1", .merges = true },
+        .{ .local = null, .remote = "x", .merges = false },
+        .{ .local = null, .remote = "HEAD^{tree}", .merges = false },
+        .{ .local = "v1^{commit}", .remote = "v2", .merges = true },
+        .{ .local = "v2^{commit}", .remote = "v1", .merges = true },
+        .{ .local = "v2^{commit}", .remote = "HEAD:a", .merges = false },
+        .{ .local = "v1", .remote = "v2", .merges = true },
+        .{ .local = "v1", .remote = "none", .merges = true },
+    }) |case| {
+        for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+            if (case.local) |local| try r.exec(io, &.{ "update-ref", "refs/notes/commits", local }) else try r.exec(io, &.{ "update-ref", "-d", "refs/notes/commits" });
+        }
+        const said = try gitOrFailed(io, &t.git, &.{ "notes", "merge", case.remote });
+        defer gpa.free(said);
+        try expect.equal(!case.merges, std.mem.eql(u8, said, "<failed>"));
+        if (case.merges) {
+            var outcome = try merge(gpa, io, &repo, case.remote, .{ .hooks = null, .who = fixture_who });
+            outcome.deinit();
+        } else try expect.failure(error.NotACommit, merge(gpa, io, &repo, case.remote, .{ .hooks = null, .who = fixture_who }));
+        try t.expectSame(io, &.{ "rev-parse", "--verify", "-q", "refs/notes/commits" });
+    }
+    // Two histories that parted, theirs named by a tag: the merge's parents
+    // are commits.
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
+        try r.exec(io, &.{ "update-ref", "refs/notes/commits", "v1^{commit}" });
+        try r.exec(io, &.{ "notes", "add", "-m", "three", hexOf(objects[2], &hex) });
+    }
+    gpa.free(try gitOrFailed(io, &t.git, &.{ "notes", "merge", "v2" }));
+    var outcome = try merge(gpa, io, &repo, "v2", .{ .hooks = null, .who = fixture_who });
+    outcome.deinit();
+    try t.expectSameState(io, &.{"refs/notes/commits"});
+
+    // No note goes on top of a tag: a commit's parents are commits.
+    for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| try r.exec(io, &.{ "update-ref", "refs/notes/commits", "v1" });
+    const refused = try gitOrFailed(io, &t.git, &.{ "notes", "add", "-m", "three", hexOf(objects[2], &hex) });
+    defer gpa.free(refused);
+    try std.testing.expectEqualStrings("<failed>", refused);
+    try expect.failure(error.NotACommit, add(gpa, io, &repo, objects[2], .{ .hooks = null, .who = fixture_who, .contents = &.{.{ .text = "three" }} }));
+    try t.expectSame(io, &.{ "rev-parse", "refs/notes/commits" });
 }
 
 test "fuzz: any tree reads as notes or a named error, and edits keep exactly the notes a map keeps" {
