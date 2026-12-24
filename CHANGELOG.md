@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-25
+
 ### Fixed
 
 - A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: the checksum of its shared file is always taken, and the file is named by it.
@@ -2343,7 +2345,8 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.31.1...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.31.2...HEAD
+[0.31.2]: https://github.com/pedronaugusto/relic/compare/v0.31.1...v0.31.2
 [0.31.1]: https://github.com/pedronaugusto/relic/compare/v0.31.0...v0.31.1
 [0.31.0]: https://github.com/pedronaugusto/relic/compare/v0.30.1...v0.31.0
 [0.30.1]: https://github.com/pedronaugusto/relic/compare/v0.30.0...v0.30.1
