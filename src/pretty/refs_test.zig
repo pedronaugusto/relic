@@ -417,6 +417,10 @@ test "every atom git offers for refs comes out as git's for-each-ref writes it" 
     if (builtin.target.os.tag != .windows) {
         try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%F %T %D %e %R %r %u %V %G %g %C %y %U %W %w %I %p %n %t)|%(creatordate:format-local:%c %x %X %h)"});
     }
+    // the flags that fill a number, which every C library but Microsoft's has
+    if (builtin.target.os.tag != .windows) {
+        try compare(gpa, io, git, .for_each_ref, &.{"--format=%(creatordate:format:%-d %-m %-H %-M %-S %-I %-j %-e|%_d %_m %_H %_j|%0e %0d %-Od)"});
+    }
     // GNU's hours padded with a space, which glibc and Apple's C library have
     // and musl's has not: its strftime writes nothing for a conversion it
     // lacks, and git's for-each-ref, which takes nothing written as a buffer
