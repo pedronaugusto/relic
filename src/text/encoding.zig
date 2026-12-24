@@ -373,23 +373,26 @@ fn validate(e: Encoding, src: []const u8) Error!void {
 pub fn toUtf8(a: Allocator, e: Encoding, src: []const u8) Self.Error![]const u8 {
     if (src.len == 0) return src;
     try validate(e, src);
-    // git reads its `-BOM` names as plain `UTF-16`: the mark decides, and
-    // without one iconv reads big-endian.
+    // git reads `UTF-16LE-BOM` as plain `UTF-16`: the mark decides, and
+    // without one the platform's iconv does. `UTF-16BE-BOM` it only writes;
+    // here it is read alike, without a mark in the order it names.
     var body = src;
-    var endian: std.lang.Endian = .big;
+    var endian: std.lang.Endian = if (e == .utf16be_bom) .big else written_order;
     switch (e) {
         .utf16le, .utf32le => endian = .little,
-        .utf16be, .utf32be => {},
+        .utf16be, .utf32be => endian = .big,
         .utf16, .utf16le_bom, .utf16be_bom => if (std.mem.startsWith(u8, src, bom16_le)) {
             endian = .little;
             body = src[2..];
         } else if (std.mem.startsWith(u8, src, bom16_be)) {
+            endian = .big;
             body = src[2..];
         },
         .utf32 => if (std.mem.startsWith(u8, src, bom32_le)) {
             endian = .little;
             body = src[4..];
         } else if (std.mem.startsWith(u8, src, bom32_be)) {
+            endian = .big;
             body = src[4..];
         },
     }
@@ -430,8 +433,9 @@ pub fn toUtf8(a: Allocator, e: Encoding, src: []const u8) Self.Error![]const u8 
     return out.toOwnedSlice(a);
 }
 
-/// The byte order `UTF-16` and `UTF-32` are written in, with a mark: the
-/// platform iconv's, which is the platform git's.
+/// The byte order `UTF-16` and `UTF-32` are written in, with a mark, and
+/// `UTF-16` with no mark is read in: the platform iconv's, which is the
+/// platform git's. On Linux that is glibc's, the machine's own.
 pub const written_order: std.lang.Endian = if (builtin.target.os.tag == .linux) builtin.target.cpu.arch.endian() else .big;
 
 /// `src`, UTF-8 from the repository, in encoding `e` for the working tree.

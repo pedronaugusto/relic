@@ -140,6 +140,24 @@ test "UTF-16 and UTF-32 files are stored as UTF-8 and checked out as git checks 
     }
 }
 
+test "a UTF-16LE-BOM file with no mark is read in the byte order the platform's git reads it in" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const bare = try encoded(gpa, .utf16le, .order);
+    defer gpa.free(bare);
+    if (encoding.written_order == .little) {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        try testing.expectEqualStrings(text, try encoding.toUtf8(arena.allocator(), .utf16le_bom, bare));
+    }
+    // musl's iconv reads it big-endian; relic reads it there as glibc's does.
+    if ((try host()) == .musl) return;
+    var twin = try ft.Twin.init(gpa, io, &.{}, &.{ .{ ".gitattributes", attributes }, .{ "bare.u16lebom", bare } });
+    defer twin.deinit();
+    try twin.theirs.exec(io, &.{ "add", "-A" });
+    try testing.expect((try ft.relicAdd(gpa, io, twin.ours.dir, .{})).eql(try ft.treeOf(gpa, io, &twin.theirs)));
+}
+
 test "a file that breaks git's byte order mark rules is refused when it is stored, as git refuses it" {
     const gpa = testing.allocator;
     const io = testing.io;
