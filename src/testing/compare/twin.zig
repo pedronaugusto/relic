@@ -76,11 +76,49 @@ pub const Twin = struct {
     /// The harness's git, in `work`. Its `deinit` is not called: `tmp` is
     /// this twin's.
     repo: testgit.Repo,
+    /// The paths its index marks assume-unchanged, the case's.
+    marked: []const []const u8 = &.{},
 
     pub fn deinit(t: *Twin, io: Io) void {
         t.repo.dir.close(io);
         t.tmp.cleanup();
         t.* = undefined;
+    }
+
+    /// Reads `marked` again, after an operation that may have dropped a
+    /// mark or the path that had it.
+    pub fn readMarks(t: *Twin, arena: Allocator, io: Io) !void {
+        const listed = try t.repo.run(io, &.{ "ls-files", "-v" });
+        defer t.repo.gpa.free(listed);
+        var marked: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeScalar(u8, listed, '\n');
+        // `h <path>`, the letter small where the mark is.
+        while (it.next()) |line| if (std.ascii.isLower(line[0])) try marked.append(arena, try arena.dupe(u8, line[2..]));
+        t.marked = marked.items;
+    }
+
+    /// Has the index know the files' times where `state` says so. A path
+    /// marked assume-unchanged has them always: git looks at them and never
+    /// at what the file holds, so a mark set on a path nobody looked at says
+    /// that the file changed, and no command a person types leaves one. The
+    /// marks are off while the times are read, which passes over a path that
+    /// has one, and set again after. `marks_set` says whether they are there
+    /// now.
+    fn refresh(t: *Twin, arena: Allocator, io: Io, state: *const State, marks_set: bool, script: ?*Script) !void {
+        if (!state.refreshed and t.marked.len == 0) return;
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ "update-index", "-q", "--unmerged" });
+        if (marks_set and t.marked.len != 0) {
+            try argv.append(arena, "--no-assume-unchanged");
+            try argv.appendSlice(arena, t.marked);
+        }
+        try argv.append(arena, "--refresh");
+        if (t.marked.len != 0) {
+            try argv.append(arena, "--assume-unchanged");
+            try argv.appendSlice(arena, t.marked);
+        }
+        try t.repo.exec(io, argv.items);
+        if (script) |s| try s.git(argv.items);
     }
 
     /// Run git here, which is to succeed, and write it into `script`.
@@ -239,12 +277,13 @@ pub const Bench = struct {
         return .{ .tmp = tmp, .repo = b.gitIn(gpa, tmp, work) };
     }
 
-    /// `twin` again, its index knowing the files' times where `state` says
+    /// `twin` again, its index knowing the copies' times where `state` says
     /// so.
-    pub fn again(b: *Bench, gpa: Allocator, io: Io, state: *const State, twin: *const Twin) !Twin {
-        var out = try b.copied(gpa, io, twin.tmp.dir);
+    pub fn again(b: *Bench, arena: Allocator, io: Io, state: *const State, twin: *const Twin) !Twin {
+        var out = try b.copied(arena, io, twin.tmp.dir);
         errdefer out.deinit(io);
-        try refresh(io, state, &out);
+        out.marked = twin.marked;
+        try out.refresh(arena, io, state, true, null);
         return out;
     }
 
@@ -293,20 +332,19 @@ pub const Bench = struct {
             .submodule => try b.putSubmodule(gpa, io, state, &twin, script),
         };
 
+        var marked: std.ArrayList([]const u8) = .empty;
         for (drawn.places) |place| {
             const at = state.at(place);
             if (at.index == .intended) try twin.exec(io, script, &.{ "add", "-N", "-f", "--sparse", "--", place.path() });
-            if (at.assumed) if (try state.indexPath(arena, place)) |path| {
-                try twin.exec(io, script, &.{ "update-index", "--assume-unchanged", "--", path });
-            };
+            if (at.assumed) if (try state.indexPath(arena, place)) |path| try marked.append(arena, path);
         }
+        twin.marked = marked.items;
         if (state.settings.head_link) {
             try git.dir.deleteFile(io, ".git/HEAD");
             try git.dir.symLink(io, "refs/heads/main", ".git/HEAD", .{});
             try script.step("ln -sf refs/heads/main .git/HEAD", .{});
         }
-        try refresh(io, state, &twin);
-        if (state.refreshed) try script.git(&refresh_args);
+        try twin.refresh(arena, io, state, false, script);
         return twin;
     }
 
@@ -369,12 +407,6 @@ const submodule_steps =
     \\(cd s && printf 'sub2\n' > f && git add f && git commit -q -m two)
     \\(cd s && git checkout -q --detach HEAD~1)
 ;
-
-const refresh_args = [_][]const u8{ "update-index", "-q", "--unmerged", "--refresh" };
-
-fn refresh(io: Io, state: *const State, twin: *Twin) !void {
-    if (state.refreshed) try twin.repo.exec(io, &refresh_args);
-}
 
 /// What the harness and `Bench.freshIn` set up before a case, by hand.
 fn firstSteps(state: *const State, script: *Script) !void {

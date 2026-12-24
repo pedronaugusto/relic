@@ -148,32 +148,40 @@ const Pair = struct {
             .git = git,
             .relic = relic,
             .why = why,
+            .said = said.stderr,
         };
         const failure: anyerror = failure: {
-            if (kept.lost(case, .{
+            if (try kept.lost(case, .{
                 .state = &p.state,
                 .before = &before,
                 .after = &p.ours_now,
                 .model = &p.theirs_now,
                 .gives = op.gives(),
             })) break :failure error.ContentLost;
-            if (relic == .refused and p.changedByRefusal(case, &before)) break :failure error.ChangedByRefusal;
+            const changed = relic == .refused and p.changedByRefusal(case, &before);
+            // Refused with the work already stashed, it is brought back, and
+            // the index is then as git's own refusal leaves it.
+            const brought_back = changed and op.autostashes() and !p.ours_now.hasFileAndDirectory() and lefts.isStashBroughtBack(&before, &p.ours_now, &p.theirs_now);
+            if (changed and !brought_back) break :failure error.ChangedByRefusal;
             const same_end = relic == git or !op.answersAsGit();
             // Both refused, and relic's is as it was. git's is what git made
-            // of its half, which nobody has to copy.
-            if (same_end and relic == .refused and git == .refused) return .refused;
+            // of its half, which nobody has to copy. Where git refused
+            // before it stashed the two are no longer the same.
+            if (same_end and relic == .refused and git == .refused) return if (brought_back) null else .refused;
             const differs = p.partsDiffer(case, op);
             if (same_end and !differs) return relic;
             if (on_purpose.found(met)) |_| return null;
             // Where git itself loses what nobody gave up, relic, which lost
-            // nothing, is not to be measured by it.
-            if (kept.lost(null, .{
+            // nothing, is not measured by it as far as that goes.
+            const gone = try kept.losses(arena, .{
                 .state = &p.state,
                 .before = &theirs_before,
                 .after = &p.theirs_now,
                 .model = &p.theirs_now,
                 .gives = op.gives(),
-            })) return null;
+            });
+            if (on_purpose.keepsWhatGitLoses(met, gone)) return null;
+            for (gone) |loss| case.note("lost by git: {s}", .{loss.what});
             break :failure if (same_end) error.LeavesOtherThanGit else error.EndsOtherThanGit;
         };
         if (open_faults.found(met, failure)) |_| return null;
@@ -384,6 +392,7 @@ fn interrupted(c: *Comparison, case: *shakedown.Case) anyerror!void {
         const push = try op.typed(arena);
         var said = try base.repo.capture(io, push);
         said.deinit(arena);
+        try base.readMarks(arena, io);
         try script.git(push);
         op = .{ .stash_pop = .{ .index = with_index } };
     }
@@ -440,7 +449,7 @@ fn oneFault(c: *Comparison, case: *shakedown.Case, run: Interrupted, at: u64, fa
     // person to remove it. A cancel has no such reason.
     if (try removeLocks(case, &twin) and fault == .cancel) return error.LockLeft;
     const after = try lefts.read(arena, io, &twin, false);
-    if (kept.lost(case, .{ .state = run.state, .before = run.before, .after = &after, .model = run.model, .gives = run.op.gives() })) return error.ContentLost;
+    if (try kept.lost(case, .{ .state = run.state, .before = run.before, .after = &after, .model = run.model, .gives = run.op.gives() })) return error.ContentLost;
 
     // The way on: an abort where something is under way, the same again
     // where nothing is, and a hard reset where neither goes.
@@ -452,13 +461,13 @@ fn oneFault(c: *Comparison, case: *shakedown.Case, run: Interrupted, at: u64, fa
             };
             if (aborted != .done) return wayBack(c, case, &twin);
             const end = try lefts.read(arena, io, &twin, false);
-            if (kept.lost(case, .{ .state = run.state, .before = &after, .after = &end, .model = &end, .gives = back.gives() })) return error.ContentLost;
+            if (try kept.lost(case, .{ .state = run.state, .before = &after, .after = &end, .model = &end, .gives = back.gives() })) return error.ContentLost;
             return;
         }
     }
     const retried: ?Ended = runAlone(run.op, io, twin.repo.dir, &c.bench) catch null;
     const end = try lefts.read(arena, io, &twin, false);
-    if (kept.lost(case, .{ .state = run.state, .before = &after, .after = &end, .model = run.model, .gives = run.op.gives() })) return error.ContentLost;
+    if (try kept.lost(case, .{ .state = run.state, .before = &after, .after = &end, .model = run.model, .gives = run.op.gives() })) return error.ContentLost;
     if (!std.meta.eql(retried, run.clean_end)) try wayBack(c, case, &twin);
 }
 

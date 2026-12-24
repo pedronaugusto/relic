@@ -58,6 +58,9 @@ pub const Place = enum {
 
 pub const places = std.enums.values(Place);
 
+/// The longest path of a file drawn: `d/b/f`.
+pub const max_file_path = 5;
+
 /// What a tree or the index holds at a path.
 pub const Held = enum {
     one,
@@ -217,7 +220,8 @@ pub const State = struct {
     submodule: Submodule,
     /// The other branch grew from this one, which may move forward to it.
     ahead: bool,
-    /// Whether the index knows the files' times, or every one is read.
+    /// Whether the index knows the files' times, or every one is read. It
+    /// knows them wherever a path is marked assume-unchanged.
     refreshed: bool,
     drawn: [places.len]At,
 
@@ -231,6 +235,13 @@ pub const State = struct {
         disk: Disk = .as_index,
         assumed: bool = false,
         ignored: bool = false,
+    };
+
+    /// The plainest there is, for a test that says itself what differs.
+    pub const plain: State = made: {
+        var state: State = .{ .format = .files, .settings = .{}, .submodule = .{}, .ahead = false, .refreshed = true, .drawn = @splat(.{ .head = .one, .target = .one }) };
+        state.drawn[@backingInt(Place.sub)] = .{ .head = .absent, .target = .absent };
+        break :made state;
     };
 
     pub fn at(state: *const State, place: Place) *const At {
@@ -313,6 +324,21 @@ pub const State = struct {
             .head => drawn.head,
             .target => drawn.target,
             .base => if (drawn.base_as_target) drawn.target else drawn.head,
+        };
+    }
+
+    /// The path of the file or link `side` has at `place`, written into
+    /// `buffer`; null where it has none, and for a submodule.
+    pub fn filePath(state: *const State, place: Place, side: Side, buffer: *[max_file_path]u8) ?[]const u8 {
+        return switch (state.held(place, side)) {
+            .absent, .submodule, .submodule_moved => null,
+            .directory => {
+                const top = place.path();
+                @memcpy(buffer[0..top.len], top);
+                @memcpy(buffer[top.len..][0..2], "/f");
+                return buffer[0 .. top.len + 2];
+            },
+            else => place.path(),
         };
     }
 

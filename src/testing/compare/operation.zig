@@ -63,12 +63,18 @@ pub const Gives = struct {
     staged: bool = false,
     /// Changes in the files the index names.
     tracked: bool = false,
-    /// What a merge wrote into a file it left in conflict.
+    /// The file and the sides of a path in conflict, those that git takes
+    /// too: `rm --cached` leaves the file.
     conflicted: bool = false,
-    /// What the index has for a path with no file on the disk any more.
+    /// What the index has for a path with no file on the disk any more,
+    /// where git takes it too: it does not where a directory stands there,
+    /// or where a link above leads to a file.
     vanished: bool = false,
     /// Files the index does not name, those that git takes too.
     untracked: bool = false,
+    /// Ignored files that git replaces too: a checkout or a merge writes
+    /// over one without a word. A stash is to have what it takes away.
+    ignored: bool = true,
     /// Everything the real git gives up too: a force, whose reach over
     /// untracked files and submodules is git's to say, and a stash's own
     /// commits once it is popped.
@@ -185,6 +191,15 @@ pub const Op = union(enum) {
         };
     }
 
+    /// Whether it stashes the work in its way first, and brings it back.
+    pub fn autostashes(op: Op) bool {
+        return switch (op) {
+            .merge => |o| o.autostash,
+            .rebase => |o| o.autostash,
+            else => false,
+        };
+    }
+
     /// Whether what it keeps and drops of the object database is its work.
     pub fn isMaintenance(op: Op) bool {
         return switch (op) {
@@ -230,7 +245,8 @@ pub const Op = union(enum) {
             // Without `--index` what was staged apart is not put back.
             .stash_pop => .{ .as_git = true },
             .abort => .{ .staged = true, .conflicted = true },
-            .merge, .stash_push, .commit, .pick, .revert, .rebase, .gc, .repack, .prune, .pack_refs => .{},
+            .stash_push => .{ .ignored = false },
+            .merge, .commit, .pick, .revert, .rebase, .gc, .repack, .prune, .pack_refs => .{},
         };
     }
 

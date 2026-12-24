@@ -10,7 +10,10 @@ const testgit = @import("../git.zig");
 const drawn = @import("state.zig");
 const lefts = @import("left.zig");
 const operation = @import("operation.zig");
+const kept = @import("kept.zig");
+const stash = @import("../../commit/stash.zig");
 const Io = std.Io;
+const testing = std.testing;
 
 /// One operation of a comparison, as both ended it.
 pub const Met = struct {
@@ -23,6 +26,8 @@ pub const Met = struct {
     relic: operation.Ended,
     /// The error relic refused with, where it did with one.
     why: ?anyerror,
+    /// What git wrote on its standard error.
+    said: []const u8,
 };
 
 /// Whether the disk the tests run on takes `a` and `A` for one name.
@@ -66,12 +71,124 @@ pub const all = [_]Difference{
         .readme = "tree carrying two entries that differ only in case, or one whose name folds to",
         .meets = caseCollision,
     },
+    .{
+        .name = "a path staged with add -N is stashed",
+        .why = "git refuses the whole stash for it, and with it the merge or the rebase that makes one",
+        .readme = "**A stash takes a path staged with `add -N`.**",
+        .meets = intendedStashed,
+    },
+    .{
+        .name = "a stash is refused where it would lose an untracked file",
+        .why = "git writes HEAD's file over one that the stash does not have",
+        .readme = "**A stash is refused where it would lose an untracked file.**",
+        .meets = untrackedInTheWay,
+    },
 };
 
 /// The difference `met` is, or null for one nobody chose.
 pub fn found(met: Met) ?*const Difference {
     for (&all) |*difference| if (difference.meets(met)) return difference;
     return null;
+}
+
+/// Whether what relic ended with otherwise than git is that it kept the
+/// contents git lost, `gone`. Either it refused to write over a file, or it
+/// went on as git did, and the two differ at those paths and in the stash
+/// that has them, and nowhere else.
+pub fn keepsWhatGitLoses(met: Met, gone: []const kept.Loss) bool {
+    if (gone.len == 0) return false;
+    if (met.relic == .refused) {
+        // These two say in their outcome what they refuse.
+        const why = met.why orelse return met.op == .remove or met.op == .move;
+        return why == error.UntrackedWouldBeOverwritten or why == error.LocalChangesWouldBeOverwritten;
+    }
+    if (met.relic != met.git) return false;
+    for (std.enums.values(lefts.Part)) |part| {
+        if (part == .objects) continue;
+        const theirs = met.theirs.parts.get(part);
+        const ours = met.ours.parts.get(part);
+        for (theirs) |line| if (!lefts.has(ours, line) and !isAboutKept(met.op, part, line, gone)) return false;
+        for (ours) |line| if (!lefts.has(theirs, line) and !isAboutKept(met.op, part, line, gone)) return false;
+    }
+    return true;
+}
+
+fn isAboutKept(op: operation.Op, part: lefts.Part, line: []const u8, gone: []const kept.Loss) bool {
+    switch (part) {
+        .refs => return op == .stash_push and std.mem.startsWith(u8, line, "refs/stash "),
+        .logs => return op == .stash_push and std.mem.startsWith(u8, line, "refs/stash@{"),
+        else => {},
+    }
+    // A directory's line ends in `/`.
+    const path = std.mem.trimEnd(u8, lefts.pathOf(part, line) orelse return false, "/");
+    for (gone) |loss| {
+        const lost = loss.path orelse continue;
+        if (drawn.isUnder(path, lost) or drawn.isUnder(lost, path)) return true;
+    }
+    return false;
+}
+
+fn intendedStashed(met: Met) bool {
+    return gitRefusesIntended(met) and !met.ours.hasFileAndDirectory();
+}
+
+/// Whether git refused to stash because of a path staged with `add -N`
+/// whose file is there, whatever that file holds and whether `HEAD` has the
+/// path or not, and relic went on.
+pub fn gitRefusesIntended(met: Met) bool {
+    if (met.op != .stash_push and !met.op.autostashes()) return false;
+    if (met.git != .refused or met.relic == .refused) return false;
+    for (met.before.staged) |entry| {
+        if (entry.stage != 0 or !std.mem.eql(u8, entry.name, kept.no_content)) continue;
+        if (met.before.fileAt(entry.path) == null) continue;
+        // `error: Entry 'a' not uptodate. Cannot merge.`
+        const at = std.mem.find(u8, met.said, "Entry '") orelse return false;
+        const named = met.said[at + "Entry '".len ..];
+        if (std.mem.startsWith(u8, named, entry.path) and std.mem.startsWith(u8, named[entry.path.len..], "' not uptodate.")) return true;
+    }
+    return false;
+}
+
+fn untrackedInTheWay(met: Met) bool {
+    const takes: stash.Untracked = switch (met.op) {
+        .stash_push => |o| o.untracked,
+        else => if (met.op.autostashes()) .none else return false,
+    };
+    if (met.git == .refused or met.relic != .refused) return false;
+    if ((met.why orelse return false) != error.UntrackedWouldBeOverwritten) return false;
+    for (met.before.files) |file| {
+        if (file.area != .tree or met.before.entryAt(file.path) != null) continue;
+        switch (takes) {
+            .none => {},
+            .include => if (!met.state.ignores(file.path)) continue,
+            .all => continue,
+        }
+        if (!standsInTheWay(met, file.path)) continue;
+        // Still untracked there, it was in nothing's way.
+        if (met.theirs.entryAt(file.path) == null) {
+            if (met.theirs.fileAt(file.path)) |after| if (std.mem.eql(u8, after.name, file.name)) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Whether `HEAD` or the index has a file that `path`'s directory, or
+/// `path` itself, stands in the place of: one is below the other.
+fn standsInTheWay(met: Met, path: []const u8) bool {
+    for (met.before.staged) |entry| {
+        if (!entry.submodule and isAboveOrBelow(entry.path, path)) return true;
+    }
+    for (drawn.places) |place| {
+        var buffer: [drawn.max_file_path]u8 = undefined;
+        const file = met.state.filePath(place, .head, &buffer) orelse continue;
+        if (isAboveOrBelow(file, path)) return true;
+    }
+    return false;
+}
+
+fn isAboveOrBelow(a: []const u8, b: []const u8) bool {
+    return a.len != b.len and (drawn.isUnder(a, b) or drawn.isUnder(b, a));
 }
 
 fn submoduleReplaced(met: Met) bool {
@@ -126,4 +243,80 @@ test "the README says each difference from git that the comparison allows" {
         std.debug.print("README.md does not say: {s}\n", .{difference.readme});
         return error.NotInReadme;
     }
+}
+
+/// `op`, which git ended as `git` and relic as `relic`, on the plainest
+/// state, before which there was `before`.
+fn metWith(op: operation.Op, before: *const lefts.Left, git: operation.Ended, relic: operation.Ended) Met {
+    return .{ .state = &drawn.State.plain, .op = op, .before = before, .theirs = before, .ours = before, .git = git, .relic = relic, .why = null, .said = "" };
+}
+
+const plain_stash: operation.Op = .{ .stash_push = .{ .untracked = .none, .keep_index = false } };
+
+test "a stash git refuses for a path staged as coming is meant, and one it refuses for another reason is not" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const own: lefts.File = .{ .path = "a", .area = .tree, .name = "own" };
+    const coming = [_]lefts.Staged{.{ .path = "a", .name = kept.no_content, .stage = 0, .submodule = false }};
+    const before = try lefts.made(arena, &.{own}, &coming);
+    var met = metWith(plain_stash, &before, .refused, .done);
+    met.said = "error: Entry 'a' not uptodate. Cannot merge.\n";
+    try testing.expect(intendedStashed(met));
+    met.op = .{ .merge = .{ .always_commit = false, .autostash = true } };
+    try testing.expect(intendedStashed(met));
+    met.op = .{ .merge = .{ .always_commit = false, .autostash = false } };
+    try testing.expect(!intendedStashed(met));
+    met.op = plain_stash;
+    met.said = "error: Entry 'e' not uptodate. Cannot merge.\n";
+    try testing.expect(!intendedStashed(met));
+    // Staged with its content.
+    const staged = try lefts.made(arena, &.{own}, &.{.{ .path = "a", .name = "own", .stage = 0, .submodule = false }});
+    met.said = "error: Entry 'a' not uptodate. Cannot merge.\n";
+    met.before = &staged;
+    try testing.expect(!intendedStashed(met));
+}
+
+test "a stash refused for an untracked file where HEAD has one is meant, and for a file beside it is not" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const head = [_]lefts.Staged{.{ .path = "a", .name = "head", .stage = 0, .submodule = false }};
+    const after = try lefts.made(arena, &.{.{ .path = "a", .area = .tree, .name = "head" }}, &head);
+    const under = try lefts.made(arena, &.{.{ .path = "a/f", .area = .tree, .name = "own" }}, &head);
+    var met = metWith(plain_stash, &under, .done, .refused);
+    met.theirs = &after;
+    met.why = error.UntrackedWouldBeOverwritten;
+    try testing.expect(untrackedInTheWay(met));
+    // The stash takes it.
+    met.op = .{ .stash_push = .{ .untracked = .all, .keep_index = false } };
+    try testing.expect(!untrackedInTheWay(met));
+    // Nothing goes where it is.
+    const beside = try lefts.made(arena, &.{.{ .path = "n", .area = .tree, .name = "own" }}, &head);
+    met.op = plain_stash;
+    met.before = &beside;
+    try testing.expect(!untrackedInTheWay(met));
+}
+
+test "a difference where git lost a file is relic's keeping it only at that file or as a refusal to write over one" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const gone = [_]kept.Loss{.{ .path = "a", .what = "what a held" }};
+    const other: lefts.File = .{ .path = "e", .area = .tree, .name = "other" };
+    const without = try lefts.made(arena, &.{other}, &.{});
+    const with = try lefts.made(arena, &.{ .{ .path = "a", .area = .tree, .name = "own" }, other }, &.{});
+    const elsewhere = try lefts.made(arena, &.{.{ .path = "a", .area = .tree, .name = "own" }}, &.{});
+    var met = metWith(plain_stash, &with, .done, .done);
+    met.theirs = &without;
+    try testing.expect(keepsWhatGitLoses(met, &gone));
+    try testing.expect(!keepsWhatGitLoses(met, &.{}));
+    // `e` differs too, which has nothing to do with it.
+    met.ours = &elsewhere;
+    try testing.expect(!keepsWhatGitLoses(met, &gone));
+    met.relic = .refused;
+    met.why = error.UntrackedWouldBeOverwritten;
+    try testing.expect(keepsWhatGitLoses(met, &gone));
+    met.why = error.NotDir;
+    try testing.expect(!keepsWhatGitLoses(met, &gone));
 }
