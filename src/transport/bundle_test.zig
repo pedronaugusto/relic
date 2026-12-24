@@ -147,6 +147,41 @@ test "a bundle's header is git's byte for byte, and its pack unbundles in git to
     try expect.failure(error.VersionTooLow, create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "x.bundle" }, .{ .include = &.{"main"}, .filter = "blob:none", .version = .v2 }));
 }
 
+test "a prerequisite's subject is written in the log's encoding, as git bundle writes it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testgit.datedEnv(gpa, 1_700_000_000);
+    defer env.deinit();
+    var src = try history(gpa, io, &env);
+    defer src.deinit();
+    try src.writeFile(io, "message", "caf\xe9 au lait\n");
+    try src.exec(io, &.{ "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "--allow-empty", "-F", "message" });
+    try src.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "th\u{e9} vert" });
+    try src.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "last" });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_path);
+    const theirs = try gpa.print("{s}/git.bundle", .{tmp_path});
+    defer gpa.free(theirs);
+    for ([_]?[]const u8{ null, "ISO-8859-1", "UTF-8" }) |shown_in| {
+        if (shown_in) |name| try src.setConfig(io, "i18n.logOutputEncoding", name);
+        var repo = try Repository.open(gpa, io, src.dir, .{});
+        defer repo.deinit(io);
+        for ([_][]const u8{ "main~2", "main~1" }) |edge| {
+            const without = try gpa.print("^{s}", .{edge});
+            defer gpa.free(without);
+            try src.exec(io, &.{ "bundle", "create", "-q", theirs, "main", without });
+            try create(gpa, io, &repo, .{ .dir = .of(tmp.dir), .path = "relic.bundle" }, .{ .include = &.{"main"}, .exclude = &.{edge} });
+            const a = try tmp.dir.readFileAlloc(io, "git.bundle", gpa, .unlimited);
+            defer gpa.free(a);
+            const b = try tmp.dir.readFileAlloc(io, "relic.bundle", gpa, .unlimited);
+            defer gpa.free(b);
+            try std.testing.expectEqualStrings(headerOf(a), headerOf(b));
+        }
+    }
+}
+
 test "a prerequisite no ref reaches is enough in a partial clone, as git bundle unbundle takes it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

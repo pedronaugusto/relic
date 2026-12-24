@@ -199,6 +199,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The refs of the repositories an alternate borrows from itself are offered as `.have` and to a fetch's negotiation, and those an alternate hides, as git offers them; an alternate whose refs cannot be read offers none, where every fetch, and a clone with it as `reference`, failed.
 - Several remotes fetched at once with `transport.fetch.Options.missing` set each name the missing object apart, and no longer write one place together.
 - In a partial clone a bundle whose prerequisite is here but reached by no ref is taken, as git takes it, where it was `error.PrerequisitesNotConnected` for the files the remote holds. A fetch from a bundle asks its prerequisites against every ref, whatever `negotiation_restrict` leaves.
+- A bundle names each prerequisite's subject in the log's encoding (`i18n.logOutputEncoding`, else `i18n.commitEncoding`, else UTF-8), as git does, where it wrote the commit's own bytes.
 
 ## [0.31.1] - 2026-12-23
 

@@ -45,6 +45,7 @@ const fsck = @import("../object/fsck.zig");
 const index_pack = @import("../odb/index_pack.zig");
 const filter_spec = @import("../wire.zig").filter_spec;
 const message = @import("../object/message.zig");
+const pretty = @import("../pretty/pretty.zig");
 const fs = @import("../fs/fs.zig");
 const ignore = @import("../patterns.zig").ignore;
 const progress_mod = @import("../report.zig").progress;
@@ -483,6 +484,8 @@ pub const CreateError = error{
     SparseBlobMissing,
     /// Not a filter git reads.
     InvalidFilter,
+    /// `i18n.logOutputEncoding` or `i18n.commitEncoding` with no value.
+    InvalidEncodingSetting,
 } || Allocator.Error || odb_mod.Error || object_walk.Error || rev_walk.Error || rev_parse.Error || refs_mod.ReadError ||
     object.ParseError || Io.Writer.Error || fs.LockError || fs.CommitError || repo_mod.Error;
 
@@ -578,12 +581,19 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, request: 
         try w.print("@object-format={s}\n", .{@tagName(kind)});
         if (filter_text) |f| try w.print("@filter={s}\n", .{f});
     }
+    const encoding = try message.logOutputEncoding(repo.configuration());
     var haves: std.ArrayList(Oid) = .empty;
     var wants: std.ArrayList(Oid) = .empty;
     for (ordered) |b| {
         const found = try repo.objectDatabase().read(io, b);
         defer repo.objectDatabase().allocator().free(found.bytes);
-        var commit = try object.Commit.parse(gpa, kind, found.bytes);
+        // In the encoding a log is shown in, as git's `pretty_print_commit`
+        // gives it; bytes of a character set unknown here stay as they are.
+        const bytes = if (pretty.reencodeCommit(a, found.bytes, encoding)) |converted| converted.bytes else |err| switch (err) {
+            error.UnsupportedEncoding => found.bytes,
+            else => |e| return e,
+        };
+        var commit = try object.Commit.parse(gpa, kind, bytes);
         defer commit.deinit();
         const subject = try message.onelineSubject(a, commit.message);
         try w.print("-{f} {s}\n", .{ b, std.mem.trim(u8, subject, " \t\n\r") });
