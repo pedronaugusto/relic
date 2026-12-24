@@ -438,11 +438,19 @@ fn carry(
     rules.submodules = options.submodules;
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const db = repo.objectDatabase();
-    const desired = try desiredChanges(gpa, arena, io, db, index, .{ .ours = ours, .merged = merged }, options.blocked);
+    var desired = try desiredChanges(gpa, arena, io, db, index, .{ .ours = ours, .merged = merged }, options.blocked);
     const messages = try ort.dupeMessages(arena, merged.messages);
     // A conflict's stages, by path.
     var conflicted: std.array_hash_map.String(ort.Conflicted) = .empty;
     for (merged.conflicted) |c| try conflicted.put(arena, try arena.dupe(u8, c.path), c);
+    // A conflict that keeps our side changes nothing here, but one out of
+    // the working tree comes into it to be resolved.
+    for (conflicted.keys()) |path| {
+        if (desired.contains(path)) continue;
+        const entry = index.find(path) orelse continue;
+        if (entry.mode == .gitlink or !try staysOut(io, wt, entry.*)) continue;
+        try desired.put(arena, path, .{ .mode = entry.mode, .oid = entry.oid });
+    }
 
     var left_out: LeftOut = try .read(gpa, io, repo);
     defer left_out.deinit();
@@ -566,7 +574,8 @@ const Changed = struct {
 };
 
 /// Each path the merge changes, with what the merged tree has there:
-/// `null` where it has nothing.
+/// `null` where it has nothing. In `carry`, each conflict it brings into
+/// the working tree too.
 const Desired = std.array_hash_map.String(?TreeEntry);
 
 /// A path git's `verify_path` refuses is refused before the working tree is
@@ -1448,6 +1457,53 @@ test "a clean change to a skip-worktree path with no file leaves the working tre
     defer outcome.deinit();
     try expect.equal(@as(u32, 0), outcome.written);
     try std.testing.expectError(error.FileNotFound, r.dir.access(io, "far", .{}));
+}
+
+test "a conflict that keeps our side comes into a sparse working tree, as git's does" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    for ([_][]const u8{ "in/f", "out/edited", "out/deep/binary", "out/still" }) |path| try source.writeFile(io, path, "base\n");
+    try source.writeFile(io, "out/deep/binary", "\x00base");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-qm", "base" });
+    try source.exec(io, &.{ "checkout", "-qb", "side" });
+    try source.exec(io, &.{ "rm", "-q", "out/edited" });
+    try source.writeFile(io, "out/deep/binary", "\x00theirs");
+    try source.exec(io, &.{ "commit", "-qam", "theirs" });
+    try source.exec(io, &.{ "checkout", "-q", "main" });
+    try source.writeFile(io, "out/edited", "ours\n");
+    try source.writeFile(io, "out/deep/binary", "\x00ours");
+    try source.exec(io, &.{ "commit", "-qam", "ours" });
+
+    for ([_][]const u8{ "--no-sparse-index", "--sparse-index" }) |kind| {
+        var git = try testgit.Repo.copyOf(gpa, io, &source);
+        defer git.deinit();
+        var ours = try testgit.Repo.copyOf(gpa, io, &source);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &git, &ours }) |r| try r.exec(io, &.{ "sparse-checkout", "set", "--cone", kind, "in" });
+        git.report_failures = false;
+        try expect.failure(error.GitFailed, git.exec(io, &.{ "merge", "-q", "side" }));
+        var blocked: Blocked = .{};
+        var outcome = try mergeSide(gpa, io, &ours, false, &blocked);
+        defer outcome.deinit();
+        try expect.equal(2, outcome.conflicts.len);
+
+        const their_index = try git.run(io, &.{ "ls-files", "-s", "-t" });
+        defer gpa.free(their_index);
+        const our_index = try ours.run(io, &.{ "ls-files", "-s", "-t" });
+        defer gpa.free(our_index);
+        try std.testing.expectEqualStrings(their_index, our_index);
+        for ([_][]const u8{ "out/edited", "out/deep/binary", "out/still" }) |path| {
+            const theirs_bytes = try git.readOptional(io, path);
+            defer if (theirs_bytes) |b| gpa.free(b);
+            const our_bytes = try ours.readOptional(io, path);
+            defer if (our_bytes) |b| gpa.free(b);
+            try std.testing.expectEqualStrings(theirs_bytes orelse "(absent)", our_bytes orelse "(absent)");
+        }
+    }
 }
 
 test "a merge and a fast-forward in a sparse index leave git's index and working tree" {
