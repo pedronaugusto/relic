@@ -169,6 +169,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `fast.importer.import`: a marks file is where the `relative-marks` in force at its name puts it, as git has it, and `fast.importer.Options.relative_marks` goes for the options' names alone. A `no-relative-marks` later in the stream moved it from `.git/info/fast-import` to the working directory.
 - `fast.exporter.write` over many refs looks each commit's ref up by name rather than going through every ref for every commit.
 - `fast.exporter.write` with `reencode = .yes` holds a message in UTF-8 while its commit is written, not to the end of the export.
+- `patch.apply.apply` with the index as a target, or with `intent_to_add`, refuses a file whose name is a directory of the index, or that goes below one of its files, as `git apply` does, and before a file is written. The index was left with both, and no tree could be made from it.
 
 ## [0.31.1] - 2026-12-23
 

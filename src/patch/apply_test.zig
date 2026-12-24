@@ -204,6 +204,69 @@ test {
     _ = @import("input.zig");
 }
 
+test "a file is not put in the index beside a directory of its name, nor the other way round" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const made = "\nnew file mode 100644\n--- /dev/null\n+++ b/";
+    const below = "diff --git a/n/x b/n/x" ++ made ++ "n/x\n@@ -0,0 +1 @@\n+new\n";
+    const above = "diff --git a/n b/n" ++ made ++ "n\n@@ -0,0 +1 @@\n+new\n";
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "n", below, "n/x" },
+        .{ "n/x", above, "n" },
+    }) |case| {
+        const held, const patch, const new = case;
+        for ([_]struct { []const []const u8, apply_mod.Options }{
+            .{ &.{"--cached"}, .{ .target = .cached, .grants = .none } },
+            .{ &.{"--index"}, .{ .target = .index, .grants = .none } },
+            .{ &.{"-N"}, .{ .intent_to_add = true, .grants = .none } },
+        }) |way| {
+            var p = try Pair.init(gpa, io);
+            defer p.deinit();
+            try p.write(io, held, "held\n");
+            try p.both(io, &.{ "add", "-A" });
+            try p.both(io, &.{ "commit", "-q", "-m", "base" });
+            // Nothing in the working tree is in the way.
+            for ([_]*testgit.Repo{ &p.git, &p.ours }) |r| {
+                try r.dir.deleteFile(io, held);
+                if (std.mem.eql(u8, held, "n/x")) try r.dir.deleteDir(io, "n");
+            }
+
+            var git_dir = try p.git.gitDir(io);
+            defer git_dir.close(io);
+            try git_dir.writeFile(io, .{ .sub_path = "relic-test.patch", .data = patch });
+            var captured = try p.git.capture(io, &.{ "apply", way[0][0], ".git/relic-test.patch" });
+            defer captured.deinit(gpa);
+            try expect.equal(@as(@TypeOf(captured.code), 128), captured.code);
+
+            var repo = try Repository.open(gpa, io, p.ours.dir, .{});
+            defer repo.deinit(io);
+            var diag: apply_mod.Diagnostic = .init(gpa);
+            defer diag.deinit();
+            var options = way[1];
+            options.diagnostics = &diag;
+            try expect.failure(error.PatchDoesNotApply, apply_mod.apply(gpa, io, &repo, patch, options));
+            try expect.equal(apply_mod.Reason.already_in_index, diag.failures.items[0].reason);
+
+            const theirs = try p.git.run(io, &.{ "ls-files", "-s" });
+            defer gpa.free(theirs);
+            const ours = try p.ours.run(io, &.{ "ls-files", "-s" });
+            defer gpa.free(ours);
+            try std.testing.expectEqualStrings(theirs, ours);
+            // git has written the file by the time its index refuses it.
+            try expect.failure(error.FileNotFound, p.ours.dir.access(io, new, .{}));
+        }
+    }
+
+    // One that takes the other away has room.
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try p.write(io, "n", "held\n");
+    try p.both(io, &.{ "add", "-A" });
+    try p.both(io, &.{ "commit", "-q", "-m", "base" });
+    const gone = "diff --git a/n b/n\ndeleted file mode 100644\n--- a/n\n+++ /dev/null\n@@ -1 +0,0 @@\n-held\n";
+    try compare(&p, io, gone ++ below, &.{"--cached"}, .{ .target = .cached, .grants = .none });
+}
+
 test "a patch with every kind of change applies as git applies it, to the working tree, the index or the index alone" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

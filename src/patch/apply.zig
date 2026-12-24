@@ -210,7 +210,9 @@ pub const Reason = enum {
     not_in_index,
     /// "does not match index".
     does_not_match_index,
-    /// "already exists in index".
+    /// "already exists in index", or "appears as both a file and as a
+    /// directory": the index holds a file where a directory above it goes,
+    /// or a file under its name.
     already_in_index,
     /// "already exists in working directory".
     already_in_worktree,
@@ -751,13 +753,13 @@ fn checkAll(st: *State, list: []const *Entry) Error!bool {
         if (!try checkPatch(st, entry)) any_failed = true;
     }
     if (any_failed and !st.options.reject) return true;
-    if (!st.cached and try refuseWithoutRoom(st, list)) any_failed = true;
+    if (try refuseWithoutRoom(st, list)) any_failed = true;
     return any_failed;
 }
 
-/// Refuse each file that applies and has no room in the working tree, before
-/// anything is written. Whether any was. A refused rename leaves its old
-/// file where it is, so the rest are asked again.
+/// Refuse each file that applies and has no room in the index or the working
+/// tree, before anything is written. Whether any was. A refused rename
+/// leaves its old file where it is, so the rest are asked again.
 fn refuseWithoutRoom(st: *State, list: []const *Entry) Error!bool {
     var refused = false;
     var again = true;
@@ -766,7 +768,8 @@ fn refuseWithoutRoom(st: *State, list: []const *Entry) Error!bool {
         const room: Room = try .of(st.a, list);
         for (list) |entry| {
             if (entry.rejected) continue;
-            const reason = try room.refusal(st, entry) orelse continue;
+            const on_disk = if (st.cached) null else try room.refusal(st, entry);
+            const reason = on_disk orelse try room.refusalInIndex(st, entry) orelse continue;
             entry.rejected = true;
             _ = try st.fail(entry, reason);
             again = true;
@@ -776,9 +779,9 @@ fn refuseWithoutRoom(st: *State, list: []const *Entry) Error!bool {
     return refused;
 }
 
-/// What the files that apply do to the working tree's paths: the old files
-/// out of the way before anything is written, and the directories the writes
-/// need.
+/// What the files that apply do to the paths of the index and the working
+/// tree: the old files out of the way before anything is written, and the
+/// directories the writes need.
 const Room = struct {
     leaving: std.StringHashMapUnmanaged(void) = .empty,
     directories: std.StringHashMapUnmanaged(void) = .empty,
@@ -796,6 +799,38 @@ const Room = struct {
             }
         }
         return room;
+    }
+
+    /// Why the index has no room for the file `entry` puts there, or `null`:
+    /// one name cannot be a file and a directory of it. git's
+    /// `add_index_entry` refuses the second of them, with files written by
+    /// then.
+    fn refusalInIndex(room: *const Room, st: *State, entry: *const Entry) Allocator.Error!?Reason {
+        const p = &entry.p;
+        if (p.is_delete == .yes) return null;
+        // As `createFile` adds an entry, and `setAside` takes one out.
+        const intent = st.options.intent_to_add;
+        if (!st.check_index and !(intent and p.is_new == .yes)) return null;
+        const index = st.index orelse return null;
+        const name = p.new_name.?;
+        if (room.directories.contains(name)) return .already_in_index;
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, name, at, '/')) |slash| : (at = slash + 1) {
+            const above = name[0..slash];
+            if (index.find(above) != null and (intent or !room.leaving.contains(above))) return .already_in_index;
+        }
+        const under = try st.a.print("{s}/", .{name});
+        const items = index.items();
+        const from = std.sort.lowerBound(index_mod.Entry, items, under, pathOrder);
+        for (items[from..]) |held| {
+            if (!std.mem.startsWith(u8, held.path, under)) break;
+            if (held.stage == 0 and (intent or !room.leaving.contains(held.path))) return .already_in_index;
+        }
+        return null;
+    }
+
+    fn pathOrder(path: []const u8, held: index_mod.Entry) std.math.Order {
+        return std.mem.order(u8, path, held.path);
     }
 
     /// Why the file `entry` writes has no room, or `null`: something the
