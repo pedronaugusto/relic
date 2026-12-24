@@ -1327,6 +1327,57 @@ test "a push onto objects no ref names is refused when anything below them is mi
     try testing.expectEqualStrings("refs/heads/main", refs);
 }
 
+test "a ref that cannot be is refused on its own, and the rest of the push reported, as git's receive-pack does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twins = [2]testgit.Repo{ try testremote.commitsRepo(gpa, io, 0, 1), undefined };
+    defer twins[0].deinit();
+    twins[1] = try testgit.Repo.copyOf(gpa, io, &twins[0]);
+    defer twins[1].deinit();
+    const tip = try twins[0].line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    const nothing_new = "PACK\x00\x00\x00\x02\x00\x00\x00\x00";
+    var checksum: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(nothing_new, &checksum, .{});
+    const path = try twins[1].dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    var remote = try local.Remote.open(gpa, io, path, .{});
+    defer remote.deinit(io);
+    {
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/a..b\x00report-status\n", .{ zero, tip });
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/fine\n", .{ zero, tip });
+        try pkt_line.flush(&request.writer);
+        try request.writer.writeAll(nothing_new);
+        try request.writer.writeAll(&checksum);
+        const theirs = try twins[0].runInput(io, &.{ "receive-pack", "--stateless-rpc", "." }, request.written());
+        defer gpa.free(theirs);
+        const ours = try answered(gpa, io, &remote, request.written());
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(theirs, ours);
+        try testing.expect(std.mem.find(u8, ours, "ng refs/heads/a..b funny refname\n") != null);
+        try testing.expect(std.mem.find(u8, ours, "ok refs/heads/fine\n") != null);
+    }
+    // One whose file holds nothing, as a power cut leaves it, and one too
+    // long for a file: each push hears why.
+    try twins[1].writeFile(io, ".git/refs/heads/hollow", "");
+    for ([_][]const u8{ "hollow", "n" ++ &@as([299]u8, @splat('n')) }) |name| {
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/{s}\x00report-status\n", .{ zero, tip, name });
+        try pkt_line.flush(&request.writer);
+        try request.writer.writeAll(nothing_new);
+        try request.writer.writeAll(&checksum);
+        const ours = try answered(gpa, io, &remote, request.written());
+        defer gpa.free(ours);
+        try testing.expect(std.mem.find(u8, ours, "unpack ok\n") != null);
+        const refused = try gpa.print("ng refs/heads/{s} ", .{name});
+        defer gpa.free(refused);
+        try testing.expect(std.mem.find(u8, ours, refused) != null);
+    }
+}
+
 /// A repository whose `main` is `commits` commits long, a day apart, each
 /// object loose.
 fn longHistory(gpa: Allocator, io: Io, commits: usize) !testgit.Repo {

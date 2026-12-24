@@ -1300,11 +1300,19 @@ pub const Server = struct {
             var expected: refs_mod.Expected = .{ .matches = cmd.old };
             if (cmd.old.isZero() or !try s.db().exists(s.io, cmd.old)) {
                 expected = .any;
-                if (try s.remote.repo.refStore().read(s.gpa, s.io, name)) |found| {
-                    switch (found) {
+                const there = if (s.remote.repo.refStore().read(s.gpa, s.io, name)) |read| there: {
+                    switch (read orelse break :there false) {
                         .symbolic => |target| s.gpa.free(target),
                         .direct => {},
                     }
+                    break :there true;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Canceled => return error.Canceled,
+                    // There, and no ref.
+                    else => true,
+                };
+                if (there) {
                     try s.rpWarning("allowing deletion of corrupt ref", .{});
                 } else {
                     // Still staged, as git stages it: the transaction and
@@ -1681,8 +1689,14 @@ pub const Server = struct {
     fn aliasOf(s: *Server, arena: Allocator, name: []const u8) Self.Error!Alias {
         var current = name;
         for (0..5) |depth| {
-            const found = try s.remote.repo.refStore().read(s.gpa, s.io, current) orelse
-                return if (depth == 0) .direct else .{ .target = current };
+            const read = s.remote.repo.refStore().read(s.gpa, s.io, current) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                // A name no ref can have, or a file that is damaged: the
+                // update of that ref alone is refused, where it is made.
+                else => return if (depth == 0) .direct else .broken,
+            };
+            const found = read orelse return if (depth == 0) .direct else .{ .target = current };
             switch (found) {
                 .direct => return if (depth == 0) .direct else .{ .target = current },
                 .symbolic => |next| {
