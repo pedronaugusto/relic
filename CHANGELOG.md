@@ -162,6 +162,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
 - `worktree.move.move` keeps what a file outside the sparse cone holds when it is on the disk after all, as `git mv --sparse` does. Moved into the cone with its directory it was written over with the index's content.
 - `commit.reset.toTree` and `commit.stash` leave the `skip-worktree` marks alone under `sparse.expectFilesOutsideOfPatterns`, as git does.
+- `worktree.remove.remove` takes exclusions as `git rm` does: with other pathspecs it was always `error.PathspecUnmatched`, and where each pathspec was an exclusion a safe build panicked.
 
 ## [0.31.1] - 2026-12-23
 

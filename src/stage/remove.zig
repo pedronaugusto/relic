@@ -62,7 +62,8 @@ pub const Outcome = struct {
     /// tree's: its path is here and the file stays.
     removed: []const []const u8 = &.{},
     /// Pathspecs that named only entries outside the sparse-checkout cone:
-    /// git's advice to use `--sparse`, and its exit status 1.
+    /// git's advice to use `--sparse`, and its exit status 1. Pathspecs that
+    /// only exclude name everything else together, as an empty one here.
     sparse_only: []const []const u8 = &.{},
     /// When `check_local_mod` refused: the files whose staged content is
     /// neither the file's nor `HEAD`'s, those with changes staged, and
@@ -121,18 +122,14 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     const seen = try arena.alloc(pathspec_mod.How, spec.items.len);
     @memset(seen, .none);
     var picked: std.ArrayList(Picked) = .empty;
-    var sparse_seen: std.ArrayList(bool) = .empty;
-    try sparse_seen.appendNTimes(arena, false, spec.items.len);
+    // `matches_skip_worktree`: which pathspecs an entry out of the cone
+    // answers.
+    const sparse_seen = try arena.alloc(pathspec_mod.How, spec.items.len);
+    @memset(sparse_seen, .none);
     for (index.items(), 0..) |entry, i| {
         if (i > 0 and std.mem.eql(u8, index.items()[i - 1].path, entry.path)) continue;
         if (!options.sparse and entry.skip_worktree) {
-            // `matches_skip_worktree`: which pathspecs only an entry out of
-            // the cone answers.
-            const scratch = try arena.alloc(pathspec_mod.How, spec.items.len);
-            @memset(scratch, .none);
-            if (spec.howSeen(entry.path, .{}, scratch) != .none) for (scratch, sparse_seen.items) |h, *s| {
-                if (h != .none) s.* = true;
-            };
+            _ = spec.howSeen(entry.path, .{}, sparse_seen);
             continue;
         }
         if (spec.howSeen(entry.path, .{}, seen) == .none) continue;
@@ -140,13 +137,15 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     }
     var sparse_only: std.ArrayList([]const u8) = .empty;
     var seen_any = false;
-    for (options.pathspecs, seen, sparse_seen.items) |original, how, sparse| {
+    for (seen, sparse_seen, 0..) |how, sparse, i| {
         if (how != .none) {
             seen_any = true;
         } else if (options.ignore_unmatch) {
             continue;
-        } else if (sparse) {
-            try sparse_only.append(arena, original);
+        } else if (sparse != .none) {
+            // Where each pathspec is an exclusion the last item is the one
+            // for everything else, which git gives no text.
+            try sparse_only.append(arena, if (i < options.pathspecs.len) options.pathspecs[i] else "");
         } else return error.PathspecUnmatched;
         if (!options.recursive and how == .recursively) return error.NotRecursive;
     }

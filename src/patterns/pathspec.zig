@@ -126,13 +126,20 @@ pub const Pathspec = struct {
     /// `how`, and in `seen`, one per item in `parse`'s order, the strongest
     /// way each item has named a path so far: git's `seen` of
     /// `match_pathspec`, kept for a path an exclusion then takes back too,
-    /// as git keeps it.
+    /// as git keeps it. An exclusion is `fnmatch` once another item names a
+    /// path, whether or not it takes anything back: git reports none as
+    /// matching no file.
     pub fn howSeen(p: *const Pathspec, path: []const u8, flags: Flags, seen: []How) How {
+        var named = false;
         for (p.items, seen) |item, *s| {
             if (item.exclude) continue;
             const h = howItem(item, path, flags, false);
+            if (h != .none) named = true;
             if (@backingInt(h) > @backingInt(s.*)) s.* = h;
         }
+        if (named and p.has_exclude) for (p.items, seen) |item, *s| {
+            if (item.exclude) s.* = .fnmatch;
+        };
         return p.how(path, flags);
     }
 

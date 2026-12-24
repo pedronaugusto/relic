@@ -153,6 +153,13 @@ test "rm removes, keeps and refuses what git's does" {
         .{ .args = &.{"missing.txt"}, .options = .{ .pathspecs = &.{"missing.txt"}, .grants = .none } },
         .{ .args = &.{ "--ignore-unmatch", "missing.txt", "clean.txt" }, .options = .{ .pathspecs = &.{ "missing.txt", "clean.txt" }, .ignore_unmatch = true, .grants = .none } },
         .{ .args = &.{ "-n", "clean.txt" }, .options = .{ .pathspecs = &.{"clean.txt"}, .dry_run = true, .grants = .none } },
+        .{ .args = &.{ "-r", "dir", ":!dir/a.txt" }, .options = .{ .pathspecs = &.{ "dir", ":!dir/a.txt" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "dir", ":!none" }, .options = .{ .pathspecs = &.{ "dir", ":!none" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "dir", ":!dir" }, .options = .{ .pathspecs = &.{ "dir", ":!dir" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "missing.txt", ":!dir" }, .options = .{ .pathspecs = &.{ "missing.txt", ":!dir" }, .recursive = true, .grants = .none } },
+        .{ .args = &.{ "-r", "-f", ":!dir" }, .options = .{ .pathspecs = &.{":!dir"}, .recursive = true, .force = true, .grants = .none } },
+        .{ .args = &.{ "-f", ":!dir" }, .options = .{ .pathspecs = &.{":!dir"}, .force = true, .grants = .none } },
+        .{ .args = &.{ "-r", ":!*" }, .options = .{ .pathspecs = &.{":!*"}, .recursive = true, .grants = .none } },
     };
     for (cases, 0..) |case, n| {
         var theirs = try fixture();
