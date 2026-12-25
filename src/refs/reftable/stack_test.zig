@@ -951,11 +951,59 @@ test "a compaction that fails or is canceled at a directory sync leaves every ta
         const h = try seam.Seam.over(gpa, faults, .{ .plan = if (canceled) &.{} else &failed });
         defer h.destroy();
         const result = reftablestack_mod.compactIn(gpa, h.io(), store.commonDir(), .{ .kind = .sha1, .which = .all }, store.reftableOptions());
-        if (canceled) try expect.failure(error.Canceled, result) else try expect.failure(error.InputOutput, result);
+        // From the list's rename on, no cancel lands.
+        const done = canceled and nth == 2;
+        if (done) try result else if (canceled) try expect.failure(error.Canceled, result) else try expect.failure(error.InputOutput, result);
+        if (canceled) try expect.equal(@as(usize, 1), faults.fired().len);
         // The list is the old one until the second sync, and then the new
-        // one, beside the tables it took the place of.
-        try expectWholeStack(gpa, io, tmp.dir, if (nth == 1) 3 else 1, nth == 2);
+        // one, beside the tables it took the place of where the sync failed:
+        // a crash may bring the old list back.
+        try expectWholeStack(gpa, io, tmp.dir, if (nth == 1) 3 else 1, nth == 2 and !done);
     };
+}
+
+/// The base, where a cancel of the task lands as the directory is synced the
+/// second time: `tables.list` names the merged table by then.
+const CanceledAtListSync = shakedown.Layer(struct { syncs: u32 = 0, listed: bool = false, syncing: Io.Event = .unset }, .{ .dirOpenDir = openOnceCanceled });
+
+fn openOnceCanceled(userdata: ?*anyopaque, dir: Io.Dir, name: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+    const l = CanceledAtListSync.of(userdata);
+    if (std.mem.eql(u8, name, ".")) {
+        l.state.syncs += 1;
+        if (l.state.syncs == 2) {
+            l.state.listed = true;
+            const protection = l.base.swapCancelProtection(.unblocked);
+            defer _ = l.base.swapCancelProtection(protection);
+            l.state.syncing.set(l.base);
+            // The bound of a test whose cancel never comes.
+            l.base.sleep(.fromSeconds(30), .awake) catch l.base.recancel();
+        }
+    }
+    return l.base.vtable.dirOpenDir(l.base.userdata, dir, name, options);
+}
+
+test "a compaction canceled as its list is synced removes the tables it replaced, and the cancel reaches the task after it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try threeTables(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    const Compact = struct {
+        fn run(l: *CanceledAtListSync, r: *repo_mod.Repository) !void {
+            defer l.state.syncing.set(l.base);
+            const task_io = l.io();
+            const store = r.refStore();
+            try reftablestack_mod.compactIn(std.testing.allocator, task_io, store.commonDir(), .{ .kind = .sha1, .which = .all }, store.reftableOptions());
+            try task_io.checkCancel();
+        }
+    };
+    var canceled: CanceledAtListSync = .init(io, .{});
+    var task = io.concurrent(Compact.run, .{ &canceled, &repo }) catch return error.SkipZigTest;
+    canceled.state.syncing.waitUncancelable(io);
+    try expect.failure(error.Canceled, task.cancel(io));
+    try std.testing.expect(canceled.state.listed);
+    try expectWholeStack(gpa, io, tmp.dir, 1, false);
 }
 
 /// The base, where a cancel of the task lands just as the first lock of a

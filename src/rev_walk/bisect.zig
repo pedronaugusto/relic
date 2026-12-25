@@ -2035,8 +2035,30 @@ test "a cancel at any step of taking back a bisect start leaves none of it, and 
             }
             // The refs' step and each of the files' was canceled.
             try std.testing.expect(landed > 8);
+            if (format == .reftable) try expectTablesListed(io, &t);
         }
     }.inFormat);
+}
+
+/// Every table in relic's twin is one `tables.list` names: no compaction on
+/// the way left the ones it replaced.
+fn expectTablesListed(io: Io, t: *Twin) !void {
+    const gpa = std.testing.allocator;
+    const dir = try t.ours.dir.openDir(io, ".git/reftable", .{ .iterate = true });
+    defer dir.close(io);
+    const list = try dir.readFileAlloc(io, "tables.list", gpa, .limited(1 << 16));
+    defer gpa.free(list);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".ref")) continue;
+        var lines = std.mem.tokenizeScalar(u8, list, '\n');
+        while (lines.next()) |name| {
+            if (std.mem.eql(u8, name, entry.name)) break;
+        } else {
+            std.log.err("no list names {s}", .{entry.name});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "a bisect start whose commit cannot be checked out is taken back though the task is canceled" {

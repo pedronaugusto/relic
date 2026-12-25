@@ -1149,6 +1149,13 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     for (current.items[0..offset]) |name| try w.print("{s}\n", .{name});
     if (new_table) |*table| try w.print("{s}\n", .{table.target});
     for (current.items[offset + merged.len ..]) |name| try w.print("{s}\n", .{name});
+    // The last place a cancel ends the compaction: from the list's rename on
+    // it waits for the task's next one, or the old tables would stay with no
+    // list naming them. A sync that fails keeps them, since a crash may bring
+    // the old list back.
+    try list_lock.?.settle(io);
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     try list_lock.?.commit(io);
 
     // The old tables are out of the list; a reader that read the list
