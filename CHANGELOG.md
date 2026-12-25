@@ -265,7 +265,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sheet of a rebase with `update_refs` has an empty line after each `update-ref`, as git's has.
 - `reference-transaction` is told `aborted` only where git tells it: of a refusal, of `Transaction.abort` and of a prepared transaction released without a commit; a transaction that fails on its own account tells no more.
 - A hook told of `refs/stash` by `commit.stash.push` can use the index, as under `git stash push`.
-- A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: its shared file is named by its checksum, which is always taken. The all-zero name it was given reads as no shared file, so the next read found the index empty. git 2.56 loses the entries this way.
 - `worktree.sparse_checkout` with `index.sparse` leaves a split index full, as git does. It moved the files, then failed with `error.SparseSplitIndex` and left the index as it was.
 - A split index whose write fails or is canceled keeps the shared file it stands on: files past `splitIndex.sharedIndexExpire` go once the new index is in place. Reading a split index dates its shared file now, as git does, so one read every day does not expire.
 - `maintenance.repack`, `prune`, `gc` and `expireReflogs` read `.git/shallow` again before they walk, as git reads it in every process. A repository held open while another process deepened it lost the history that came. One moved while a `repack` or a `prune` runs is `error.ShallowChanged`, before anything is removed.
@@ -283,9 +282,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A pack written under the name of a cruft pack of the same entries (`odb.pack.Writer`, and so `repack` and `gc` once the objects are reached again) takes away its `.mtimes`, as git does. The objects kept their old times, and went without the grace period when next let go.
 - A `pre-receive` hook reads the objects a repository already has when its path holds a `:` (`;` on Windows) or begins with a quote: the path is quoted in `GIT_ALTERNATE_OBJECT_DIRECTORIES`, as git quotes it. The hook found none of them, and declined the push.
 - Running out of memory as a push's packs are moved in no longer leaves a `pack-<name>.keep` that nothing takes away.
-- **Reftable: every ref and reflog could be lost.** A table that `refs.Store.pack` merges, or a commit compacts, gets its name only under the lock on `tables.list`. A `git pack-refs --auto` or `refs.Store.pack` beside it took the merged table for an old one and removed it, and the list then named a table that was gone.
-- **Reftable: refs and logs of a large table read as absent.** A table whose index ends in two or three blocks, one of some tens of thousands of refs, was looked up in the first of them alone: a ref past it was not found, its log neither, and creating it again went through.
-- A reftable takes refs whose names are too long for two to share a block. Four of them, from a remote for one, made the writer fill memory; `git` still does.
 - A configuration value that starts on a continued line, or after an empty pair of quotes, has no blanks before it, as git reads it.
 - A `.gitmodules` of many thousands of submodules is read, and a submodule found in it, in proportion to its size.
 - An empty `HOME` names the root of the file system, as git has it: `config.user.locate` looks for `/.config/git/config` and `/.gitconfig`, and the credential store and cache for their files there, where all of them took the ones in the current directory of the process.
@@ -314,7 +310,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.writePaths` and `checkout` leave the entry of a path they write as the index has it already in place, with its assume-unchanged mark, as `git checkout -- <path>` does. The mark was lost.
 - A stash or an autostash brought back, whose staged file stands where `HEAD` has a directory or the other way round, leaves one of them in the index, as git does. It left both, which `git write-tree` refuses. `worktree.engine.writePaths` takes the entries above and below a path it writes out of the index for the same reason.
 - A reset, a stash and a merge leave a file outside the sparse patterns alone under `sparse.expectFilesOutsideOfPatterns`, as git does; `commit.reset.toTree`, and with it `rebase --abort` and `--skip`, wrote the committed bytes over it.
-- `worktree.move.move` keeps what a file outside the sparse cone holds when it is on the disk after all, as `git mv --sparse` does. Moved into the cone with its directory it was written over with the index's content.
 - `commit.reset.toTree` and `commit.stash` leave the `skip-worktree` marks alone under `sparse.expectFilesOutsideOfPatterns`, as git does.
 - `worktree.remove.remove` takes exclusions as `git rm` does: with other pathspecs it was always `error.PathspecUnmatched`, and where each pathspec was an exclusion a safe build panicked.
 - `worktree.remove.remove` without `sparse` leaves a file outside the sparse cone where it is when its entry has no `skip-worktree` mark, as `git rm` does.
@@ -344,7 +339,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.UpdateOptions.hook_failure` and `refusal` say which hook stopped an update and in which submodule for every hook that can: `reference-transaction`, and those of a merge and a rebase, with the update's own runner or one granted. They stayed empty for all but `post-checkout`. A hook that stops `submodule.createBranches` or a `submodule.Mover` inside a submodule is in the `failure` of the runner given.
 - A forced move by `submodule.Mover`, as in `git reset --hard --recurse-submodules`, puts right a submodule whose `HEAD` names a branch that is gone. It was `error.SubmoduleNotUpdated` with part of the working tree already written.
 - `submodule.createBranches` stops at `core.maxTreeDepth` with `error.TreeTooDeep`, as every other walk of a tree does. A commit whose trees nest tens of thousands deep ran it out of stack.
-- A fetch over dumb HTTP goes past a listed pack whose index is gone or cannot be read, and past a listing or a pack that cannot be had, to the other packs and the alternates, as git's dumb client does. An index that was none was freed twice.
 - A fetch over dumb HTTP checks loose commits, trees and tags with the same rules as a pack's, and the `.gitmodules` and `.gitattributes` trees name once every object is here. The first went unchecked, and a clone failed with `error.MalformedBlob` where such a file was in another pack than the tree that names it. What comes is held apart until all of it is here and checked, so a fetch refused or cut short leaves no object behind.
 - An empty `core.hooksPath` runs no hook, as in git. An executable at the top of the working tree named for one, `post-checkout` say, ran: on a clone, a file of the repository cloned.
 - A push to a repository on this machine without `means.programs` is refused (`error.RemoteHooksNotRun`) for a hook a relative or `~/` `core.hooksPath` holds, taken from the git directory, and for one `hook.<name>.event` declares. The push was applied and the hook never ran.
@@ -441,6 +435,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A recent Git LFS fetch (`FetchOptions.recent`) that is canceled, or cannot read a recent ref's commit, returns that error; it left that ref's objects out and succeeded.
 - `relic_lfs.transfer.pull` and `checkoutPointers` leave a pointer behind a symbolic link as it is, as git-lfs does, and `relic_lfs.locks` its write bits; they wrote the content to wherever the link leads.
 - An archive through a `tar.<name>.command` runs the command from the start and feeds it the tar as it is made, as git does, in the memory a plain tar takes; it built the whole tar in memory first. A command that stops reading before the end is `error.FilterFailed`, where git dies of it.
+
+## [0.31.2] - 2026-12-25
+
+### Fixed
+
+- A split index keeps every entry where `index.skipHash` or `feature.manyFiles` is on: the checksum of its shared file is always taken, and the file is named by it.
+- `worktree.move.move` keeps what a file outside the sparse cone holds when it is on the disk, as `git mv --sparse` does.
+- A fetch over dumb HTTP goes past a listed pack whose index is gone or cannot be read, and past a listing or a pack that cannot be had, to the other packs and the alternates, as git's dumb client does.
+- Reftable: a table that `refs.Store.pack` merges, or a commit compacts, gets its name only under the lock on `tables.list`, so a `git pack-refs --auto` or a `refs.Store.pack` beside it leaves it alone.
+- Reftable: every ref and log of a table is found, however many blocks its index ends in, and refs whose names are too long for two to share a block are written.
 
 ## [0.31.1] - 2026-12-23
 
@@ -2771,7 +2775,8 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.31.1...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.31.2...HEAD
+[0.31.2]: https://github.com/pedronaugusto/relic/compare/v0.31.1...v0.31.2
 [0.31.1]: https://github.com/pedronaugusto/relic/compare/v0.31.0...v0.31.1
 [0.31.0]: https://github.com/pedronaugusto/relic/compare/v0.30.1...v0.31.0
 [0.30.1]: https://github.com/pedronaugusto/relic/compare/v0.30.0...v0.30.1
