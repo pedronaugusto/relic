@@ -373,7 +373,11 @@ pub const CheckoutMode = union(enum) {
     replace_staged,
     /// `git checkout -f`, `read-tree --reset -u <tree>`: files with changes
     /// of their own are rewritten, and an untracked file gives way where the
-    /// tree puts one.
+    /// tree puts one. A path marked `skip-worktree` or assume-unchanged is
+    /// not given up so: where the tree changes it and its file has changes,
+    /// the checkout is `error.LocalChangesWouldBeOverwritten`. Where the tree
+    /// leaves it, a file at one marked `skip-worktree` stays as it is, unless
+    /// a sparse pattern includes it.
     force,
 };
 
@@ -1917,8 +1921,11 @@ fn compareToHead(head_paths: *const std.StringHashMapUnmanaged(TreeEntry), path:
 
 /// Whether git takes `entry` to be what the working tree holds without
 /// looking: it is outside the sparse checkout, or marked assume-unchanged.
-/// Neither a change nor a deletion of its file is seen or staged.
-fn unwatched(entry: index_mod.Entry) bool {
+/// Neither a change nor a deletion of its file is seen, staged or stashed.
+/// What would write over the file or remove it looks all the same:
+/// `verifyUpdates`, and `verifyUnwatched` where changes are otherwise given
+/// up.
+pub fn unwatched(entry: index_mod.Entry) bool {
     return entry.skip_worktree or entry.assume_valid;
 }
 
@@ -2696,7 +2703,7 @@ pub fn checkout(
 
     // Write what the tree has, in path order.
     if (options.rules.submodules != null) gitmodulesFirst(safe_path.Checked, paths);
-    try removeEmptiedDirectories(io, wt, index, paths, &wanted, force);
+    try removeEmptiedDirectories(io, wt, index, paths, &wanted, if (force) .{ .force = options.left_out } else .keep);
     try changes.settle(writing.run(paths));
     try index.addMany(staying.items);
     outcome.native_fallbacks = conv.fallbackCount();
@@ -2892,7 +2899,8 @@ fn checkoutUpdates(
 const WantedTree = struct { paths: []const safe_path.Checked, wanted: *const std.StringHashMapUnmanaged(TreeEntry) };
 
 /// What stops a forced checkout, asked before anything is touched, so that
-/// none stops half way: a submodule that would not move, and a directory
+/// none stops half way: a file the index takes unseen with changes of its own
+/// (`verifyUnwatched`), a submodule that would not move, and a directory
 /// where the tree has a file or a link, holding anything but ignored files
 /// and tracked ones the checkout removes. A single file in the way is
 /// overwritten, as `force` says.
@@ -2905,6 +2913,12 @@ fn verifyForced(
     options: CheckoutOptions,
     replaced: *Replaced,
 ) Error!void {
+    try verifyUnwatched(gpa, io, wt, inputs, .{
+        .rules = options.rules,
+        .obstructions = options.obstructions,
+        .programs = options.programs,
+        .filter_report = options.filter_report,
+    });
     if (options.rules.submodules) |mover| try verifySubmoduleMoves(gpa, io, wt, inputs, .{
         .mover = mover,
         .force = true,
@@ -2937,7 +2951,8 @@ fn verifyForced(
         // directory that replaces it holds nothing yet.
         if (!try leading.real(io, wt, if (checked.dirname()) |parent| parent.bytes else "")) continue;
         const found = try fs.statAt(io, wt, checked.bytes) orelse continue;
-        if (found.kind != .directory or try way.directoryGoes(checked.bytes)) continue;
+        if (found.kind != .directory or leavesSkipped(inputs.index, checked.bytes, tree.wanted.get(checked.bytes).?, options.left_out)) continue;
+        if (try way.directoryGoes(checked.bytes)) continue;
         if (options.obstructions) |out| try out.untracked.append(out.gpa, try out.gpa.dupe(u8, checked.bytes));
         return error.UntrackedWouldBeOverwritten;
     }
@@ -2997,14 +3012,17 @@ fn removeEmptiedDirectories(
     index: *const Index,
     paths: []const safe_path.Checked,
     wanted: *const std.StringHashMapUnmanaged(TreeEntry),
-    force: bool,
+    unchanged: Unchanged,
 ) Error!void {
     var leading: LeadingDirs = .{};
     for (paths) |checked| {
         const path = checked.bytes;
         const want = wanted.get(path).?;
         if (want.mode == .gitlink) continue;
-        if (keeps(index, path, want, force)) continue;
+        switch (unchanged) {
+            .keep => if (keeps(index, path, want)) continue,
+            .force => |left_out| if (leavesSkipped(index, path, want, left_out)) continue,
+        }
         if (!try leading.real(io, wt, std.Io.Dir.path.dirnamePosix(path) orelse "")) continue;
         if (try fs.statAt(io, wt, path)) |found| {
             if (found.kind == .directory) try removeEmptyTree(io, wt, path);
@@ -3127,15 +3145,19 @@ const CheckoutWrite = struct {
     }
 
     /// Whether `path` is left as it is: kept with its local changes, or,
-    /// with `force`, a file whose stat says it is the one the index has.
+    /// with `force`, a file whose stat says it is the one the index has or
+    /// one that stands where the index says there is none.
     fn unchanged(c: *const CheckoutWrite, path: []const u8, want: TreeEntry) Error!bool {
-        if (keeps(c.index, path, want, c.force)) return true;
+        if (!c.force and keeps(c.index, path, want)) return true;
         // A forced checkout moves every submodule to its commit, as git's
         // `oneway_merge` updates every gitlink under `--recurse-submodules`.
         if (want.mode == .gitlink and c.options.rules.submodules != null) return false;
         const entry = c.index.find(path) orelse return false;
-        if (!entry.oid.eql(want.oid) or entry.mode != want.mode or c.index.isRacy(entry.*)) return false;
+        if (!keeps(c.index, path, want)) return false;
+        const skipped = leavesSkipped(c.index, path, want, c.options.left_out);
+        if (!skipped and c.index.isRacy(entry.*)) return false;
         const on_disk = try fs.statAt(c.io, c.wt.get(), path) orelse return false;
+        if (skipped) return true;
         return entry.matchesStat(on_disk.stat, c.options.rules.statCompare());
     }
 
@@ -3408,14 +3430,31 @@ fn addSyncParents(dirs: *std.StringHashMap(bool), path: []const u8, required: bo
     }
 }
 
-/// Whether a checkout leaves `path` exactly as it is without looking at
-/// it: without `force`, a file the index already has as the tree has it
-/// keeps whatever local changes it has, as git's checkout keeps them.
-fn keeps(index: *const Index, path: []const u8, want: TreeEntry, force: bool) bool {
-    if (force) return false;
+/// Whether the index already has `path` as the tree has it. Without `force`
+/// a checkout leaves such a file exactly as it is without looking at it,
+/// with whatever local changes it has, as git's checkout keeps them.
+fn keeps(index: *const Index, path: []const u8, want: TreeEntry) bool {
     const entry = index.find(path) orelse return false;
     return entry.oid.eql(want.oid) and entry.mode == want.mode;
 }
+
+/// Whether a forced checkout leaves what stands at `path`: the index has it
+/// as the tree has it, marked `skip-worktree`, and no sparse pattern brings
+/// it back. git's `oneway_merge` writes no such entry again.
+fn leavesSkipped(index: *const Index, path: []const u8, want: TreeEntry, left_out: ?LeftOut) bool {
+    if (!keeps(index, path, want) or !index.find(path).?.skip_worktree) return false;
+    const patterns = (left_out orelse return true).patterns orelse return true;
+    return !patterns.includes(path, .file);
+}
+
+/// What a checkout does at the paths the index has as the tree has them.
+const Unchanged = union(enum) {
+    /// Leave each: `keeps`.
+    keep,
+    /// `CheckoutMode.force`, with what a sparse checkout leaves out:
+    /// `leavesSkipped`.
+    force: ?LeftOut,
+};
 
 /// How many tasks write a checkout's files: zero is four, or fewer where
 /// the machine has fewer processors. Past four, files created at once in
@@ -4556,6 +4595,53 @@ pub fn verifyUpdates(
     if (changed.items.len != 0) return error.LocalChangesWouldBeOverwritten;
     if (untracked.items.len != 0) return error.UntrackedWouldBeOverwritten;
     return error.SubmoduleNotUpdated;
+}
+
+/// What a forced update asks before it writes, git's `verify_uptodate` under
+/// `--reset`: it gives up the changes of a file, but not of one the index
+/// takes unseen (`unwatched`), whose changes nothing has shown. Such a file
+/// that holds something other than its entry, or whose directory is a file
+/// now, is `error.LocalChangesWouldBeOverwritten` where `inputs.updates`
+/// changes or removes the entry, with every such path in
+/// `options.obstructions`, sorted. One that is gone has nothing to lose, and
+/// a file past a symbolic link is looked at where the link leads, as git
+/// looks at it. Nothing on the disk is touched.
+pub fn verifyUnwatched(
+    gpa: Allocator,
+    io: Io,
+    wt: Io.Dir,
+    inputs: VerifyInputs,
+    options: VerifyOptions,
+) Self.Error!void {
+    var changed: std.ArrayList([]const u8) = .empty;
+    defer changed.deinit(gpa);
+    for (inputs.updates.keys()) |path| {
+        try io.checkCancel();
+        const entry = inputs.index.find(path) orelse continue;
+        if (!unwatched(entry.*)) continue;
+        const lost = try isUnderFile(io, wt, path) or try differsFromIndex(gpa, io, wt, .{
+            .index = inputs.index,
+            .entry = entry.*,
+            .db = inputs.db,
+            .programs = options.programs,
+            .report = options.filter_report,
+        }, options.rules);
+        if (lost) try changed.append(gpa, path);
+    }
+    if (changed.items.len == 0) return;
+    order.bytes([]const u8, changed.items);
+    if (options.obstructions) |out| {
+        try out.changed.ensureUnusedCapacity(out.gpa, changed.items.len);
+        for (changed.items) |path| out.changed.appendAssumeCapacity(try out.gpa.dupe(u8, path));
+    }
+    return error.LocalChangesWouldBeOverwritten;
+}
+
+/// Whether the first thing above `path` that is no directory is a file.
+fn isUnderFile(io: Io, wt: Io.Dir, path: []const u8) Error!bool {
+    const above = try notDirectoryAbove(io, wt, path) orelse return false;
+    const found = try fs.statAt(io, wt, above) orelse return false;
+    return found.kind != .sym_link and found.kind != .directory;
 }
 
 /// What `verifySubmoduleMoves` is told.

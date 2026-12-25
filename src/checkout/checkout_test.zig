@@ -2048,6 +2048,62 @@ fn expectGitsWay(gpa: std.mem.Allocator, io: Io, way: Way) !void {
     if (refused) try std.testing.expectEqualStrings(before, actual);
 }
 
+test "a forced checkout refuses to lose what a file marked assume-unchanged or skip-worktree has, and leaves one marked skip-worktree that stays, as git's does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    for ([_][]const u8{ "a", "d/b", "stays" }) |path| try source.writeFile(io, path, "one\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "a" });
+    for ([_][]const u8{ "a", "d/b" }) |path| try source.writeFile(io, path, "two\n");
+    try source.exec(io, &.{ "commit", "-q", "-am", "b" });
+    try source.exec(io, &.{ "tag", "b" });
+    try source.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
+
+    const Disk = enum { as_indexed, gone, changed, executable, directory, file_above };
+    for ([_][]const u8{ "--assume-unchanged", "--skip-worktree" }) |mark| for (std.enums.values(Disk)) |disk| {
+        if (disk == .executable and !Io.File.Permissions.has_executable_bit) continue;
+        errdefer std.debug.print("{s}, the file {t}\n", .{ mark, disk });
+        var theirs = try testgit.Repo.copyOf(gpa, io, &source);
+        defer theirs.deinit();
+        var ours = try testgit.Repo.copyOf(gpa, io, &source);
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
+            try r.exec(io, &.{ "update-index", mark, "a", "d/b", "stays" });
+            try r.writeFile(io, "stays", "mine\n");
+            switch (disk) {
+                .as_indexed => {},
+                .gone => try r.dir.deleteFile(io, "a"),
+                .changed => try r.writeFile(io, "a", "mine\n"),
+                .executable => if (Io.File.Permissions.has_executable_bit) try r.dir.setFilePermissions(io, "a", .fromMode(0o755), .{}),
+                .directory => {
+                    try r.dir.deleteFile(io, "a");
+                    try r.dir.createDirPath(io, "a");
+                },
+                .file_above => {
+                    try r.dir.deleteTree(io, "d");
+                    try r.writeFile(io, "d", "mine\n");
+                },
+            }
+        }
+        const before = try standing(gpa, io, &ours);
+        defer gpa.free(before);
+
+        var git = try theirs.capture(io, &.{ "checkout", "-q", "-f", "b" });
+        defer git.deinit(gpa);
+        const refused = try refusesCheckout(gpa, io, &ours, true);
+        try expect.equal(git.code != 0, refused);
+        try expect.equal(disk != .as_indexed and disk != .gone, refused);
+        const expected = try standing(gpa, io, &theirs);
+        defer gpa.free(expected);
+        const actual = try standing(gpa, io, &ours);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+        if (refused) try std.testing.expectEqualStrings(before, actual);
+    };
+}
+
 test "what gives way to a checkout, and what stops it with nothing touched, is what git's lets go" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
