@@ -633,6 +633,8 @@ const testing_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 
 /// git's cache daemon or relic's, by the name a failure gives it.
+/// The sockets have short names: a socket's path has the checkout's in it, and
+/// macOS holds 103 characters.
 const Half = struct {
     name: []const u8,
     socket: []const u8,
@@ -819,9 +821,9 @@ test "credential-cache's daemon run in process answers git's client as git's dae
     var env = try testremote.environ(gpa);
     defer env.deinit();
     try env.put("HOME", root);
-    const theirs = try gpa.print("{s}/git/socket", .{root});
+    const theirs = try gpa.print("{s}/g/s", .{root});
     defer gpa.free(theirs);
-    const ours = try gpa.print("{s}/relic/socket", .{root});
+    const ours = try gpa.print("{s}/r/s", .{root});
     defer gpa.free(ours);
     const gits: Half = .{ .name = "git's", .socket = theirs };
     const relics: Half = .{ .name = "relic's", .socket = ours };
@@ -889,7 +891,7 @@ test "credential-cache's daemon run in process answers git's client as git's dae
     try expect.failure(error.FileNotFound, Io.Dir.cwd().access(io, ours, .{}));
     // A daemon's directory is its owner's alone, and refused when looser.
     if (builtin.target.os.tag != .windows) {
-        const st = try tmp.dir.statFile(io, "relic", .{});
+        const st = try tmp.dir.statFile(io, "r", .{});
         try expect.equal(@as(u32, 0o700), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
         try tmp.dir.createDirPath(io, "open");
         try tmp.dir.setFilePermissions(io, "open", .fromMode(0o755), .{});
@@ -907,7 +909,7 @@ test "credential-cache's daemon takes a request of the most a request may be, pa
     defer tmp.cleanup();
     const root = try testremote.absolutePath(gpa, io, tmp.dir);
     defer gpa.free(root);
-    const socket = try gpa.print("{s}/relic/socket", .{root});
+    const socket = try gpa.print("{s}/r/s", .{root});
     defer gpa.free(socket);
     var daemons: cache_daemon.InProcess = .init(gpa, io);
     defer daemons.deinit();
@@ -957,7 +959,7 @@ test "credential-cache's daemon lets a credential go when its time is up, and en
     defer gpa.free(root);
     // A socket path goes into configuration text, where a backslash escapes.
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, root, '\\', '/');
-    const socket = try gpa.print("{s}/c/socket", .{root});
+    const socket = try gpa.print("{s}/c/s", .{root});
     defer gpa.free(socket);
     var clock = shakedown.Clock.init(io, .{});
     const clock_io = clock.io();
@@ -1001,7 +1003,7 @@ test "the cache client sends nothing past its request's end, whatever its input 
     defer tmp.cleanup();
     const root = try testremote.absolutePath(gpa, io, tmp.dir);
     defer gpa.free(root);
-    const socket = try gpa.print("{s}/relic/socket", .{root});
+    const socket = try gpa.print("{s}/r/s", .{root});
     defer gpa.free(socket);
     var daemons: cache_daemon.InProcess = .init(gpa, io);
     defer daemons.deinit();
@@ -1051,9 +1053,9 @@ test "the cache helper runs in process against git's daemon and relic's, and a s
     var env = try testremote.environ(gpa);
     defer env.deinit();
     try env.put("HOME", root);
-    const theirs = try gpa.print("{s}/git/socket", .{root});
+    const theirs = try gpa.print("{s}/g/s", .{root});
     defer gpa.free(theirs);
-    const ours = try gpa.print("{s}/relic/socket", .{root});
+    const ours = try gpa.print("{s}/r/s", .{root});
     defer gpa.free(ours);
     const gits: Half = .{ .name = "git's", .socket = theirs };
     const relics: Half = .{ .name = "relic's", .socket = ours };
@@ -1162,9 +1164,9 @@ test "a cache request relic writes is answered by git's daemon and relic's while
     var env = try testremote.environ(gpa);
     defer env.deinit();
     try env.put("HOME", root);
-    const theirs = try gpa.print("{s}/git/socket", .{root});
+    const theirs = try gpa.print("{s}/g/s", .{root});
     defer gpa.free(theirs);
-    const ours = try gpa.print("{s}/relic/socket", .{root});
+    const ours = try gpa.print("{s}/r/s", .{root});
     defer gpa.free(ours);
     const gits: Half = .{ .name = "git's", .socket = theirs };
     const relics: Half = .{ .name = "relic's", .socket = ours };
