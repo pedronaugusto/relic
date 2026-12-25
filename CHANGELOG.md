@@ -201,6 +201,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A hard reset (`commit.reset.toTree`) and a forced checkout (`worktree.engine.checkout`) refuse with `LocalChangesWouldBeOverwritten` to change a path marked assume-unchanged or `skip-worktree` whose file has changes, a directory in its place among them, as `git reset --hard` and `git checkout -f` do. They wrote over it.
 - A forced `worktree.engine.checkout` leaves a file at a `skip-worktree` path the tree does not change, as `git checkout -f` does. It wrote it again.
+- `commit.stash.push`, `create` and `createAutostash` take the changes of a file marked assume-unchanged for none, as `git stash` does, and leave the file as it is. They stashed them and put the file back to `HEAD`.
+- A stash that could only put back a marked path, staged otherwise than `HEAD` has it, by losing what its file holds is refused with `LocalChangesWouldBeOverwritten` before anything is made.
 - A history walk passes over a missing parent of a hidden commit, as `git rev-list` does, so a bundle, a patch series or a count that leaves such a commit out is made. It failed with `ObjectNotFound`.
 - `rev_walk.object.walk.countObjects` counts without a bitmap what it counts with one, and what `git rev-list --objects --count` does: a file at a second path that a directory of the hidden side holds is not new, nor is a tag named on the hidden side. `rev_walk.object.walk.missing` leaves out such a tag too.
 - A clone filtered by `tree:<depth>` whose commits are here already, from a `reference` repository, a bundle or a remote helper, is made: a tree the filter left out is the remote's to send. It failed with `MissingObject` and the destination was removed.

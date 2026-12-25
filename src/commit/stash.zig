@@ -515,6 +515,12 @@ const TreeEntry = worktree.TreeEntry;
 /// stash, which git reports as "No local changes to save", and then nothing
 /// changes.
 ///
+/// A path marked `skip-worktree` or assume-unchanged goes into the stash as
+/// the index has it. Its file is no change to stash and, where the index has
+/// the path as `HEAD` does, is left as it is. Where it does not, and the
+/// file holds something else again, nothing can put the path back without
+/// losing that: `error.LocalChangesWouldBeOverwritten`, with nothing changed.
+///
 /// A stash of everything, one with no `paths`, ends the cherry-pick, revert
 /// or merge that was under way, as git's `reset --hard` does here: its refs
 /// and its message go, `keep_index` or not, and `HEAD`'s log and `ORIG_HEAD`
@@ -627,7 +633,10 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     var untracked_files: std.ArrayList([]const u8) = .empty;
     if (options.untracked != .none) try collectUntracked(&ctx, options, &untracked_files);
     if (!found.changed and untracked_files.items.len == 0) return null;
-    if (saving != .create) try refuseUnstashed(&ctx, found.displaced.keys(), untracked_files.items, options.refusal);
+    if (saving != .create) {
+        try refuseUnwatched(&ctx, &found.unwatched, options.refusal);
+        try refuseUnstashed(&ctx, found.displaced.keys(), untracked_files.items, options.refusal);
+    }
 
     // `<branch>: <abbrev> <subject>`, which every message builds on.
     const branch = (try repo.refStore().currentBranch(arena, io)) orelse "(no branch)";
@@ -702,6 +711,10 @@ const Found = struct {
     /// Every tracked path whose file is not what the index has, which the
     /// working-tree commit takes from the disk.
     updates: std.ArrayList(Update) = .empty,
+    /// The paths the index takes unseen (`worktree.unwatched`) and has
+    /// otherwise than `HEAD`, to what `HEAD` has there: the reset after the
+    /// stash writes them, and the stash does not have their files.
+    unwatched: losses.Updates = .empty,
     /// What stands on the disk where a file goes back, other than a file at
     /// its path: a directory there, or a file or a symbolic link where one
     /// above it was.
@@ -732,13 +745,25 @@ fn findChanges(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), keep
         // A submodule no longer tracked is no change to stash by itself, but
         // a file standing where it was goes with the rest.
         if (!sameSide(entrySide(entry), in_head) and (entry != null or !head_link)) found.changed = true;
-        // A path left out of the working tree is what the index has. One
-        // marked by hand whose file is there is written over where the index
-        // is not `HEAD`'s, so what the file holds is taken.
-        if (entry) |e| if (e.skip_worktree) {
-            if (sameSide(entrySide(e), in_head) or try fs.statAt(ctx.io, ctx.wt.get(), path) == null) continue;
-        };
         const goes_back = in_head != null or keep_index;
+        // The file of a path the index takes unseen is what the index has.
+        if (entry) |e| if (worktree.unwatched(e.*)) {
+            if (sameSide(entrySide(e), in_head)) continue;
+            try found.unwatched.put(ctx.arena, path, head_map.get(path));
+            // The index has no content for one staged with `add -N`, so its
+            // file is asked below.
+            if (!e.intent_to_add) {
+                const there = try fs.statAt(ctx.io, ctx.wt.get(), path) != null;
+                if (e.skip_worktree and !there) continue;
+                const above = try ctx.takenAbove(path);
+                if (above) |taken| if (goes_back) try found.displaced.put(ctx.arena, taken, {});
+                // git's `update-index --remove` looks for the file of one
+                // marked assume-unchanged that is staged, and takes it out
+                // if gone.
+                if (!e.skip_worktree and (above != null or !there)) try found.updates.append(ctx.arena, .{ .path = path, .side = null });
+                continue;
+            }
+        };
         if (try ctx.takenAbove(path)) |above| {
             if (goes_back) try found.displaced.put(ctx.arena, above, {});
         } else if (try fs.statAt(ctx.io, ctx.wt.get(), path)) |there| {
@@ -758,6 +783,30 @@ fn findChanges(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), keep
         if (!sameSide(on_disk, recorded)) try found.updates.append(ctx.arena, .{ .path = path, .side = on_disk });
     }
     return found;
+}
+
+/// Refuse a stash whose reset would be refused, or would lose what it does
+/// not hold: a path the index takes unseen, staged otherwise than `HEAD` has
+/// it, whose file is not what is staged. One a sparse checkout leaves out is
+/// not written. git makes the stash first, and leaves it on the list.
+fn refuseUnwatched(ctx: *Ctx, staged: *const losses.Updates, refusal: ?*Refusal) Error!void {
+    if (staged.count() == 0) return;
+    const index = &ctx.locked.index;
+    var left_out: three_way.LeftOut = try .read(ctx.gpa, ctx.io, ctx.repo);
+    defer left_out.deinit();
+    var written: losses.Updates = .empty;
+    for (staged.keys(), staged.values()) |path, want| {
+        const out = left_out.enabled and (left_out.patterns == null or left_out.names(path));
+        if (out and index.find(path).?.skip_worktree) continue;
+        try written.put(ctx.arena, path, want);
+    }
+    var blocked: three_way.Blocked = .{};
+    errdefer if (refusal) |r| if (blocked.len != 0) r.set(blocked.path());
+    try losses.refuseUnwatched(ctx.gpa, ctx.io, ctx.repo, .{ .index = index, .updates = &written, .db = ctx.repo.objectDatabase() }, .{
+        .rules = ctx.rules,
+        .programs = ctx.grants.programs,
+        .blocked = &blocked,
+    });
 }
 
 /// Refuse a stash whose files would go back over something it does not
@@ -906,6 +955,7 @@ fn resetAfterPush(
             .index = &ctx.locked.index,
             .tree = head_tree,
             .mode = .hard,
+            .keep_assumed = true,
             .grants = ctx.grants,
         });
     } else {
@@ -927,8 +977,8 @@ fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untra
         const want = mapSide(head_map, path);
         const entry = ctx.stage0(path);
         if (sameSide(entrySide(entry), want)) {
-            // Left out of the working tree, it stays out.
-            if (entry) |e| if (e.skip_worktree) continue;
+            // Its file is no part of the stash, there or not.
+            if (entry) |e| if (worktree.unwatched(e.*)) continue;
             if (sameSide(try ctx.side(path, entry, false), want)) continue;
         }
         if (want == null) if (entry) |e| if (e.mode == .gitlink) {
@@ -1517,7 +1567,8 @@ pub const AutostashOptions = struct {
 /// stash `create` makes, with the message `autostash`, its name kept at
 /// `place`, then the index and the working tree reset to `HEAD`. Untracked
 /// files stay where they are. `null`, with nothing done, when nothing
-/// differs from `HEAD`. A ref at `place` must not be there already. Where
+/// differs from `HEAD`. A path marked `skip-worktree` or assume-unchanged is
+/// as `push` has it. A ref at `place` must not be there already. Where
 /// the reset fails, nothing is left at `place`: the work is still where it
 /// was, or, with some of it reset, on the stash list as `autostash`.
 pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, given: AutostashOptions) Self.Error!?Oid {
@@ -1565,7 +1616,7 @@ fn resetToHead(io: Io, repo: *Repository, options: AutostashOptions) Error!void 
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
     const head_tree = (try repo.headTree(io)) orelse return error.NoInitialCommit;
-    try reset.toTree(repo.allocator(), io, repo, .{ .index = &locked.index, .tree = head_tree, .mode = .hard, .grants = options.grants });
+    try reset.toTree(repo.allocator(), io, repo, .{ .index = &locked.index, .tree = head_tree, .mode = .hard, .keep_assumed = true, .grants = options.grants });
     try locked.commit(io);
 }
 

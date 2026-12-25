@@ -1170,31 +1170,109 @@ test "a stash brought back with its index keeps a file outside the sparse patter
     try expect.equal(@as(usize, 1), applied.despite_patterns.len);
 }
 
-test "a file marked skip-worktree by hand is left alone by a stash, and taken where what is staged goes back" {
+const marks = [_][]const u8{ "--assume-unchanged", "--skip-worktree" };
+
+test "a change of a file marked assume-unchanged or skip-worktree is nothing to stash, as in git, and no stash writes over it" {
     const gpa = testing.allocator;
     const io = testing.io;
+    const Disk = enum { changed, executable, gone };
     try testgit.requireGit(gpa, io);
-    var fixture = try testgit.Repo.init(gpa, io, &.{});
-    defer fixture.deinit();
-    try fixture.writeFile(io, "a.txt", "base\n");
-    try fixture.exec(io, &.{ "add", "." });
-    try fixture.exec(io, &.{ "commit", "-q", "-m", "base" });
-    for ([_]bool{ false, true }) |staged| {
-        if (staged) {
-            try fixture.exec(io, &.{ "update-index", "--no-skip-worktree", "a.txt" });
-            try fixture.writeFile(io, "a.txt", "staged\n");
-            try fixture.exec(io, &.{ "add", "a.txt" });
-        }
-        try fixture.exec(io, &.{ "update-index", "--skip-worktree", "a.txt" });
-        try fixture.writeFile(io, "a.txt", "mine\n");
-        var repo = try Repository.open(gpa, io, fixture.dir, .{});
+    for (marks) |mark| for (std.enums.values(Disk)) |disk| {
+        if (disk == .executable and !Io.File.Permissions.has_executable_bit) continue;
+        errdefer std.debug.print("{s}, the file {t}\n", .{ mark, disk });
+        var twin = try Twin.create(gpa, io, .files);
+        defer twin.destroy(gpa);
+        try twin.write(io, "a.txt", "base\n");
+        try twin.write(io, "b.txt", "base\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+        try twin.both(io, &.{ "update-index", mark, "b.txt" });
+        for ([_]*testgit.Repo{ &twin.git, &twin.relic }) |r| switch (disk) {
+            .changed => try r.writeFile(io, "b.txt", "mine\n"),
+            .executable => if (Io.File.Permissions.has_executable_bit) try r.dir.setFilePermissions(io, "b.txt", .fromMode(0o755), .{}),
+            .gone => try r.dir.deleteFile(io, "b.txt"),
+        };
+
+        var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
-        const made = try stash.push(io, &repo, .{ .who = who, .grants = .none });
-        try expect.equal(staged, made != null);
-        const text = if (staged) try fixture.run(io, &.{ "show", "stash:a.txt" }) else try fixture.readFile(io, "a.txt");
-        defer gpa.free(text);
-        try testing.expectEqualStrings("mine\n", text);
-    }
+        try twin.git.exec(io, &.{ "stash", "push", "-q" });
+        try testing.expect(try stash.push(io, &repo, .{ .who = who, .grants = .none }) == null);
+        try twin.expectNoStash(io);
+        try twin.expectSame(io, &.{ "stash", "list" });
+        try twin.expectSame(io, &.{ "ls-files", "-v", "-s" });
+        try twin.expectSameFile(io, "b.txt");
+
+        // Beside another change it is in the stash as the index has it. The
+        // file stays, by `push` with paths or none and under an autostash.
+        const Way = enum { push, paths, autostash };
+        for (std.enums.values(Way)) |way| {
+            errdefer std.debug.print("by {t}\n", .{way});
+            try twin.write(io, "a.txt", "changed\n");
+            switch (way) {
+                .push => {
+                    try twin.git.exec(io, &.{ "stash", "push", "-q" });
+                    _ = (try stash.push(io, &repo, .{ .who = who, .grants = .none })).?;
+                    try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2" });
+                },
+                .paths => _ = (try stash.push(io, &repo, .{ .who = who, .paths = &.{ "a.txt", "b.txt" }, .grants = .none })).?,
+                .autostash => _ = (try stash.createAutostash(io, &repo, stash.merge_autostash, .{ .who = who, .grants = .none })).?,
+            }
+            const put_back = try twin.relic.readFile(io, "a.txt");
+            defer gpa.free(put_back);
+            try testing.expectEqualStrings("base\n", put_back);
+            const left = try twin.relic.readOptional(io, "b.txt");
+            defer if (left) |bytes| gpa.free(bytes);
+            try testing.expectEqualStrings(switch (disk) {
+                .changed => "mine\n",
+                .executable => "base\n",
+                .gone => "(gone)",
+            }, left orelse "(gone)");
+            if (Io.File.Permissions.has_executable_bit) if (disk == .executable) try testing.expect((try twin.relic.dir.statFile(io, "b.txt", .{})).permissions.toMode() & 0o100 != 0);
+        }
+    };
+}
+
+test "a stash refuses to lose what a marked file has beside what is staged of it, as git's reset does, and makes nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Disk = enum { as_indexed, gone, changed };
+    try testgit.requireGit(gpa, io);
+    for (marks) |mark| for (std.enums.values(Disk)) |disk| {
+        errdefer std.debug.print("{s}, the file {t}\n", .{ mark, disk });
+        var twin = try Twin.create(gpa, io, .files);
+        defer twin.destroy(gpa);
+        try twin.write(io, "a.txt", "base\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+        try twin.write(io, "a.txt", "staged\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "update-index", mark, "a.txt" });
+        switch (disk) {
+            .as_indexed => {},
+            .gone => try twin.remove(io, "a.txt"),
+            .changed => try twin.write(io, "a.txt", "mine\n"),
+        }
+
+        var theirs = try twin.git.capture(io, &.{ "stash", "push", "-q" });
+        defer theirs.deinit(gpa);
+        try expect.equal(disk == .changed, theirs.code != 0);
+        var repo = try twin.open(gpa, io);
+        defer repo.deinit(io);
+        if (disk == .changed) {
+            for ([_][]const []const u8{ &.{}, &.{"a.txt"} }) |paths| {
+                var refusal: stash.Refusal = .{};
+                try expect.failure(error.LocalChangesWouldBeOverwritten, stash.push(io, &repo, .{ .who = who, .paths = paths, .refusal = &refusal, .grants = .none }));
+                try testing.expectEqualStrings("a.txt", refusal.path());
+            }
+            try expect.failure(error.LocalChangesWouldBeOverwritten, stash.createAutostash(io, &repo, stash.merge_autostash, .{ .who = who, .grants = .none }));
+            try twin.expectNoStash(io);
+        } else {
+            _ = (try stash.push(io, &repo, .{ .who = who, .grants = .none })).?;
+            try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2" });
+        }
+        try twin.expectSame(io, &.{ "ls-files", "-v", "-s" });
+        try twin.expectSameFile(io, "a.txt");
+    };
 }
 
 test "a symbolic link standing where a directory goes back is not lost by a stash" {

@@ -84,6 +84,12 @@ pub const all = [_]Difference{
         .meets = untrackedInTheWay,
     },
     .{
+        .name = "a stash leaves the file of a path marked assume-unchanged as it is",
+        .why = "git stash push writes HEAD's file over it, though it is no change to stash and the stash does not have it",
+        .readme = "**A stash never touches a file marked assume-unchanged that is no part of it.**",
+        .meets = assumedLeft,
+    },
+    .{
         .name = "an autostash stays on the list where only its index has a content",
         .why = "git drops it, and with it what was staged one way and changed again in the file",
         .readme = "**An autostash stays on the stash list where only its index has a content.**",
@@ -149,6 +155,41 @@ fn intendedStashed(met: Met) bool {
         const at = std.mem.find(u8, met.said, "Entry '") orelse return false;
         const named = met.said[at + "Entry '".len ..];
         if (std.mem.startsWith(u8, named, entry.path) and std.mem.startsWith(u8, named[entry.path.len..], "' not uptodate.")) return true;
+    }
+    return false;
+}
+
+/// Whether the two ended a push the same but for the files of paths marked
+/// assume-unchanged, which relic left as they were.
+fn assumedLeft(met: Met) bool {
+    if (met.op != .stash_push or met.git != .done or met.relic != .done) return false;
+    var apart = false;
+    for (std.enums.values(lefts.Part)) |part| {
+        if (part == .objects) continue;
+        const was = met.before.parts.get(part);
+        const theirs = met.theirs.parts.get(part);
+        const ours = met.ours.parts.get(part);
+        for (ours) |line| if (!lefts.has(theirs, line)) {
+            if (part != .tree or !lefts.has(was, line) or !isAtAssumed(met.before, line)) return false;
+            apart = true;
+        };
+        for (theirs) |line| if (!lefts.has(ours, line)) {
+            if (part != .tree or !isAtAssumed(met.before, line)) return false;
+            apart = true;
+        };
+    }
+    return apart;
+}
+
+/// Whether `line` of the working tree is at a path `before`'s index marks
+/// assume-unchanged, or above or below one.
+fn isAtAssumed(before: *const lefts.Left, line: []const u8) bool {
+    // A directory's line ends in `/`.
+    const path = std.mem.trimEnd(u8, lefts.pathOf(.tree, line) orelse return false, "/");
+    for (before.parts.get(.index)) |entry| {
+        if (!std.ascii.isLower(entry[0])) continue;
+        const marked = lefts.pathOf(.index, entry) orelse continue;
+        if (drawn.isUnder(path, marked) or drawn.isUnder(marked, path)) return true;
     }
     return false;
 }
@@ -351,6 +392,38 @@ test "a stash refused for an untracked file where HEAD has one is meant, and for
     met.op = plain_stash;
     met.before = &beside;
     try testing.expect(!untrackedInTheWay(met));
+}
+
+test "a file git's stash wrote again is meant where its path is marked assume-unchanged, and nowhere else" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const own: lefts.File = .{ .path = "a", .area = .tree, .name = "own" };
+    const head: lefts.File = .{ .path = "a", .area = .tree, .name = "head" };
+    const staged = [_]lefts.Staged{.{ .path = "a", .name = "head", .stage = 0, .submodule = false }};
+    const marked = "h 100644 head 0\ta";
+    var before = try lefts.made(arena, &.{own}, &staged);
+    before.parts.set(.index, &.{marked});
+    var written = try lefts.made(arena, &.{head}, &staged);
+    written.parts.set(.index, &.{marked});
+    var met = metWith(plain_stash, &before, .done, .done);
+    try testing.expect(!assumedLeft(met));
+    met.theirs = &written;
+    try testing.expect(assumedLeft(met));
+    met.op = .{ .rebase = .{ .autostash = true } };
+    try testing.expect(!assumedLeft(met));
+    met.op = plain_stash;
+    // relic wrote something of its own there.
+    met.ours = &written;
+    met.theirs = &before;
+    try testing.expect(!assumedLeft(met));
+    // The path is not marked.
+    const unmarked = try lefts.made(arena, &.{own}, &staged);
+    const put_back = try lefts.made(arena, &.{head}, &staged);
+    met.before = &unmarked;
+    met.ours = &unmarked;
+    met.theirs = &put_back;
+    try testing.expect(!assumedLeft(met));
 }
 
 test "an autostash kept for what was staged apart from its file is meant, and one kept for nothing is not" {
