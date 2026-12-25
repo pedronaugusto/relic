@@ -1135,8 +1135,9 @@ pub const Client = struct {
         defer guard.deinit(io);
         const said = guard.value();
         var w: Io.Writer = .fixed(&said.buf);
+        // glint-ignore: Z026 -- the buffer is full: what fits is the message
         w.print(fmt, args) catch |err| switch (err) {
-            error.WriteFailed => {}, // full: what fits is kept
+            error.WriteFailed => {},
         };
         said.len = w.end;
     }
@@ -1907,7 +1908,8 @@ pub const Client = struct {
                     // A write that failed is `finish`'s to answer: by the
                     // server's answer where one came before it, or by its
                     // reason, a cancel among them.
-                    outgoing.writer().writeAll(chunk[0..n]) catch break; // answered by `finish`
+                    // glint-ignore: Z026 -- `finish` returns why the write failed
+                    outgoing.writer().writeAll(chunk[0..n]) catch break;
                     left -= n;
                     if (request.sent) |count| count.* += n;
                     if (request.on_bytes) |cb| cb.add(n);
