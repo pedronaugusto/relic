@@ -470,6 +470,28 @@ fn socketPath(arena: Allocator, io: Io, daemon: Daemon) Error!?[]const u8 {
     return null;
 }
 
+test "a daemon's socket is named by no path too long for an address, and by the longest that fits" {
+    if (!Io.net.has_unix_sockets or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const room = @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
+    var path: [200]u8 = @splat('d');
+    path[0] = '/';
+    const cwd: Io.Dir = .cwd();
+    // The first length with no room for the zero that ends it, the longest
+    // std lets by on every system, and one far past both.
+    var taken: usize = 0;
+    for ([_]usize{ room, Io.net.UnixAddress.max_len, path.len }) |length| {
+        if (try socketPath(arena, std.testing.io, .{ .git_dir = .of(cwd), .socket = path[0..length] }) == null) continue;
+        std.debug.print("a path of {d} is taken\n", .{length});
+        taken += 1;
+    }
+    try std.testing.expect(taken == 0);
+    const longest = path[0 .. room - 1];
+    try std.testing.expectEqualStrings(longest, (try socketPath(arena, std.testing.io, .{ .git_dir = .of(cwd), .socket = longest })).?);
+}
+
 /// git for Windows' pipe name for the daemon: `\\.\pipe\` and the
 /// connection's real path, the drive's `:` as `_` and every `/` a `\`.
 /// `null` when the git directory has no real path or the name is past
