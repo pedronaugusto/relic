@@ -169,8 +169,8 @@ pub const ApplyOptions = struct {
     /// tree. `null` asks `stash.index`, which is off unless set.
     index: ?bool = null,
     refusal: ?*Refusal = null,
-    /// As for `push`, its hook told of `AUTO_MERGE`, and of `refs/stash` when
-    /// it goes.
+    /// As for `push`, its hook told of `AUTO_MERGE` where the stash changed a
+    /// file, and of `refs/stash` when it goes.
     grants: Grants,
 };
 
@@ -1061,9 +1061,13 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
     _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = plan.writes.items }, checkout_options);
     // git's `merge_switch_to_result`: the index is `unpack_trees`' result,
     // which remembers no resolutions, and `AUTO_MERGE` names the tree the
-    // merge wrote, conflicts and all.
-    ctx.locked.index.dropResolveUndo();
-    try repo.refStore().root().write(gpa, io, .auto_merge, .{ .oid = try merge.conflictedTree(gpa, io, db, &result), .hooks = options.grants.hooks });
+    // merge wrote, conflicts and all. A stash whose files are its base's is
+    // "Already up to date." to git, which then merges nothing: both stay as
+    // they are.
+    if (!stash.base_tree.eql(stash.tree)) {
+        ctx.locked.index.dropResolveUndo();
+        try repo.refStore().root().write(gpa, io, .auto_merge, .{ .oid = try merge.conflictedTree(gpa, io, db, &result), .hooks = options.grants.hooks });
+    }
 
     const result_alloc = result_arena.allocator();
     var conflicts: std.ArrayList([]const u8) = .empty;
