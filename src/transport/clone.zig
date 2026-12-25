@@ -1980,8 +1980,10 @@ test "a clone by path from a shallow repository whose .git is a file is shallow 
     var repo = try clone(gpa, io, from, by_relic.dir.borrow().*, .{ .hooks = null, .who = test_who, .means = programs });
     repo.deinit(io);
     try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
-    // The source's boundary, one commit. git writes it once more for an
-    // annotated tag at the tip, under protocol version 2.
+    // The source's boundary, one commit. The file is a set of commits, and
+    // relic writes each once. Where the source has an annotated tag at its
+    // tip, git 2.56.1 writes the same line twice under protocol version 2
+    // and once under version 0: not a rule to follow.
     const boundary = try root.dir.readFileAlloc(io, "elsewhere/shallow", gpa, .unlimited);
     defer gpa.free(boundary);
     const theirs = try by_git.dir.borrow().*.readFileAlloc(io, ".git/shallow", gpa, .unlimited);
