@@ -321,6 +321,15 @@ Everything else that needs the time takes it from the caller, with the identity.
 it, and it is the answer to which SHA-1 instructions this processor has,
 asked once.
 
+**A call waits as long as git would, and a cancel ends it.** Smart HTTP, ssh, a
+hook, a filter and a credential helper have no deadline, as in git: only
+`http.lowSpeedLimit` with `http.lowSpeedTime`, and git-lfs's timeouts for its
+own requests, end one that stands still. To limit a call, run it on a task
+(`io.concurrent`) and cancel that task: the connection is closed, a program
+the call started is killed (or ended as the `SpawnHook` it was given says),
+and the call returns `error.Canceled` unless its work was already done. What
+such a program itself left running goes on.
+
 **What is written is what git reads.** The index's bytes, a tree's entry
 order, a commit's header order, a ref file's trailing newline,
 `packed-refs`' header space. The suite proves it in both directions: an index

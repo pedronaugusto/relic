@@ -24,6 +24,10 @@ const smart_http = @import("smart_http.zig");
 /// What an operation that reaches a remote is given to reach it with.
 /// Required in every such operation's options: each program states both,
 /// `null` where it grants none.
+///
+/// The operation waits on the remote, and on the programs it runs, as long as
+/// git would: without a deadline, but for `http.lowSpeedTime`'s and git-lfs's.
+/// A caller that wants one runs it on a task and cancels that.
 pub const Means = struct {
     /// The permission to run programs, and the environment they and
     /// relic read: `GIT_SSH_COMMAND`, `GIT_ASKPASS`, the proxies' variables.
