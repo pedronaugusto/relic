@@ -609,9 +609,12 @@ pub fn dev(b: *std.Build, tools: type) void {
     }
     test_step.dependOn(examples_step);
 
-    const setup = b.addExecutable(.{ .name = "ci-setup", .root_module = b.createModule(.{ .root_source_file = p.path("ci/setup.zig"), .target = b.graph.host, .optimize = .safe }) });
+    // The host's, but x86_64 Linux where the lint reads the types: the installer is then
+    // linted on every machine as on a hosted one.
+    const host = preflight.toolTarget(b);
+    const setup = b.addExecutable(.{ .name = "ci-setup", .root_module = b.createModule(.{ .root_source_file = p.path("ci/setup.zig"), .target = host, .optimize = .safe }) });
     // The release the comparisons are held to, which setup installs.
-    setup.root_module.addImport("git_release", b.createModule(.{ .root_source_file = p.path("src/testing/git_release.zig"), .target = b.graph.host, .optimize = .safe }));
+    setup.root_module.addImport("git_release", b.createModule(.{ .root_source_file = p.path("src/testing/git_release.zig"), .target = host, .optimize = .safe }));
     const prepare = b.addRunArtifact(setup);
     prepare.addPassthruArgs();
     b.step("ci-setup", "Install cached Git and LFS tools").dependOn(&prepare.step);
