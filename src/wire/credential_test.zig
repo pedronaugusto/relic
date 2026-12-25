@@ -1097,6 +1097,59 @@ test "the cache helper runs in process against git's daemon and relic's, and a s
     }
 }
 
+test "a cache socket whose path is too long for an address is used through git's own client, and relic's daemon refuses it" {
+    // On Windows no path is.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try testremote.absolutePath(gpa, io, tmp.dir);
+    defer gpa.free(root);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    try env.put("HOME", root);
+    const clients: Clients = .init(gpa, io, tmp.dir, &env);
+    const room = @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
+    // The first length with no room for the zero that ends it, the longest
+    // std lets by on every system, and one far past both.
+    for ([_]usize{ room, Io.net.UnixAddress.max_len, 200 }) |length| {
+        errdefer std.debug.print("a path of {d}\n", .{length});
+        const socket = try gpa.alloc(u8, @max(length, root.len + "/d/s".len));
+        defer gpa.free(socket);
+        @memset(socket, 'd');
+        @memcpy(socket[0..root.len], root);
+        socket[root.len] = '/';
+        @memcpy(socket[socket.len - 2 ..], "/s");
+
+        try expect.failure(error.CacheSocketUnbound, cache_daemon.Daemon.listen(gpa, io, socket));
+        const half: Half = .{ .name = "git's", .socket = socket };
+        defer clients.exit(half);
+        const text = try gpa.print("[credential]\n\thelper = cache --timeout=60 --socket '{s}'\n", .{socket});
+        defer gpa.free(text);
+        var config = try config_mod.Config.parseText(gpa, text, .global);
+        defer config.deinit();
+        {
+            var session: credential.Session = .{ .gpa = gpa, .url = try url_mod.Url.parse("https://ada:pw@example.com/r") };
+            defer session.deinit();
+            const opts: credential.Options = .{ .config = &config, .programs = .{ .environ = &env } };
+            _ = try session.fill(io, opts);
+            try session.approve(io, opts);
+        }
+        const found = try clients.git(half, &.{"get"}, "protocol=https\nhost=example.com\nusername=ada\n\n");
+        defer gpa.free(found);
+        try testing.expectEqualStrings("capability[]=authtype\nusername=ada\npassword=pw\n", found);
+        var again: credential.Session = .{ .gpa = gpa, .url = try url_mod.Url.parse("https://ada@example.com/r") };
+        defer again.deinit();
+        try testing.expect(try again.fill(io, .{ .config = &config, .programs = .{ .environ = &env } }));
+        try testing.expectEqualStrings("pw", again.password.?.expose());
+        try again.reject(io, .{ .config = &config, .programs = .{ .environ = &env } });
+        const erased = try clients.git(half, &.{"get"}, "protocol=https\nhost=example.com\nusername=ada\n\n");
+        defer gpa.free(erased);
+        try testing.expectEqualStrings("", erased);
+    }
+}
+
 test "a cache request relic writes is answered by git's daemon and relic's while its sending side stays open: the request ends itself" {
     const gpa = testing.allocator;
     const io = testing.io;

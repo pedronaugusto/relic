@@ -38,6 +38,7 @@ const hash = @import("../hash/hash.zig");
 const program = @import("../process.zig").program;
 const config_mod = @import("../config/config.zig");
 const pkt_line = @import("../codec.zig").pkt_line;
+const socket_path = @import("../fs/socket_path.zig");
 const airlock = @import("airlock");
 const reactor = @import("reactor");
 const input = @import("input.zig");
@@ -414,12 +415,6 @@ fn exchange(arena: Allocator, w: *Io.Writer, r: *Io.Reader, message: []const u8)
     return answer.items;
 }
 
-/// The longest socket path `connect` takes, its NUL not counted.
-const max_socket_path = if (builtin.target.os.tag == .windows or !Io.net.has_unix_sockets)
-    0
-else
-    @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len - 1;
-
 /// git's `connect_to_server`: a refused connection is a daemon too busy to
 /// take it, tried again every 50 ms for a second; anything else, a socket
 /// that is not there among them, is no daemon.
@@ -460,18 +455,18 @@ fn socketPath(arena: Allocator, io: Io, daemon: Daemon) Error!?[]const u8 {
         };
         break :absolute try std.Io.Dir.path.join(arena, &.{ buffer[0..dir_len], daemon_name });
     };
-    if (absolute.len <= max_socket_path) return absolute;
+    if (socket_path.fits(absolute)) return absolute;
     if (std.process.currentPath(io, &buffer)) |cwd_len| {
         const cwd = buffer[0..cwd_len];
         const relative = try std.Io.Dir.path.relativeAllocPosix(arena, cwd, cwd, absolute);
-        if (relative.len <= max_socket_path) return relative;
+        if (socket_path.fits(relative)) return relative;
     } else |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {},
     }
     if (builtin.target.os.tag == .linux and daemon.socket == null) {
         const through_handle = try arena.print("/proc/self/fd/{d}/" ++ daemon_name, .{daemon.git_dir.get().handle});
-        if (through_handle.len <= max_socket_path) return through_handle;
+        if (socket_path.fits(through_handle)) return through_handle;
     }
     return null;
 }

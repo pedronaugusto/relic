@@ -23,6 +23,7 @@ const credential = @import("../../credential.zig");
 const decimal = @import("../../../text.zig").decimal;
 const date = @import("../../../text.zig").date;
 const fs = @import("../../../fs/fs.zig");
+const socket_paths = @import("../../../fs/socket_path.zig");
 
 const Session = credential.Session;
 const Action = cache.Action;
@@ -84,6 +85,7 @@ pub const Daemon = struct {
     /// bound. `socket_path` is copied.
     pub fn listen(gpa: Allocator, io: Io, socket_path: []const u8) ListenError!Daemon {
         if (!Io.Dir.path.isAbsolute(socket_path)) return error.SocketPathNotAbsolute;
+        if (!socket_paths.fits(socket_path)) return error.CacheSocketUnbound;
         const dir = Io.Dir.path.dirname(socket_path) orelse return error.SocketPathNotAbsolute;
         if (!try heldPrivate(io, dir)) {
             if (Io.Dir.path.dirname(dir)) |parent| try Io.Dir.cwd().createDirPath(io, parent);

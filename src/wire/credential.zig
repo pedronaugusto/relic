@@ -45,6 +45,7 @@ const store_mod = @import("credential/store.zig");
 /// the wire facade names.
 pub const cache = @import("credential/cache.zig");
 const urlmatch = @import("../text.zig").urlmatch;
+const socket_path = @import("../fs/socket_path.zig");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -138,6 +139,8 @@ pub const Options = struct {
     /// and finds none listening. `null` starts git's, `git
     /// credential-cache--daemon`, through `programs`, as git does; a caller
     /// with no git hands relic's own (`credential_cache_daemon.InProcess`).
+    /// A socket whose path is too long for this process to reach is git's
+    /// client's and daemon's alone, run through `programs`.
     cache_daemon: ?*cache.Starter = null,
 };
 
@@ -831,11 +834,20 @@ pub const Session = struct {
         var input = try s.helperInput(if (operation == .get) .helper else .response);
         defer input.deinit(s.gpa);
 
-        var answer = try runSecret(s.gpa, io, programs, .{
+        return s.runProgram(io, programs, .{
             .argv = &.{command},
             .shell = true,
             .stderr = .inherit,
-        }, .{ .input = input.expose(), .output = .limited(64 * 1024) });
+        }, .{ .operation = operation, .input = input.expose() });
+    }
+
+    /// What `runProgram` hands a helper: `input`, for `operation`.
+    const Told = struct { operation: Operation, input: []const u8 };
+
+    /// A helper that is a program run, and its answer taken.
+    fn runProgram(s: *Session, io: Io, programs: program.Programs, invocation: program.Invocation, told: Told) ErrorNamespace.Error!Outcome {
+        const operation = told.operation;
+        var answer = try runSecret(s.gpa, io, programs, invocation, .{ .input = told.input, .output = .limited(64 * 1024) });
         defer answer.stdout.deinit(s.gpa);
         // Only `get` is listened to. A helper that fails, or that is not
         // there, is passed over, but what it wrote first is read, as git
@@ -891,7 +903,8 @@ pub const Session = struct {
     /// action and timeout, and what it answers to `get` taken as a
     /// helper's answer. A `store` that finds no daemon starts one through
     /// `cache_daemon`, else git's own, and asks again; one that does not
-    /// start is a helper failing, as git's is.
+    /// start is a helper failing, as git's is. Where the socket's path is
+    /// too long for an address, git's own client is run instead.
     fn runCache(
         s: *Session,
         arena: Allocator,
@@ -910,6 +923,20 @@ pub const Session = struct {
         const socket = helper.socket orelse (try cache.defaultSocket(arena, io, environ)) orelse return failed;
         var input = try s.helperInput(if (operation == .get) .helper else .response);
         defer input.deinit(s.gpa);
+        // git reaches a socket whose path is past what an address holds from
+        // the socket's directory, which it changes into. This process is the
+        // caller's and stays where it is, so git's own client is run for one,
+        // and starts git's daemon.
+        if (!socket_path.fits(socket)) return s.runProgram(io, programs, .{
+            .argv = &.{
+                "git",
+                "credential-cache",
+                try arena.print("--timeout={d}", .{helper.timeout}),
+                try arena.print("--socket={s}", .{socket}),
+                @tagName(action),
+            },
+            .stderr = .inherit,
+        }, .{ .operation = operation, .input = input.expose() });
         return s.askCache(io, programs, cache_daemon, .{ .socket = socket, .operation = operation, .request = .{ .action = action, .timeout = helper.timeout, .input = input.expose() } });
     }
 
