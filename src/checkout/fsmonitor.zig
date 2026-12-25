@@ -38,7 +38,6 @@ const hash = @import("../hash/hash.zig");
 const program = @import("../process.zig").program;
 const config_mod = @import("../config/config.zig");
 const pkt_line = @import("../codec.zig").pkt_line;
-const socket_path = @import("../fs/socket_path.zig");
 const airlock = @import("airlock");
 const reactor = @import("reactor");
 const input = @import("input.zig");
@@ -455,18 +454,18 @@ fn socketPath(arena: Allocator, io: Io, daemon: Daemon) Error!?[]const u8 {
         };
         break :absolute try std.Io.Dir.path.join(arena, &.{ buffer[0..dir_len], daemon_name });
     };
-    if (socket_path.fits(absolute)) return absolute;
+    if (reactor.net.unixPathFits(absolute)) return absolute;
     if (std.process.currentPath(io, &buffer)) |cwd_len| {
         const cwd = buffer[0..cwd_len];
         const relative = try std.Io.Dir.path.relativeAllocPosix(arena, cwd, cwd, absolute);
-        if (socket_path.fits(relative)) return relative;
+        if (reactor.net.unixPathFits(relative)) return relative;
     } else |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {},
     }
     if (builtin.target.os.tag == .linux and daemon.socket == null) {
         const through_handle = try arena.print("/proc/self/fd/{d}/" ++ daemon_name, .{daemon.git_dir.get().handle});
-        if (socket_path.fits(through_handle)) return through_handle;
+        if (reactor.net.unixPathFits(through_handle)) return through_handle;
     }
     return null;
 }

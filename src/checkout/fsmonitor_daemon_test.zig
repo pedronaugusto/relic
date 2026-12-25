@@ -549,6 +549,36 @@ test "with no daemon listening every file is looked at and builtin:fake is kept"
     try std.testing.expectEqualStrings("builtin:fake", token);
 }
 
+test "a daemon's socket whose path is too long for an address is no daemon: every file is looked at" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    r.defaults = settings;
+    try r.writeFile(io, "a", "a\n");
+    try r.exec(io, &.{ "add", "-A" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try r.exec(io, &.{ "config", "core.fsmonitor", "true" });
+    gpa.free(try ourStatus(gpa, io, &r));
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var locked_index = try repo.lockIndex(io);
+    defer locked_index.deinit(io);
+    const index = &locked_index.index;
+    // The first length with no room for the zero that ends it, the longest
+    // std lets by on every system, and one far past both.
+    const room = @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
+    var path: [200]u8 = @splat('d');
+    path[0] = '/';
+    for ([_]usize{ room, Io.net.UnixAddress.max_len, path.len }) |length| {
+        errdefer std.debug.print("a path of {d}\n", .{length});
+        index.find("a").?.fsmonitor_valid = true;
+        try fsmonitor.refresh(gpa, io, repo.workDirectory().?, index, .{ .daemon = .{ .git_dir = .of(repo.gitDirectory()), .socket = path[0..length] } });
+        try std.testing.expect(!index.find("a").?.fsmonitor_valid);
+    }
+}
+
 test "git's own daemon, where git has one, answers this package as it answers git" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

@@ -34,6 +34,7 @@ const Self = @This();
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const reactor = @import("reactor");
 const SecretBytes = aegis.SecretBytes;
 const decimal = @import("../text.zig").decimal;
 const date = @import("../text.zig").date;
@@ -45,7 +46,6 @@ const store_mod = @import("credential/store.zig");
 /// the wire facade names.
 pub const cache = @import("credential/cache.zig");
 const urlmatch = @import("../text.zig").urlmatch;
-const socket_path = @import("../fs/socket_path.zig");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -927,7 +927,7 @@ pub const Session = struct {
         // the socket's directory, which it changes into. This process is the
         // caller's and stays where it is, so git's own client is run for one,
         // and starts git's daemon.
-        if (!socket_path.fits(socket)) return s.runProgram(io, programs, .{
+        if (!reactor.net.unixPathFits(socket)) return s.runProgram(io, programs, .{
             .argv = &.{
                 "git",
                 "credential-cache",
