@@ -93,7 +93,9 @@ pub fn requireGitLfs(gpa: Allocator, io: Io, env: *const Environ.Map) !void {
 
 /// Run `git` with `env` and only `env`, in `dir`. The output is the
 /// caller's; a failure is `error.GitFailed`, and what git said is printed
-/// when `report` asks for it.
+/// when `report` asks for it. A git that is not done in `git_time` is ended
+/// and is `error.Timeout`, and the end of its trace, which git-lfs writes
+/// to as well, is printed: what it was doing.
 ///
 /// Hooks are kept in the home directory: git-lfs installs its own wherever
 /// `core.hooksPath` points, and they must not land in a working tree.
@@ -104,8 +106,27 @@ pub fn git(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ.Map, args: [
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{ "-c", hooks });
     try argv.appendSlice(gpa, args);
-    return testremote.gitInputEnv(gpa, io, dir, env, argv.items, "", report);
+    const trace = try gpa.print("{s}/git-trace", .{env.get("HOME").?});
+    defer gpa.free(trace);
+    var traced = try env.clone(gpa);
+    defer traced.deinit();
+    if (traced.get("GIT_TRACE") == null) try traced.put("GIT_TRACE", trace);
+    return testremote.gitInputWithin(gpa, io, dir, &traced, &testgit.default_settings, argv.items, .{ .report = report, .timeout = git_time }) catch |err| {
+        if (err != error.Timeout) return err;
+        std.debug.print("git {s} was not done in {d}s; the end of its trace:\n", .{ args[0], git_time.duration.raw.toSeconds() });
+        const text = Io.Dir.cwd().readFileAlloc(io, trace, gpa, .unlimited) catch |unread| {
+            std.debug.print("none: {t}\n", .{unread});
+            return err;
+        };
+        defer gpa.free(text);
+        std.debug.print("{s}\n", .{text[text.len -| 6000..]});
+        return err;
+    };
 }
+
+/// What one git has here: far more than any takes, and less than the suite
+/// gives a test, so that one that stands still is named.
+const git_time: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } };
 
 /// A user the server knows, and the password it takes for them.
 pub const User = struct {
@@ -164,6 +185,12 @@ pub const Server = struct {
     /// for a moment after it is made.
     handlers: Io.Group = .init,
     stopping: std.atomic.Value(bool) = .init(false),
+    /// Says what stands still (`watch`), where the `Io` has a task for it.
+    watcher: ?Io.Future(void) = null,
+    /// The connections being served, and when one last went a step on:
+    /// `mutex`'s, as everything below is.
+    connections: std.ArrayList(*Connection) = .empty,
+    moved: Io.Timestamp,
     mutex: Io.Mutex = .init,
     objects: std.array_hash_map.String([]u8) = .empty,
     locks: std.ArrayList(Lock) = .empty,
@@ -185,6 +212,19 @@ pub const Server = struct {
     /// One `<operation> <ref>` line per batch: the ref's name in quotes,
     /// `no name`, or `no ref`.
     batch_refs: std.ArrayList(u8) = .empty,
+
+    /// One connection, on its own task's stack.
+    const Connection = struct {
+        stage: Stage = .head,
+        since: Io.Timestamp,
+        said: bool = false,
+        method: http.Method = .GET,
+        target_buffer: [120]u8 = undefined,
+        target_len: usize = 0,
+
+        /// What it is waiting on.
+        const Stage = enum { head, body, answer, git, close };
+    };
 
     /// How the server behaves.
     pub const Options = struct {
@@ -224,7 +264,7 @@ pub const Server = struct {
         const s = try gpa.create(Server);
         errdefer gpa.destroy(s);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try address.listen(io, .{});
         errdefer listener.deinit(io);
         var env = try testremote.environ(gpa);
         errdefer env.deinit();
@@ -235,11 +275,56 @@ pub const Server = struct {
             .port = listener.socket.address.getPort(),
             .options = options,
             .env = env,
+            .moved = .now(io, .awake),
         };
         if (options.git_root) |root| s.git_root = try testremote.absolutePath(gpa, io, root);
         errdefer if (s.git_root) |r| gpa.free(r);
         s.task = io.concurrent(serve, .{s}) catch return error.SkipZigTest;
+        s.watcher = io.concurrent(watch, .{s}) catch null;
         return s;
+    }
+
+    /// How long a connection may wait on one thing, and the server hear of
+    /// nothing, before `watch` says so: both under the time a git here has
+    /// (`git_time`), and that under the suite's own limit for a test.
+    const still = struct {
+        const connection: Io.Duration = .fromSeconds(20);
+        const server: Io.Duration = .fromSeconds(40);
+    };
+
+    /// Print, once for each, a connection that waits and a server nothing
+    /// comes to, so that a test its limit ends says which side stood still.
+    fn watch(s: *Server) void {
+        var said: ?Io.Timestamp = null;
+        while (!s.stopping.load(.acquire)) {
+            s.io.sleep(.fromSeconds(5), .awake) catch return;
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            const now: Io.Timestamp = .now(s.io, .awake);
+            for (s.connections.items) |c| {
+                if (c.said or c.since.durationTo(now).nanoseconds < still.connection.nanoseconds) continue;
+                c.said = true;
+                std.debug.print("the LFS server on port {d}: a connection has waited {d}s on its {t}: {t} {s}\n", .{
+                    s.port, c.since.durationTo(now).toSeconds(), c.stage, c.method, c.target_buffer[0..c.target_len],
+                });
+            }
+            if (s.moved.durationTo(now).nanoseconds < still.server.nanoseconds) continue;
+            if (said) |at| if (at.nanoseconds == s.moved.nanoseconds) continue;
+            said = s.moved;
+            std.debug.print("the LFS server on port {d}: nothing for {d}s, {d} connections open; asked so far:\n{s}", .{
+                s.port, s.moved.durationTo(now).toSeconds(), s.connections.items.len, s.log.items,
+            });
+        }
+    }
+
+    /// `c` goes on to wait for `stage`.
+    fn step(s: *Server, c: *Connection, stage: Connection.Stage) void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        s.moved = .now(s.io, .awake);
+        c.stage = stage;
+        c.since = s.moved;
+        c.said = false;
     }
 
     /// Answer every lock and unlock as the lock on `path`, or, `null`, as
@@ -254,12 +339,12 @@ pub const Server = struct {
     pub fn stop(s: *Server) void {
         const io = s.io;
         s.stopping.store(true, .release);
-        const address = Io.net.IpAddress.parse("127.0.0.1", s.port) catch unreachable;
-        if (address.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        s.task.await(io);
+        s.task.cancel(io);
         s.listener.deinit(io);
         // A connection still waiting on its client is ended here.
         s.handlers.cancel(io);
+        if (s.watcher) |*watcher| watcher.cancel(io);
+        s.connections.deinit(s.gpa);
         s.env.deinit();
         if (s.git_root) |r| s.gpa.free(r);
         var it = s.objects.iterator();
@@ -446,8 +531,28 @@ pub const Server = struct {
     }
 
     fn serveConnection(s: *Server, stream: Io.net.Stream) void {
+        var c: Connection = .{ .since = .now(s.io, .awake) };
+        // Without room to list it, it is served all the same.
+        const listed = s.list(&c);
+        defer if (listed) s.unlist(&c);
         defer stream.close(s.io);
-        s.handle(stream) catch {};
+        s.handle(&c, stream) catch {};
+        s.step(&c, .close);
+    }
+
+    fn list(s: *Server, c: *Connection) bool {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        s.moved = c.since;
+        s.connections.append(s.gpa, c) catch return false;
+        return true;
+    }
+
+    fn unlist(s: *Server, c: *Connection) void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        s.moved = .now(s.io, .awake);
+        _ = s.connections.swapRemove(std.mem.findScalar(*Connection, s.connections.items, c).?);
     }
 
     fn takeFault(s: *Server, route: Fault.Route) ?Fault {
@@ -473,7 +578,7 @@ pub const Server = struct {
         return null;
     }
 
-    fn handle(s: *Server, stream: Io.net.Stream) !void {
+    fn handle(s: *Server, c: *Connection, stream: Io.net.Stream) !void {
         const io = s.io;
         const gpa = s.gpa;
         var read_buffer: [64 * 1024]u8 = undefined;
@@ -487,6 +592,10 @@ pub const Server = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const method = request.head.method;
+        c.method = method;
+        c.target_len = @min(request.head.target.len, c.target_buffer.len);
+        @memcpy(c.target_buffer[0..c.target_len], request.head.target[0..c.target_len]);
+        s.step(c, .body);
         // A request a client sent through this server as its proxy names
         // the whole URL; the host it was for is noted in the log.
         var target = try arena.dupe(u8, request.head.target);
@@ -516,11 +625,13 @@ pub const Server = struct {
             const body_reader = try request.readerExpectContinue(&body_buffer);
             body = try body_reader.allocRemaining(arena, .limited(1 << 30));
         }
+        s.step(c, .answer);
 
         const lfs_at = std.mem.find(u8, path, "/info/lfs");
         if (lfs_at == null) {
             const git_root = s.git_root orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
             try s.logRequest(method, path, "-");
+            s.step(c, .git);
             return s.cgi(arena, &request, git_root, method, path, query, &headers, body);
         }
         const prefix = path[0 .. lfs_at.? + "/info/lfs".len];
@@ -887,6 +998,7 @@ pub const Server = struct {
         if (method == .POST) try cgi_env.put("CONTENT_LENGTH", try arena.print("{d}", .{body.len}));
         var outcome = try program.run(s.gpa, s.io, .{ .environ = &cgi_env }, .{ .argv = &.{ "git", "-c", "http.receivepack=true", "http-backend" } }, .{
             .input = body,
+            .timeout = git_time,
         });
         defer outcome.deinit(s.gpa);
         const output = outcome.stdout;

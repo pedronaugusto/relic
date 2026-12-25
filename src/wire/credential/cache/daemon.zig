@@ -663,7 +663,7 @@ test "a cancel that lands in sending an answer is the daemon's end, not lost wit
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     const client = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer client.close(io);
@@ -681,7 +681,7 @@ test "a cancel that stops the read of a request is the daemon's end, not a clien
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     const client = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer client.close(io);
@@ -715,7 +715,7 @@ test "a request that ends itself is served while its client's sending side stays
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     const client = try listener.socket.address.connect(io, .{ .mode = .stream });
     defer client.close(io);

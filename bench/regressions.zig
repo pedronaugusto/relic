@@ -879,7 +879,7 @@ const CannedServer = struct {
     fn start(io: Io, answer: []const u8, mode: @FieldType(CannedServer, "mode")) !*CannedServer {
         const s = try std.heap.smp_allocator.create(CannedServer);
         errdefer std.heap.smp_allocator.destroy(s);
-        var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+        var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
         errdefer listener.deinit(io);
         s.* = .{ .io = io, .listener = listener, .port = listener.socket.address.getPort(), .answer = answer, .mode = mode };
         if (mode == .lfs) {

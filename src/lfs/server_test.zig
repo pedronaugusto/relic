@@ -201,7 +201,7 @@ const World = struct {
         });
         w.http_server = uplink.Server.init(gpa, w.backend.handler(), .{});
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        w.listener = try address.listen(w.io, .{ .reuse_address = true });
+        w.listener = try address.listen(w.io, .{});
         w.task = try w.io.concurrent(runServer, .{ &w.http_server, w.io, &w.listener });
         w.serving = true;
         w.url = try gpa.print("http://127.0.0.1:{d}/repo.git", .{w.listener.socket.address.getPort()});
@@ -454,7 +454,7 @@ test "git-lfs moves objects through URLs S3-compatible storage signed for relic'
     var storage = uplink.Server.init(gpa, &fake.answers, .{});
     defer storage.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var task = try io.concurrent(runServer, .{ &storage, io, &listener });
     defer {

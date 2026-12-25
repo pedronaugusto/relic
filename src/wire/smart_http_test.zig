@@ -42,7 +42,7 @@ const Scripted = struct {
         const s = try gpa.create(Scripted);
         errdefer gpa.destroy(s);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try address.listen(io, .{});
         errdefer listener.deinit(io);
         s.* = .{ .gpa = gpa, .io = io, .listener = listener, .port = listener.socket.address.getPort(), .answer = answer };
         s.task = io.concurrent(serve, .{s}) catch return error.SkipZigTest;

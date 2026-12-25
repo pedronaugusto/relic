@@ -74,6 +74,18 @@ pub fn gitInputEnv(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ.Map,
 /// `testgit.default_settings`: `testgit.settings_with_hooks` for a git
 /// that runs the repository's hooks.
 pub fn gitInputSettings(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ.Map, settings: []const []const u8, args: []const []const u8, input: []const u8, report: bool) ![]u8 {
+    return gitInputWithin(gpa, io, dir, env, settings, args, .{ .input = input, .report = report });
+}
+
+pub const GitRun = struct {
+    input: []const u8 = "",
+    report: bool,
+    /// A git still running then is ended, and is `error.Timeout`.
+    timeout: Io.Timeout = .none,
+};
+
+/// `gitInputSettings`, its last two arguments and a bound in `run`.
+pub fn gitInputWithin(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ.Map, settings: []const []const u8, args: []const []const u8, run: GitRun) ![]u8 {
     try testgit.requireGit(gpa, io);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
@@ -84,11 +96,12 @@ pub fn gitInputSettings(gpa: Allocator, io: Io, dir: Io.Dir, env: *const Environ
         .argv = argv.items,
         .cwd = .{ .dir = .of(dir) },
     }, .{
-        .input = input,
+        .input = run.input,
+        .timeout = run.timeout,
     });
     defer gpa.free(outcome.stderr);
     if (!outcome.succeeded()) {
-        if (report) std.debug.print("git {s} failed:\n{s}\n", .{ args[0], outcome.stderr });
+        if (run.report) std.debug.print("git {s} failed:\n{s}\n", .{ args[0], outcome.stderr });
         gpa.free(outcome.stdout);
         return error.GitFailed;
     }
@@ -354,7 +367,7 @@ pub const HttpServer = struct {
         const s = try gpa.create(HttpServer);
         errdefer gpa.destroy(s);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try address.listen(io, .{});
         errdefer listener.deinit(io);
         var env = try environ(gpa);
         errdefer env.deinit();
@@ -377,10 +390,7 @@ pub const HttpServer = struct {
     pub fn stop(s: *HttpServer) void {
         const io = s.io;
         s.stopping.store(true, .release);
-        // Wake the accept with a connection of its own.
-        const address = Io.net.IpAddress.parse("127.0.0.1", s.port) catch unreachable;
-        if (address.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        s.task.await(io);
+        s.task.cancel(io);
         s.listener.deinit(io);
         s.handlers.cancel(io);
         s.env.deinit();
@@ -757,7 +767,7 @@ pub const DaemonServer = struct {
         const s = try gpa.create(DaemonServer);
         errdefer gpa.destroy(s);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try address.listen(io, .{});
         errdefer listener.deinit(io);
         var env = try environ(gpa);
         errdefer env.deinit();
@@ -780,10 +790,7 @@ pub const DaemonServer = struct {
     pub fn stop(s: *DaemonServer) void {
         const io = s.io;
         s.stopping.store(true, .release);
-        // Wake the accept with a connection of its own.
-        const address = Io.net.IpAddress.parse("127.0.0.1", s.port) catch unreachable;
-        if (address.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        s.task.await(io);
+        s.task.cancel(io);
         s.listener.deinit(io);
         s.handlers.cancel(io);
         s.env.deinit();
@@ -1227,7 +1234,7 @@ pub const Proxy = struct {
         const p = try gpa.create(Proxy);
         errdefer gpa.destroy(p);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try address.listen(io, .{});
         errdefer listener.deinit(io);
         p.* = .{ .gpa = gpa, .io = io, .listener = listener, .port = listener.socket.address.getPort(), .basic = basic, .scheme = scheme };
         p.task = io.concurrent(serve, .{p}) catch return error.SkipZigTest;
@@ -1238,9 +1245,7 @@ pub const Proxy = struct {
     pub fn stop(p: *Proxy) void {
         const io = p.io;
         p.stopping.store(true, .release);
-        const address = Io.net.IpAddress.parse("127.0.0.1", p.port) catch unreachable;
-        if (address.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
-        p.task.await(io);
+        p.task.cancel(io);
         p.listener.deinit(io);
         p.handlers.cancel(io);
         p.log.deinit(p.gpa);
@@ -1575,7 +1580,7 @@ pub const SocksProxy = struct {
     pub fn start(gpa: Allocator, io: Io, options: Options) !*SocksProxy {
         const p = try gpa.create(SocksProxy);
         errdefer gpa.destroy(p);
-        var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+        var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
         errdefer listener.deinit(io);
         p.* = .{ .gpa = gpa, .io = io, .listener = listener, .port = listener.socket.address.getPort(), .options = options };
         p.task = io.concurrent(serve, .{p}) catch return error.SkipZigTest;
@@ -1758,7 +1763,7 @@ const Counter = struct {
 
     fn start(c: *Counter, io: Io) !void {
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        c.* = .{ .io = io, .listener = try address.listen(io, .{ .reuse_address = true }) };
+        c.* = .{ .io = io, .listener = try address.listen(io, .{}) };
         errdefer c.listener.deinit(io);
         c.task = io.concurrent(serve, .{c}) catch return error.SkipZigTest;
     }

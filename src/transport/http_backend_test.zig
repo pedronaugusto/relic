@@ -91,7 +91,7 @@ test "git clones, fetches and pushes over HTTP against relic's server, in v2 and
     var server = uplink.Server.init(gpa, &served.answers, .{});
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var task = try io.concurrent(runServer, .{ &server, io, &listener });
     defer {
@@ -183,7 +183,7 @@ test "under http.version=HTTP/2 git and relic ask relic's server to upgrade a pl
     var server = uplink.Server.init(gpa, &served.answers, .{ .h2c = .alongside_http1 });
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var task = try io.concurrent(runServer, .{ &server, io, &listener });
     defer {
@@ -289,7 +289,7 @@ test "a push whose pre-push hook outlasts the TLS server's idle connection sends
         var server = uplink.Server.init(gpa, &served.answers, .{ .http2 = http2, .tls = .{ .credentials = &credentials }, .timeouts = .{ .idle = .fromMilliseconds(100) } });
         defer server.deinit(io);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try address.listen(io, .{});
         defer listener.deinit(io);
         var task = try io.concurrent(runServer, .{ &server, io, &listener });
         defer {
@@ -379,7 +379,7 @@ test "git clones and fetches over the dumb protocol from relic's server, its pac
     var server = uplink.Server.init(gpa, &served.answers, .{});
     defer server.deinit(io);
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var task = try io.concurrent(runServer, .{ &server, io, &listener });
     defer {

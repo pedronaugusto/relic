@@ -86,6 +86,10 @@ fn refuseCreate(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.CreateFileOp
 /// where the server's loop is to end: its task canceled, or an accept that
 /// failed, which is said, since every client after it waits unanswered. A
 /// client gone before it was accepted is passed over.
+///
+/// The server listens on port 0, which gives it a port of its own, so it
+/// asks for no `reuse_address`. Its loop is ended by a cancel, not by a
+/// connection made to wake it: were that refused, nothing would end it.
 pub fn accept(server: *Io.net.Server, io: Io) ?Io.net.Stream {
     while (true) return server.accept(io) catch |err| switch (err) {
         error.ConnectionAborted => continue,
