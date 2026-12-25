@@ -23,8 +23,8 @@
         },
 
         .uplink = .{
-            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.12.3#8fa38073f8306e6903c53ddfe99981e8e4ea05e3",
-            .hash = "uplink-0.12.3-0eVSJtIEJACOzJGlz_VWm2zRZzx0qLQpdjNEhfuLUUsK",
+            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.12.4#b77c7bcf07cd040e03672bee6116b716ca80c7ac",
+            .hash = "uplink-0.12.4-0eVSJnTFJACllrxC14D8mP8CHyAdpr7y1PK8H_ct_09z",
             .lazy = true,
         },
 
