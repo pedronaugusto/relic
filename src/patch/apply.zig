@@ -2040,8 +2040,14 @@ const Aside = struct {
     prune: bool,
 };
 
-/// A file the patch wrote where none stood, as it was then.
-const Created = struct { path: safe_path.Checked, stat: fs.Stat };
+/// A file the patch writes where none stood, noted before the write.
+const Created = struct {
+    path: safe_path.Checked,
+    /// The file as it was once written, `null` where the write failed.
+    stat: ?fs.Stat = null,
+    /// What the write put in the working tree, failed or not.
+    progress: worktree.WriteBytesOptions.Progress = .{},
+};
 
 /// Move the old file of `entry` out of the way, and its entry out of the
 /// index. `written` holds the names the patch writes, as `foldName` has them.
@@ -2125,9 +2131,10 @@ fn dropAside(st: *State) Error!void {
     if (failure) |err| return err;
 }
 
-/// A write failed: the files written where none stood go, unless another
-/// process has changed them since, and the old ones come back. A cancel does
-/// not cut it short.
+/// A write failed: the files written where none stood go, the one whose
+/// write failed too where it was put in place, unless another process has
+/// changed them since; so do the directories made for them, and the old
+/// files come back. A cancel does not cut it short.
 fn putBack(st: *State) void {
     const wt = st.workTree() orelse return;
     const protection = st.io.swapCancelProtection(.blocked);
@@ -2142,16 +2149,30 @@ fn putBack(st: *State) void {
 }
 
 fn takeBack(st: *State, wt: Io.Dir, created: Created) Error!void {
+    if (created.progress.placed) try takeFileBack(st, wt, created);
+    // One that was there before stays, empty or not.
+    const made = created.progress.made orelse return;
+    var above = created.path.dirname();
+    while (above) |dir| : (above = dir.dirname()) {
+        if (dir.bytes.len < made.len) return;
+        // Not made before the write failed, or past a link put there since.
+        if (!try worktree.realLeadingPath(st.io, wt, dir.bytes)) continue;
+        _ = try fs.removeIfEmpty(st.io, wt, dir.bytes);
+    }
+}
+
+fn takeFileBack(st: *State, wt: Io.Dir, created: Created) Error!void {
     const path = created.path.bytes;
     if (!try worktree.realLeadingPath(st.io, wt, path)) return;
     const found = try fs.statAt(st.io, wt, path) orelse return;
     if (found.kind == .directory) {
         _ = try fs.removeIfEmpty(st.io, wt, path);
-    } else {
-        if (!created.stat.matches(found.stat, .{ .trust_ctime = false, .resolution = st.rules.timestamp_resolution })) return;
-        try fs.deleteFile(st.io, wt, path);
+        return;
     }
-    if (created.path.dirname()) |parent| try removeEmptyDirectories(st.io, wt, parent);
+    if (created.stat) |stat| {
+        if (!stat.matches(found.stat, .{ .trust_ctime = false, .resolution = st.rules.timestamp_resolution })) return;
+    }
+    try fs.deleteFile(st.io, wt, path);
 }
 
 fn restore(st: *State, wt: Io.Dir, aside: Aside) Error!void {
@@ -2161,7 +2182,7 @@ fn restore(st: *State, wt: Io.Dir, aside: Aside) Error!void {
         if (!try worktree.realLeadingPath(st.io, wt, old)) return error.UnsafePath;
     }
     const kept = aside.kept orelse return wt.createDir(st.io, old, .default_dir);
-    // The directories a write made before it failed are in the way.
+    // Empty directories in its place give way.
     if (try fs.statAt(st.io, wt, old)) |found| {
         if (found.kind != .directory or !try fs.removeEmptyTree(st.io, wt, old)) return error.PathAlreadyExists;
     }
@@ -2227,9 +2248,19 @@ fn createFile(st: *State, entry: *Entry) Error!void {
         // stays the directory it is.
         const before = try fs.statAt(st.io, wt, path);
         const creates = before == null or (before.?.kind == .directory and objectMode(mode) != .gitlink);
-        const written = try worktree.writeBytes(st.gpa, st.io, wt, .{ .conv = &st.conv, .path = path, .mode = objectMode(mode), .bytes = buf, .rules = st.rules });
+        var replaced: Created = undefined;
+        const created: *Created = if (creates) st.created.addOneAssumeCapacity() else &replaced;
+        created.* = .{ .path = checked };
+        const written = try worktree.writeBytes(st.gpa, st.io, wt, .{
+            .conv = &st.conv,
+            .path = path,
+            .mode = objectMode(mode),
+            .bytes = buf,
+            .rules = st.rules,
+            .progress = &created.progress,
+        });
         stat = written.stat;
-        if (creates) st.created.appendAssumeCapacity(.{ .path = checked, .stat = stat });
+        created.stat = stat;
     }
     if (entry.conflicted_threeway) return addConflictedStages(st, entry);
     if (st.check_index or (st.options.intent_to_add and entry.p.is_new == .yes)) {

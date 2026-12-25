@@ -176,6 +176,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.rev_parse.resolveMergeBase`: what `resolve` gives, or the merge base `<a>...<b>` names, as `git branch`, `git switch` and `git rebase --onto` read a revision.
 - `diff.Change.isDirectory`, and `diff.FilePair.binary_bytes`: whether a side's bytes are binary, converted by a `textconv` or not.
 - `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
+- `worktree.engine.WriteBytesOptions.progress`, a `worktree.engine.WriteBytesOptions.Progress`: what `writeBytes` has put in the working tree, for a caller that takes back what a failed write left.
 - `relic_lfs.api.lockRef`: the ref git-lfs names in a lock request.
 - `relic_lfs.api.Client.say`: a client's message written by a format, as much of it as there is room for.
 - `process.program.Fed`: a program fed as its input is made, its output written to the caller's writers meanwhile, for input too long to hold.
@@ -387,6 +388,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `patch.apply.apply` with the index as a target, or with `intent_to_add`, refuses a file whose name is a directory of the index, or that goes below one of its files, as `git apply` does, and before a file is written. The index was left with both, and no tree could be made from it.
 - `worktree.engine.writeEntry` reads the `.gitattributes` of the directories above the file it writes. `patch.apply.apply` with the index as a target put a file missing from the working tree back without its directory's encoding or line endings, and then refused the patch for it.
 - `patch.apply.apply`: a cancel that comes once every file is written leaves the patch applied, its index written and no `.relic-` file behind.
+- `patch.apply.apply`: a cancel or an error while a file is written takes back what was made of that file too, and the directories made for it, and leaves a directory that was there. An old file whose place it took comes back.
 - `commit.rebase.start` and `commit.rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
 - `commit.rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
 - `commit.rebase.proceed` and `commit.rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `commit.rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.

@@ -3225,6 +3225,9 @@ const LeadingDirs = struct {
     len: usize = 0,
     /// `core.hideDotFiles`, for each directory this makes.
     hide: fs.HideDotFiles = .none,
+    /// How long the path of the first directory `make` made is, the highest
+    /// of those one call makes; `null` until it makes one.
+    made: ?usize = null,
 
     /// Make `dir` and the directories above it. A symbolic link or a file
     /// standing as one is replaced when `force`, as git's forced checkout
@@ -3245,9 +3248,11 @@ const LeadingDirs = struct {
                     }
                     try fs.deleteFile(io, wt, sub);
                     try wt.createDir(io, sub, .default_dir);
+                    l.made = l.made orelse end;
                     fs.hideIfAsked(io, wt, sub, l.hide);
                 }
             } else if (wt.createDir(io, sub, .default_dir)) |_| {
+                l.made = l.made orelse end;
                 fs.hideIfAsked(io, wt, sub, l.hide);
             } else |err| switch (err) {
                 // Made since the look by someone else: a directory is as
@@ -4121,7 +4126,27 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
 /// link for a symlink, as an empty directory for a gitlink. For a caller
 /// that made the contents itself and stores no object for them, which is
 /// what `git apply` without `--index` does.
-pub const WriteBytesOptions = struct { conv: *convert.Session, path: []const u8, mode: object.Mode, bytes: []const u8, rules: Rules };
+pub const WriteBytesOptions = struct {
+    conv: *convert.Session,
+    path: []const u8,
+    mode: object.Mode,
+    bytes: []const u8,
+    rules: Rules,
+    /// Told what the write puts in the working tree as it does, for a caller
+    /// that takes back what a failed one left.
+    progress: ?*Progress = null,
+
+    /// What a write has put in the working tree, whether or not it fails
+    /// after.
+    pub const Progress = struct {
+        /// The highest directory made above the path, the beginning of the
+        /// path given; `null` where every one was there.
+        made: ?[]const u8 = null,
+        /// Whether what the write was asked for stands at the path. It never
+        /// stands there in part.
+        placed: bool = false,
+    };
+};
 pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions) Self.Error!Written {
     const conv = options.conv;
     const mode = options.mode;
@@ -4129,7 +4154,11 @@ pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions
     const path = checked.bytes;
     const bytes = options.bytes;
     const rules = options.rules;
-    try makeLeadingDirs(io, wt, checked, rules.hide_dot_files);
+    var above: LeadingDirs = .{ .hide = rules.hide_dot_files };
+    defer if (options.progress) |p| if (above.made) |len| {
+        p.made = path[0..len];
+    };
+    if (checked.dirname()) |parent| try above.make(io, wt, parent, false, null);
     defer fs.hideIfAsked(io, wt, path, rules.hide_dot_files);
     if (try fs.statAt(io, wt, path)) |found| {
         if (found.kind == .directory and mode != .gitlink) try removeEmptyTree(io, wt, path);
@@ -4157,6 +4186,7 @@ pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions
         },
         .tree => return error.UnsupportedEntry,
     }
+    if (options.progress) |p| p.placed = true;
     if (try fs.statAt(io, wt, path)) |after| written.stat = after.stat;
     return written;
 }
