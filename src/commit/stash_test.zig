@@ -1267,6 +1267,24 @@ test "a stash refuses to lose what a marked file has beside what is staged of it
             try expect.failure(error.LocalChangesWouldBeOverwritten, stash.createAutostash(io, &repo, stash.merge_autostash, .{ .who = who, .grants = .none }));
             try twin.expectNoStash(io);
         } else {
+            // By its path, which git stashes and then declines to reset
+            // where it is marked `skip-worktree`, it is as after the whole.
+            for ([_][]const []const u8{ &.{"a.txt"}, &.{} }) |paths| {
+                errdefer std.debug.print("{d} paths\n", .{paths.len});
+                var ours = try testgit.Repo.copyOf(gpa, io, &twin.relic);
+                defer ours.deinit();
+                var alone = try Repository.open(gpa, io, ours.dir, .{});
+                defer alone.deinit(io);
+                _ = (try stash.push(io, &alone, .{ .who = who, .paths = paths, .grants = .none })).?;
+                const expected = try twin.git.run(io, &.{ "ls-files", "-v", "-s" });
+                defer gpa.free(expected);
+                const actual = try ours.run(io, &.{ "ls-files", "-v", "-s" });
+                defer gpa.free(actual);
+                try testing.expectEqualStrings(expected, actual);
+                const put_back = try ours.readFile(io, "a.txt");
+                defer gpa.free(put_back);
+                try testing.expectEqualStrings("base\n", put_back);
+            }
             _ = (try stash.push(io, &repo, .{ .who = who, .grants = .none })).?;
             try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2" });
         }

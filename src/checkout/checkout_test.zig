@@ -1968,7 +1968,8 @@ const Way = struct {
     force: bool = false,
 };
 
-/// Every file under `dir` with what it holds, and what the index has.
+/// Every file under `dir` with what it holds, and what the index has, its
+/// marks with it.
 fn standing(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo) ![]u8 {
     var lines: std.ArrayList([]u8) = .empty;
     defer {
@@ -1984,7 +1985,7 @@ fn standing(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo) ![]u8 {
         try lines.append(gpa, try gpa.print("{t} {s}: {s}", .{ item.kind, item.path, text }));
     }
     order.bytes([]u8, lines.items);
-    const index = try repo.run(io, &.{ "ls-files", "-s" });
+    const index = try repo.run(io, &.{ "ls-files", "-s", "-v" });
     defer gpa.free(index);
     const files = try std.mem.join(gpa, "\n", lines.items);
     defer gpa.free(files);
@@ -2048,12 +2049,12 @@ fn expectGitsWay(gpa: std.mem.Allocator, io: Io, way: Way) !void {
     if (refused) try std.testing.expectEqualStrings(before, actual);
 }
 
-test "a forced checkout refuses to lose what a file marked assume-unchanged or skip-worktree has, and leaves one marked skip-worktree that stays, as git's does" {
+test "a checkout, forced or not, refuses to lose what a file marked assume-unchanged or skip-worktree has, and leaves one marked skip-worktree that stays, and the mark of one it changes, as git's does" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var source = try testgit.Repo.init(gpa, io, &.{});
     defer source.deinit();
-    for ([_][]const u8{ "a", "d/b", "stays" }) |path| try source.writeFile(io, path, "one\n");
+    for ([_][]const u8{ "a", "away", "d/b", "stays" }) |path| try source.writeFile(io, path, "one\n");
     try source.exec(io, &.{ "add", "-A" });
     try source.exec(io, &.{ "commit", "-q", "-m", "a" });
     for ([_][]const u8{ "a", "d/b" }) |path| try source.writeFile(io, path, "two\n");
@@ -2062,16 +2063,17 @@ test "a forced checkout refuses to lose what a file marked assume-unchanged or s
     try source.exec(io, &.{ "reset", "-q", "--hard", "HEAD~1" });
 
     const Disk = enum { as_indexed, gone, changed, executable, directory, file_above };
-    for ([_][]const u8{ "--assume-unchanged", "--skip-worktree" }) |mark| for (std.enums.values(Disk)) |disk| {
+    for ([_][]const u8{ "--assume-unchanged", "--skip-worktree" }) |mark| for (std.enums.values(Disk)) |disk| for ([_]bool{ true, false }) |force| {
         if (disk == .executable and !Io.File.Permissions.has_executable_bit) continue;
-        errdefer std.debug.print("{s}, the file {t}\n", .{ mark, disk });
+        errdefer std.debug.print("{s}, the file {t}, forced: {}\n", .{ mark, disk, force });
         var theirs = try testgit.Repo.copyOf(gpa, io, &source);
         defer theirs.deinit();
         var ours = try testgit.Repo.copyOf(gpa, io, &source);
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |r| {
-            try r.exec(io, &.{ "update-index", mark, "a", "d/b", "stays" });
+            try r.exec(io, &.{ "update-index", mark, "a", "away", "d/b", "stays" });
             try r.writeFile(io, "stays", "mine\n");
+            try r.dir.deleteFile(io, "away");
             switch (disk) {
                 .as_indexed => {},
                 .gone => try r.dir.deleteFile(io, "a"),
@@ -2090,9 +2092,9 @@ test "a forced checkout refuses to lose what a file marked assume-unchanged or s
         const before = try standing(gpa, io, &ours);
         defer gpa.free(before);
 
-        var git = try theirs.capture(io, &.{ "checkout", "-q", "-f", "b" });
+        var git = try theirs.capture(io, if (force) &.{ "checkout", "-q", "-f", "b" } else &.{ "checkout", "-q", "b" });
         defer git.deinit(gpa);
-        const refused = try refusesCheckout(gpa, io, &ours, true);
+        const refused = try refusesCheckout(gpa, io, &ours, force);
         try expect.equal(git.code != 0, refused);
         try expect.equal(disk != .as_indexed and disk != .gone, refused);
         const expected = try standing(gpa, io, &theirs);
@@ -2101,6 +2103,75 @@ test "a forced checkout refuses to lose what a file marked assume-unchanged or s
         defer gpa.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
         if (refused) try std.testing.expectEqualStrings(before, actual);
+    };
+}
+
+test "a directory where the index has a file is not listed itself, whatever it holds, as git status has it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const Tracked = enum { plain, conflicted, skipped, assumed };
+    const Below = struct { steps: []const Step, ignored: []const u8 = "" };
+    const below = [_]Below{
+        .{ .steps = &.{.{ .dir = "a" }} },
+        .{ .steps = &.{.{ .file = "a/d/f" }} },
+        .{ .steps = &.{ .{ .file = "a/f" }, .{ .file = "a/x.o" } }, .ignored = "*.o\n" },
+        .{ .steps = &.{.{ .file = "a/x.o" }}, .ignored = "*.o\n" },
+        .{ .steps = &.{.{ .file = "a/f" }}, .ignored = "a/\n" },
+        .{ .steps = &.{.{ .repository = "a" }} },
+        .{ .steps = &.{.{ .repository = "a" }}, .ignored = "a/\n" },
+        .{ .steps = &.{.{ .repository = "a/r" }} },
+    };
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.writeFile(io, "a", "a\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "a" });
+    for (std.enums.values(Tracked)) |tracked| for (below, 0..) |case, n| {
+        var git = try testgit.Repo.copyOf(gpa, io, &source);
+        defer git.deinit();
+        switch (tracked) {
+            .plain => {},
+            .conflicted => {
+                const blob = try git.line(io, &.{ "rev-parse", "HEAD:a" });
+                defer gpa.free(blob);
+                const entries = try gpa.print("0 {0s}\ta\n100644 {0s} 2\ta\n100644 {0s} 3\ta\n", .{blob});
+                defer gpa.free(entries);
+                gpa.free(try git.runInput(io, &.{ "update-index", "--index-info" }, entries));
+            },
+            .skipped => try git.exec(io, &.{ "update-index", "--skip-worktree", "a" }),
+            .assumed => try git.exec(io, &.{ "update-index", "--assume-unchanged", "a" }),
+        }
+        try git.writeFile(io, ".git/info/exclude", case.ignored);
+        try git.dir.deleteFile(io, "a");
+        for (case.steps) |step| try step.take(io, &git);
+        for ([_]worktree.StatusOptions.Untracked{ .normal, .all }) |untracked| for ([_]bool{ false, true }) |ignored| {
+            errdefer std.debug.print("{t}, case {d}, {t}, ignored: {}\n", .{ tracked, n, untracked, ignored });
+            const theirs = try git.run(io, &.{ "status", "--porcelain", if (untracked == .all) "-uall" else "-unormal", if (ignored) "--ignored" else "--no-ignored" });
+            defer gpa.free(theirs);
+            var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+            defer repo.deinit(io);
+            var state = try repo.loadWorktree(io, .{ .filters = .none });
+            defer state.deinit(io);
+            var index = try repo.openIndex(io);
+            defer index.deinit();
+            var result = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .head_tree = try repo.headTree(io), .untracked = untracked, .include_ignored = ignored, .programs = null });
+            defer result.deinit();
+            var ours: std.ArrayList(u8) = .empty;
+            defer ours.deinit(gpa);
+            // git lists the ignored paths after the others.
+            for ([_]bool{ false, true }) |last| for (result.entries) |entry| {
+                if ((entry.unstaged == .ignored) != last) continue;
+                const letters = if (entry.conflicted) "AA" else switch (entry.unstaged) {
+                    .deleted => " D",
+                    .type_changed => " T",
+                    .untracked => "??",
+                    .ignored => "!!",
+                    else => "  ",
+                };
+                try ours.print(gpa, "{s} {s}\n", .{ letters, entry.path });
+            };
+            try std.testing.expectEqualStrings(theirs, ours.items);
+        };
     };
 }
 

@@ -206,7 +206,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A hard reset (`commit.reset.toTree`) and a forced checkout (`worktree.engine.checkout`) refuse with `LocalChangesWouldBeOverwritten` to change a path marked assume-unchanged or `skip-worktree` whose file has changes, a directory in its place among them, as `git reset --hard` and `git checkout -f` do. They wrote over it.
-- A forced `worktree.engine.checkout` leaves a file at a `skip-worktree` path the tree does not change, as `git checkout -f` does. It wrote it again.
+- A forced `worktree.engine.checkout` leaves a `skip-worktree` path the tree does not change, its file there or gone, as `git checkout -f` does. It wrote it again.
+- `worktree.engine.checkout` and `commit.stash.push` with paths keep the `skip-worktree` mark of an entry they change, as git's checkout and reset do. They dropped it.
+- `worktree.engine.status` lists no directory that stands where the index has a file, untracked or ignored, but for the files in it under `untracked = .all`; and a repository standing there is `type_changed`. So `git status` has them; it was listed beside the file, `deleted`.
 - `commit.stash.push`, `create` and `createAutostash` take the changes of a file marked assume-unchanged for none, as `git stash` does, and leave the file as it is. They stashed them and put the file back to `HEAD`.
 - A stash that could only put back a marked path, staged otherwise than `HEAD` has it, by losing what its file holds is refused with `LocalChangesWouldBeOverwritten` before anything is made.
 - A history walk passes over a missing parent of a hidden commit, as `git rev-list` does, so a bundle, a patch series or a count that leaves such a commit out is made. It failed with `ObjectNotFound`.

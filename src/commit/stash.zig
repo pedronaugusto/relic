@@ -975,7 +975,10 @@ fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untra
     while (head_it.next()) |key| if (ctx.paths.?.matches(key.*)) try paths.put(ctx.arena, key.*, {});
     for (ctx.locked.index.entries.items) |e| if (ctx.paths.?.matches(e.path)) try paths.put(ctx.arena, try ctx.arena.dupe(u8, e.path), {});
     for (untracked) |path| try paths.put(ctx.arena, path, {});
+    var left_out: three_way.LeftOut = try .read(ctx.gpa, ctx.io, ctx.repo);
+    defer left_out.deinit();
     var writes: std.ArrayList(worktree.PathWrite) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
     for (paths.keys()) |path| {
         const want = mapSide(head_map, path);
         const entry = ctx.stage0(path);
@@ -988,11 +991,22 @@ fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untra
             try takeSubmodule(ctx, path);
             continue;
         };
+        // One marked `skip-worktree` keeps its mark, and in a sparse checkout
+        // its file stays away.
+        if (entry) |e| if (e.skip_worktree) if (want) |w| {
+            if (left_out.enabled) {
+                if (try three_way.staysOut(ctx.io, ctx.wt.get(), e.*, &left_out)) {
+                    try ctx.locked.index.add(.{ .path = path, .oid = w.oid, .mode = w.mode, .skip_worktree = true });
+                    continue;
+                }
+            } else try skipped.append(ctx.arena, path);
+        };
         try writes.append(ctx.arena, .{ .path = path, .blob = if (want) |w| .{ .mode = w.mode, .oid = w.oid } else null });
     }
     // As `reset --hard` writes them: what the working tree gives up is in
     // the stash just written.
     _ = try worktree.writePaths(ctx.gpa, ctx.io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = ctx.repo.objectDatabase(), .writes = writes.items, .force = true }, ctx.checkoutOptions());
+    for (skipped.items) |path| ctx.locked.index.find(path).?.skip_worktree = true;
 }
 
 /// What was staged back over `HEAD`, in the index and the working tree, as
