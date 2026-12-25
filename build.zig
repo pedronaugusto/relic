@@ -650,47 +650,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     b.step("check-source", "Check what the source tree must keep, without compiling relic").dependOn(&source_tests.step);
     test_step.dependOn(&source_tests.step);
 
-    //=====================================================================
-    // Benchmarks
-    //
-    // relic's own measurements of its own work, in bench/: `bay bench
-    // -Doptimize=ReleaseFast` installs them under zig-out/bench, and `bay
-    // bench` compiles them, so they keep up with the API. They run on a
-    // quiet machine, never in CI; bench/README.md says how.
-    //=====================================================================
-
-    preflight.addCi(b, p, .{
-        .tests = test_step,
-        // The job that compiles the suite apart starts its binaries at once, and the rest beside
-        // them in chains: begun in the order Zig's build runner shuffles, the suite's one binary
-        // waited 4 to 5 minutes of a 13-minute job behind small ones.
-        .compiles = .{ .first = suite_compiles, .then = long_compiles.items },
-        // The delta search runs its candidates on the caller's executor when
-        // `PackOptions.threads` asks for more than one, and the suite writes
-        // the same repository from two processes and two tasks at once.
-        // Whether that is free of races is a claim a race detector can check
-        // and a reader cannot: preflight's ThreadSanitizer build of the
-        // tests of the code that starts tasks, groups or threads
-        // (`test-concurrent`, src/concurrent_tests.zig), `bay dev
-        // hardened-tsan`, each test's bound scaled for it.
-        .hardened = .{ .tsan_step = "test-concurrent" },
-        // The comparisons with git run on the riscv64 machine too, with
-        // preflight's held git (ci/workflow.json `git`), already on the
-        // machine; Alpine's ssh-keygen and gpg are the signing tests',
-        // which a hosted Linux job requires (`testing/git.zig`'s
-        // `signersRequired`). The LFS comparisons are held to git-lfs
-        // 3.8.0, which Alpine's repositories do not carry (theirs is
-        // 3.7.1): the release's own riscv64 build is a tree of its own, and
-        // its own FreeBSD build the FreeBSD machine's, which has none.
-        .vm_packages = &.{ "openssh-keygen", "gnupg" },
-        .vm_trees = .{ .riscv64 = lfsTree(b, target, .riscv64), .freebsd = lfsTree(b, target, .freebsd) },
-        .bench = .{
-            .programs = &.{ .{ .name = "relic-regressions", .source = "bench/regressions.zig" }, .{ .name = "relic-rows", .source = "bench/rows.zig" } },
-            .imports = &BenchImports(preflight.Bench.Imports).hook,
-            .target = target,
-            .optimize = optimize,
-        },
-    });
     // A project that depends on relic as a fetch gives it: one that calls `lfs`
     // and `net`, whose program names relic_lfs's entry points and relic_net's
     // network put in a `Means`; and one that calls neither, over `relic` alone
@@ -764,6 +723,44 @@ pub fn dev(b: *std.Build, tools: type) void {
     record_iconv.addPassthruArgs();
     record_iconv.has_side_effects = true;
     b.step("encodings-record", "Record Apple's libiconv as Git for Windows' is recorded, the record's own check (-- apple <record file>, on macOS)").dependOn(&record_iconv.step);
+
+    // Last: the lint reads the types of the programs the build has made by now.
+    preflight.addCi(b, p, .{
+        .tests = test_step,
+        // The job that compiles the suite apart starts its binaries at once, and the rest beside
+        // them in chains: begun in the order Zig's build runner shuffles, the suite's one binary
+        // waited 4 to 5 minutes of a 13-minute job behind small ones.
+        .compiles = .{ .first = suite_compiles, .then = long_compiles.items },
+        // The delta search runs its candidates on the caller's executor when
+        // `PackOptions.threads` asks for more than one, and the suite writes
+        // the same repository from two processes and two tasks at once.
+        // Whether that is free of races is a claim a race detector can check
+        // and a reader cannot: preflight's ThreadSanitizer build of the
+        // tests of the code that starts tasks, groups or threads
+        // (`test-concurrent`, src/concurrent_tests.zig), `bay dev
+        // hardened-tsan`, each test's bound scaled for it.
+        .hardened = .{ .tsan_step = "test-concurrent" },
+        // The comparisons with git run on the riscv64 machine too, with
+        // preflight's held git (ci/workflow.json `git`), already on the
+        // machine; Alpine's ssh-keygen and gpg are the signing tests',
+        // which a hosted Linux job requires (`testing/git.zig`'s
+        // `signersRequired`). The LFS comparisons are held to git-lfs
+        // 3.8.0, which Alpine's repositories do not carry (theirs is
+        // 3.7.1): the release's own riscv64 build is a tree of its own, and
+        // its own FreeBSD build the FreeBSD machine's, which has none.
+        .vm_packages = &.{ "openssh-keygen", "gnupg" },
+        .vm_trees = .{ .riscv64 = lfsTree(b, target, .riscv64), .freebsd = lfsTree(b, target, .freebsd) },
+        // relic's own measurements of its own work, in bench/: `bay bench
+        // -Doptimize=ReleaseFast` installs them under zig-out/bench, and `bay
+        // bench` compiles them, so they keep up with the API. They run on a
+        // quiet machine, never in CI; bench/README.md says how.
+        .bench = .{
+            .programs = &.{ .{ .name = "relic-regressions", .source = "bench/regressions.zig" }, .{ .name = "relic-rows", .source = "bench/rows.zig" } },
+            .imports = &BenchImports(preflight.Bench.Imports).hook,
+            .target = target,
+            .optimize = optimize,
+        },
+    });
 }
 
 /// tools/encodings.zig built for `target`.
