@@ -1660,7 +1660,7 @@ pub const Repository = struct {
         var it: fs.Names = .init(from, false);
         while (try it.next(io)) |entry| {
             if (entry.name.len == 0 or entry.name[0] == '.') continue;
-            const exists = if (to.statFile(io, entry.name, .{ .follow_symlinks = false })) |_| true else |err| switch (err) {
+            const exists = if (fs.statAt(io, to, entry.name)) |there| there != null else |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => false,
             };

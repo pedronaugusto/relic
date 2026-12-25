@@ -33,6 +33,7 @@ const Self = @This();
 const std = @import("std");
 const aegis = @import("aegis");
 const walk_input = @import("input.zig");
+const fs = @import("../fs/fs.zig");
 const ctype = @import("../text.zig").ctype;
 const shakedown = @import("shakedown");
 const builtin = @import("builtin");
@@ -269,10 +270,10 @@ pub const Mailmap = struct {
 
     pub fn addFileAt(m: *Mailmap, io: Io, dir: Io.Dir, path: []const u8, options: AddFileAtOptions) AddFileAtError!void {
         if (!options.follow_symlinks and builtin.target.os.tag != .windows) {
-            const st = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            const st = fs.statAt(io, dir, path) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return,
-            };
+            } orelse return;
             if (st.kind == .sym_link) return;
         }
         const bytes = walk_input.file(io, dir, path, m.gpa, .mailmap) catch |err| switch (err) {

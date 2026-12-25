@@ -264,3 +264,23 @@ pub fn eachCallCanceled(gpa: std.mem.Allocator, io: Io, ctx: anytype, call: shak
         return error.CancelLost;
     }
 }
+
+/// An `Io` whose stat takes a name's component of 256 bytes or more for the
+/// caller's bug, as std's does on Linux (`Dir.statFile`; a safe build panics
+/// there, the others return this `error.Unexpected`), and counts them: a name
+/// from outside goes to `fs.statAt` or `fs.statFollowing`, so a test expects
+/// none on every system.
+pub const LongNames = shakedown.Layer(struct { met: usize = 0 }, .{ .dirStatFile = statNoLongName });
+
+/// A component one byte longer than the longest a file system here holds.
+pub const long_component: *const [256]u8 = &@splat('n');
+
+fn statNoLongName(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+    const l = LongNames.of(userdata);
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| if (part.len >= long_component.len) {
+        l.state.met += 1;
+        return error.Unexpected;
+    };
+    return dir.statFile(l.base, path, options);
+}

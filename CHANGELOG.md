@@ -266,6 +266,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.
 - `worktree.linked.remove` takes a worktree away where a file stands in place of a directory above it, as `git worktree remove` does; it was `error.CorruptWorktree`. One where only a link that leads nowhere is left is refused, as git refuses it.
 - `stage.move.move` takes a name too long for the disk for one that is not there, as `git mv` does. On Linux a safe build panicked.
+- A name with a component of 256 bytes or more no longer panics a safe build on Linux where it comes from a ref, a `PATH` entry or program, `HOME`, a mailmap's path, an alternate or a repository asked of `relic_lfs.server`: it is refused, or is not there, as with git.
 - A submodule's path under a file where a directory was counts as empty on Linux too.
 - `core.commitGraph=false` leaves the commit-graph unread, as git does, and a value that is no boolean refuses the repository.
 - Checkout, status, diff, merge, `describe`, filtered object walks, sparse index expansion, snapshots, LFS fetch and fast-import stop at `core.maxTreeDepth`, as grep and archive do, instead of always at 2048.

@@ -127,7 +127,7 @@ pub fn pathFor(gpa: Allocator, ref: []const u8) Allocator.Error![]u8 {
 pub fn exists(gpa: Allocator, io: Io, git_dir: Io.Dir, ref: []const u8) (Allocator.Error || Io.Cancelable)!bool {
     const path = try pathFor(gpa, ref);
     defer gpa.free(path);
-    const stat = git_dir.statFile(io, path, .{}) catch |err| return switch (err) {
+    const stat = fs.statFollowing(io, git_dir, path) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         else => false,
     };

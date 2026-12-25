@@ -36,6 +36,7 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const conduit = @import("conduit");
 const program_input = @import("input.zig");
+const fs = @import("../fs/fs.zig");
 pub const Child = conduit.Child;
 /// What a program's pipe holds now, read without waiting for more: once the
 /// program has ended, the rest of what it wrote, even while something it
@@ -710,7 +711,7 @@ pub fn lookupOnPath(gpa: Allocator, io: Io, path: ?[]const u8, name: []const u8)
         for ([_]bool{ true, false }) |with_exe| {
             if (with_exe and (!windows or has_exe)) continue;
             const candidate = try gpa.print("{s}{c}{s}{s}", .{ dir, std.Io.Dir.path.sep, name, if (with_exe) ".exe" else "" });
-            const stat = Io.Dir.cwd().statFile(io, candidate, .{}) catch |err| switch (err) {
+            const stat = fs.statFollowing(io, .cwd(), candidate) catch |err| switch (err) {
                 error.Canceled => {
                     gpa.free(candidate);
                     return error.Canceled;

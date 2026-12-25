@@ -521,3 +521,16 @@ test "a lock's path that no listing could carry is refused, and the listing goes
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "\nlock "));
     try testing.expect(std.mem.endsWith(u8, said, "status 200\n==\n"));
 }
+
+test "a repository with a name too long for a file has no object the store can tell of" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var layer: testing_io.LongNames = .init(testing.io, .{});
+    var directory: server.Directory = .{ .dir = .of(tmp.dir) };
+    const oid: [64]u8 = @splat('a');
+    if (directory.store().size(layer.io(), testing_io.long_component, &oid)) |size| {
+        // Windows takes such a name for one that is not there.
+        try testing.expectEqual(@as(?u64, null), size);
+    } else |err| try testing.expectEqual(error.LfsStoreFailed, err);
+    try testing.expectEqual(@as(usize, 0), layer.state.met);
+}

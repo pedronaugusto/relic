@@ -73,7 +73,7 @@ pub fn defaultSocket(arena: Allocator, io: Io, environ: *const std.process.Envir
     const home = environ.get("HOME");
     if (home) |h| {
         const old = try fs.beneath(arena, h, ".git-credential-cache");
-        if (Io.Dir.cwd().statFile(io, old, .{})) |st| {
+        if (fs.statFollowing(io, .cwd(), old)) |st| {
             if (st.kind == .directory) return try fs.beneath(arena, old, "socket");
         } else |err| switch (err) {
             error.Canceled => return error.Canceled,

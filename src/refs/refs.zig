@@ -1381,7 +1381,8 @@ pub const Store = struct {
         const logs = store.commonDir();
         const old_log = try gpa.print("logs/{s}", .{moving.old});
         defer gpa.free(old_log);
-        const has_log = if (logs.statFile(io, old_log, .{ .follow_symlinks = false })) |st| has: {
+        const has_log = if (fs.statAt(io, logs, old_log)) |found| has: {
+            const st = found orelse break :has false;
             if (st.kind == .sym_link) return error.LogIsSymlink;
             break :has st.kind == .file;
         } else |err| switch (err) {
@@ -2877,7 +2878,7 @@ pub const Transaction = struct {
 /// Whether `path` in `dir` is a file: a loose ref, which no ref below it
 /// can share a path with.
 fn isLooseFile(io: Io, dir: Io.Dir, path: []const u8) TransactionError!bool {
-    const stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
+    const stat = fs.statFollowing(io, dir, path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => |e| return e,
     };

@@ -640,7 +640,7 @@ fn referenceDirs(arena: Allocator, io: Io, store: *const lfs.Store, alternates: 
             try arena.print("{s}/lfs/objects", .{parent})
         else
             try arena.print("objects/{s}/lfs/objects", .{parent});
-        const stat = store.base.get().statFile(io, dir, .{}) catch |err| switch (err) {
+        const stat = fs.statFollowing(io, store.base.get(), dir) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
@@ -664,7 +664,7 @@ fn fromReference(io: Io, store: *const lfs.Store, references: []const []const u8
         // holds an object at, as a stat of it would answer.
         const printed: ?[]const u8 = std.mem.print(&ref_buf, "{s}/{s}/{s}/{s}", .{ dir, pointer.oid[0..2], pointer.oid[2..4], &pointer.oid }) catch null;
         const ref_path = printed orelse continue;
-        const stat = store.base.get().statFile(io, ref_path, .{}) catch |err| switch (err) {
+        const stat = fs.statFollowing(io, store.base.get(), ref_path) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
@@ -2830,6 +2830,35 @@ pub fn pushObjects(io: Io, server: *lfsapi.Server, db: *odb_mod.Odb, pushed: []c
 }
 
 const testing = std.testing;
+
+/// An `Io` whose stat is the bug std's is on Linux for a component of 256
+/// bytes or more, and counts what asks it: this file is relic_lfs's, which
+/// cannot reach the core's `testing/io.zig` for `LongNames`.
+const NoStat = shakedown.Layer(struct { met: usize = 0 }, .{ .dirStatFile = noStat });
+
+fn noStat(userdata: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+    NoStat.of(userdata).state.met += 1;
+    return error.Unexpected;
+}
+
+test "an alternate with a name too long for a file has no reference directory, and no object" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long: *const [256]u8 = &@splat('n');
+    var layer: NoStat = .init(testing.io, .{});
+    const io = layer.io();
+    const store: lfs.Store = .{ .base = .of(tmp.dir), .root = "lfs" };
+    const there = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const away = try arena.print("{s}/{s}", .{ there, long });
+    try testing.expectEqual(@as(usize, 0), (try referenceDirs(arena, io, &store, &.{ try arena.print("{s}/objects", .{away}), "../" ++ long ++ "/objects" })).len);
+    const pointer: lfs.Pointer = .{ .oid = @splat('a'), .size = 1 };
+    try testing.expect(!try fromReference(io, &store, &.{away}, &pointer));
+    try testing.expectEqual(@as(usize, 0), layer.state.met);
+}
 
 test "a batch answer is read as git-lfs reads it, legacy links and errors included" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

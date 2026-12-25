@@ -647,11 +647,23 @@ pub const Names = struct {
 /// error git sees (`airlock.stat`, which tells ENOTDIR apart where std's
 /// macOS stat does not).
 pub fn existsFollowing(io: Io, dir: Io.Dir, sub_path: []const u8) Self.StatError!bool {
-    _ = airlock.stat(io, dir, sub_path, .{ .follow_symlinks = true }) catch |err| switch (err) {
+    _ = statFollowing(io, dir, sub_path) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => |e| return e,
     };
     return true;
+}
+
+/// What `statFollowing` reports.
+pub const Followed = airlock.Stat;
+
+/// git's `stat(path)`, links followed, for a name that comes from outside: a
+/// ref's, a setting's, an argument's. One too long for the filesystem is
+/// `error.NameTooLong` on every system, where std's `Dir.statFile` takes a
+/// component of 256 bytes or more for the caller's bug on Linux and panics.
+/// A name a listing of `dir` gave, or a fixed one, can go to either.
+pub fn statFollowing(io: Io, dir: Io.Dir, sub_path: []const u8) Self.StatError!Followed {
+    return airlock.stat(io, dir, sub_path, .{ .follow_symlinks = true });
 }
 
 /// What `sub_path` is now, for telling whether it changed since it was last

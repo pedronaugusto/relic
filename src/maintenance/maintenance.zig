@@ -522,11 +522,12 @@ fn readPackInputs(gpa: Allocator, io: Io, dir: Io.Dir, kind: hash.Kind, only: ?[
 }
 
 /// The `.pack` file of the pack `base` in `dir`, or `null` where it is not
-/// there.
-fn statPack(arena: Allocator, io: Io, dir: Io.Dir, base: []const u8) (Allocator.Error || Io.Dir.StatFileError)!?Io.File.Stat {
+/// there, which a name too long to be one is not: an index's longest name
+/// has no room for a pack's.
+fn statPack(arena: Allocator, io: Io, dir: Io.Dir, base: []const u8) (Allocator.Error || fs.StatError)!?fs.Followed {
     const path = try arena.print("{s}.pack", .{base});
-    return dir.statFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => null,
+    return fs.statFollowing(io, dir, path) catch |err| switch (err) {
+        error.FileNotFound, error.NameTooLong => null,
         else => |e| return e,
     };
 }
@@ -1278,4 +1279,15 @@ test "an earlier MIDX is asked where each object is as often however many packs 
         count.* = index.asked;
     }
     try expect.equal(asked[0], asked[1]);
+}
+
+test "an index whose name leaves no room for its pack's is one whose pack is not there" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // `<base>.idx` is 255 bytes, the longest name there is, and `<base>.pack` one more.
+    try std.testing.expect(try statPack(arena.allocator(), io, tmp.dir, &@as([251]u8, @splat('p'))) == null);
 }
