@@ -176,6 +176,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.rev_parse.resolveMergeBase`: what `resolve` gives, or the merge base `<a>...<b>` names, as `git branch`, `git switch` and `git rebase --onto` read a revision.
 - `diff.Change.isDirectory`, and `diff.FilePair.binary_bytes`: whether a side's bytes are binary, converted by a `textconv` or not.
 - `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
+- `worktree.engine.namedInPieces`: whether `hashFile` gives the name a working-tree file is stored under, because nothing converts it.
 - `worktree.engine.WriteBytesOptions.progress`, a `worktree.engine.WriteBytesOptions.Progress`: what `writeBytes` has put in the working tree, for a caller that takes back what a failed write left.
 - `relic_lfs.api.lockRef`: the ref git-lfs names in a lock request.
 - `relic_lfs.api.Client.say`: a client's message written by a format, as much of it as there is room for.
@@ -380,6 +381,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.notes.prune` keeps the notes on objects another process packed since the repository was opened, and in a partial clone those on what its promisor remote has, as `git notes prune` does. It dropped both.
 - `commit.notes.merge` follows a tag to the commit it names, and a side that names a tree or a blob is `error.NotACommit`, as git refuses it; the notes ref was moved to it. No notes commit is made on top of a tag, which git refuses too.
 - `commit.stash.push`, `create` and every autostash read a file under relic's own LFS in pieces, as `git add` does: it was held whole, and one past 2 GiB was `error.StreamTooLong`. So do `worktree.engine.differsFromIndex`, which took such a file for changed, and the update of a sparse checkout.
+- A working-tree file that nothing converts is read in pieces to be named, whatever its size and `core.bigFileThreshold`: by `worktree.engine.status`, `worktree.engine.differsFromIndex`, `commit.stash`, the update of a sparse checkout, and `repo.Repository.LockedIndex.commit`, which reads a file as new as the index. So is a Git LFS file where the operation has no LFS filter.
 - `diff.blame.file` goes on through a file whose path does not lead to it, an entry named `a/b` beside a directory `a`, where it panicked.
 - `fast.importer.import` takes a stream that deletes a note and adds it again in one commit; it panicked.
 - `fast.importer.import`: an `ls` of a changed tree that is canceled, or cannot be written, no longer frees a tree it holds twice.

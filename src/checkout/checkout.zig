@@ -138,8 +138,7 @@ pub const Rules = struct {
     /// nanosecond.
     timestamp_resolution: fs.Resolution,
     /// `core.bigFileThreshold`: past it, a regular file that nothing
-    /// converts is read in pieces to be stored or named, never whole
-    /// (`streamsIn`).
+    /// converts is read in pieces to be stored, never whole (`streamsIn`).
     big_file_bytes: aegis.units.Bytes(u64),
     /// Whether the executable bit on the disk says anything, from
     /// `core.fileMode`. When false the index's mode is preserved rather
@@ -1137,8 +1136,16 @@ pub const Conversion = struct { session: *convert.Session, path: []const u8, app
 /// (`core.bigFileThreshold`) that nothing converts on its way in.
 /// `conversion` is null where the caller reads no attributes.
 pub fn streamsIn(threshold: aegis.units.Bytes(u64), found: fs.Entry, conversion: ?Conversion) Error!bool {
-    if (found.kind != .file) return false;
     if (aegis.units.Bytes(u64).fromRaw(found.size).compare(threshold) != .gt) return false;
+    return namedInPieces(found, conversion);
+}
+
+/// Whether the name the file `found` is stored under is that of its bytes as
+/// they are: a regular file that nothing converts on its way in. `hashFile`
+/// gives it, and the file is never held whole, whatever its size. A caller
+/// that wants the bytes too asks `streamsIn`.
+pub fn namedInPieces(found: fs.Entry, conversion: ?Conversion) Error!bool {
+    if (found.kind != .file) return false;
     const c = conversion orelse return true;
     return !try c.session.wouldConvertToGit(c.path, c.applied);
 }
@@ -1236,16 +1243,22 @@ pub const Tracked = struct {
         if (!t.index.isRacy(entry) and entry.matchesStat(found.stat, t.rules.statCompare())) return true;
         // The stat says it may have changed; the content says whether it
         // did. This is the racy rule doing its work.
-        if (try t.streams(a, path, found)) return (try hashFile(t.io, t.wt.get(), t.db.objectFormat(), path)).eql(entry.oid);
+        if (try namedInPieces(found, try t.conversion(a, path))) return (try hashFile(t.io, t.wt.get(), t.db.objectFormat(), path)).eql(entry.oid);
         const content = try t.storedBytes(a, path, found);
         return hash.Hasher.object(t.db.objectFormat(), "blob", content).eql(entry.oid);
     }
 
-    /// Whether git reads the file `found` at `path` in pieces to name it
+    /// Whether git reads the file `found` at `path` in pieces to store it
     /// (`streamsIn`).
     fn streams(t: Tracked, a: Allocator, path: safe_path.Checked, found: fs.Entry) ErrorNamespace.Error!bool {
-        const conversion: ?Conversion = if (t.rules.attrs) |attrs| .{ .session = t.conv, .path = path.bytes, .applied = try attrs.lookup(a, path.bytes, .file) } else null;
-        return streamsIn(t.rules.big_file_bytes, found, conversion);
+        return streamsIn(t.rules.big_file_bytes, found, try t.conversion(a, path));
+    }
+
+    /// What the file at `path` would meet on its way in, `null` where no
+    /// attributes are read.
+    fn conversion(t: Tracked, a: Allocator, path: safe_path.Checked) ErrorNamespace.Error!?Conversion {
+        const attrs = t.rules.attrs orelse return null;
+        return .{ .session = t.conv, .path = path.bytes, .applied = try attrs.lookup(a, path.bytes, .file) };
     }
 
     /// What `path` would be stored as: a symlink's target, a file's bytes
@@ -4762,7 +4775,7 @@ fn foundDiffers(
         return !hash.Hasher.object(index.kind, "blob", try input.link(io, wt, path.bytes, &buf)).eql(entry.oid);
     }
     const attrs = rules.attrs orelse {
-        if (try streamsIn(rules.big_file_bytes, found, null)) return !try namedAs(io, wt, path, entry);
+        if (try namedInPieces(found, null)) return !try namedAs(io, wt, path, entry);
         const bytes = input.file(io, wt, path.bytes, a, .blob) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
@@ -4794,7 +4807,7 @@ fn foundDiffers(
     try attrs.enter(io, wt, entry.path);
     defer if (!entered) attrs.leave();
     const applied = try attrs.lookup(a, entry.path, .file);
-    if (try streamsIn(rules.big_file_bytes, found, .{ .session = &conv, .path = entry.path, .applied = applied })) return !try namedAs(io, wt, path, entry);
+    if (try namedInPieces(found, .{ .session = &conv, .path = entry.path, .applied = applied })) return !try namedAs(io, wt, path, entry);
     const converted = conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = applied }, .{ .storing = .hash_only }) catch |err| switch (err) {
         // One that cannot be read is not what the entry says.
         error.FileNotFound, error.NotDir, error.IsDir, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied, error.FileBusy, error.InputOutput, error.StreamTooLong => return true,
@@ -4808,9 +4821,8 @@ fn foundDiffers(
 /// names; one that cannot be read is not.
 fn namedAs(io: Io, wt: Io.Dir, path: safe_path.Checked, entry: index_mod.Entry) Error!bool {
     const oid = hashFile(io, wt, entry.oid.kind, path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => return false,
+        error.FileNotFound, error.NotDir, error.IsDir, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied, error.FileBusy, error.InputOutput => return false,
+        else => |e| return e,
     };
     return oid.eql(entry.oid);
 }
@@ -5228,7 +5240,7 @@ const SparseUpdate = struct {
             break :blk try attrs.lookup(a, entry.path, .file);
         } else null;
         const conversion: ?Conversion = if (applied) |each| .{ .session = conv, .path = entry.path, .applied = each } else null;
-        if (try streamsIn(rules.big_file_bytes, found, conversion)) return !(try hashFile(io, wt, kind, path)).eql(entry.oid);
+        if (try namedInPieces(found, conversion)) return !(try hashFile(io, wt, kind, path)).eql(entry.oid);
         const content = if (applied) |each|
             (try conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = each }, .{ .storing = .hash_only })).bytes
         else

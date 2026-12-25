@@ -623,6 +623,54 @@ test "a sparse checkout compares a racy file past core.bigFileThreshold as it re
     }
 }
 
+test "a tracked file that nothing converts is read in pieces to be named, whatever core.bigFileThreshold is" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try trackedBig(gpa, io, &git);
+    try git.setConfig(io, "core.bigFileThreshold", "512m");
+
+    // On one task, so the peak is counted.
+    var single: Io.Threaded = .init_single_threaded;
+    const one = single.io();
+    var counting: Counting = .init(gpa);
+    const counted = counting.allocator();
+    var repo = try repo_mod.Repository.open(counted, one, git.dir, .{});
+    defer repo.deinit(one);
+    var state = try repo.loadWorktree(one, .{ .filters = .none });
+    defer state.deinit(one);
+
+    for ([_]bool{ false, true }, 0..) |changed, i| {
+        try rewriteBig(gpa, io, &git, changed, 1_000_000_000 + @as(i64, @intCast(i)));
+        counting.resetPeak();
+        const before = counting.live_bytes;
+        {
+            var index = try repo.openIndex(one);
+            defer index.deinit();
+            const entry = index.find("big.txt").?.*;
+            try expect.equal(changed, try worktree.differsFromIndex(counted, one, git.dir, .{ .index = &index, .entry = entry, .programs = null }, state.rules()));
+            var status = try worktree.status(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .head_tree = null, .programs = null });
+            defer status.deinit();
+            try expect.equal(@as(usize, @intFromBool(changed)), status.entries.len);
+        }
+        {
+            // Every entry racy, so the index that is written asks the file.
+            var locked = try repo.lockIndex(one);
+            defer locked.deinit(one);
+            locked.index.racy_cutoff_sec = 1;
+            locked.index.racy_cutoff_nsec = 0;
+            try locked.commit(one);
+            try expect.equal(changed, locked.index.find("big.txt").?.stat.size == 0);
+        }
+        if (!changed) {
+            const who: @import("../object/object.zig").Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
+            try std.testing.expect(try stash.create(one, &repo, .{ .who = who, .grants = .none }) == null);
+        }
+        try std.testing.expect(counting.peak_bytes - before < tracked_len / 2);
+    }
+}
+
 test "stash writes a file past core.bigFileThreshold that nothing converts into a pack as it reads it, as git's stash adds it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

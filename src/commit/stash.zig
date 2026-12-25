@@ -443,10 +443,13 @@ const Ctx = struct {
             try ctx.state.attributes.enter(ctx.io, ctx.wt.get(), path);
             applied = try ctx.state.attributes.lookup(a, path, .file);
         }
-        // Past the threshold with nothing to convert it, read in pieces.
+        // With nothing to convert it, read in pieces: to be named, and past
+        // the threshold to be stored.
         const conversion: ?worktree.Conversion = if (applied) |each| .{ .session = &ctx.conv, .path = path, .applied = each } else null;
+        if (!write and try worktree.namedInPieces(found, conversion)) {
+            return .{ .mode = mode, .oid = try worktree.hashFile(ctx.io, ctx.wt.get(), ctx.repo.objectFormat(), checked) };
+        }
         if (try worktree.streamsIn(ctx.rules.big_file_bytes, found, conversion)) {
-            if (!write) return .{ .mode = mode, .oid = try worktree.hashFile(ctx.io, ctx.wt.get(), ctx.repo.objectFormat(), checked) };
             const db = ctx.repo.objectDatabase();
             const filling = ctx.streamed orelse blk: {
                 ctx.streamed = try db.beginPack(ctx.io, worktree.streamedPackOptions(db));
