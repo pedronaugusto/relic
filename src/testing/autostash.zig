@@ -300,6 +300,58 @@ test "an autostash whose index has a content nothing else has comes back as git'
     };
 }
 
+// On purpose not git's, and in the README: git's own reset, in the
+// `stash apply --index` it runs here, makes `ORIG_HEAD` the new head and,
+// after a merge, leaves the autostash on the list too.
+test "an autostash that comes back with its index leaves ORIG_HEAD where the merge or rebase began, HEAD's log and the stash list alone" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]enum { merged, forwarded, rebased }{ .merged, .forwarded, .rebased }) |end| {
+                errdefer std.debug.print("{t}\n", .{end});
+                var pair: Pair = undefined;
+                try Pair.init(gpa, io, &pair, format, script);
+                defer pair.deinit();
+                const ours = &pair.ours;
+                switch (end) {
+                    .merged => {},
+                    .forwarded => try ours.exec(io, &.{ "checkout", "-q", "behind" }),
+                    .rebased => try ours.exec(io, &.{ "checkout", "-q", "topic" }),
+                }
+                try ours.exec(io, &.{ "config", "stash.index", "true" });
+                const before = try oidOf(gpa, io, ours, "HEAD");
+                try ours.writeFile(io, "b", "staged\n");
+                try ours.exec(io, &.{ "add", "b" });
+                switch (end) {
+                    .merged, .forwarded => {
+                        var outcome = try mergeHere(&pair, io, "topic", .{ .who = who, .autostash = true, .grants = .none });
+                        defer outcome.deinit();
+                        try expect.equal(stash.Restored.applied, outcome.restored.?);
+                    },
+                    .rebased => {
+                        var outcome = try rebaseHere(&pair, io, "main", .{ .who = who, .autostash = true, .grants = .none });
+                        defer outcome.deinit();
+                        try expect.equal(stash.Restored.applied, outcome.restored.?);
+                    },
+                }
+                // Staged again: it did come back with its index.
+                const staged = try ours.run(io, &.{ "diff", "--cached", "--name-only" });
+                defer gpa.free(staged);
+                try std.testing.expectEqualStrings("b\n", staged);
+                try std.testing.expect(!before.eql(try oidOf(gpa, io, ours, "HEAD")));
+                try std.testing.expect(before.eql(try oidOf(gpa, io, ours, "ORIG_HEAD")));
+                const logged = try ours.line(io, &.{ "log", "-g", "-1", "--format=%gs", "HEAD" });
+                defer gpa.free(logged);
+                try std.testing.expect(std.mem.startsWith(u8, logged, if (end == .rebased) "rebase (finish)" else "merge topic"));
+                const listed = try ours.run(io, &.{ "stash", "list" });
+                defer gpa.free(listed);
+                try std.testing.expectEqualStrings("", listed);
+            }
+        }
+    }.inFormat);
+}
+
 test "a stopped merge keeps its autostash in MERGE_AUTOSTASH until either side commits or aborts it" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {
