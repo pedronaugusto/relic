@@ -55,7 +55,9 @@
     "ref-formats=both": 48,
     "suite=whole": 47,
     "suite=quick": null,
-    "suite=arch": null
+    "suite=arch": null,
+    "long-comparison=false": null,
+    "long-comparison=true": null
   },
   "suite_args": {
     "ci": [
