@@ -346,6 +346,20 @@ const Pair = struct {
         return count;
     }
 
+    /// A copy of the bare repository `target`, beside it with `suffix` after
+    /// its name: its path, the caller's.
+    fn copyOfTarget(p: *Pair, target: []const u8, suffix: []const u8) ![]u8 {
+        const path = try p.gpa.print("{s}{s}", .{ target, suffix });
+        errdefer p.gpa.free(path);
+        var from = try Io.Dir.cwd().openDir(p.io, target, .{ .iterate = true });
+        defer from.close(p.io);
+        try Io.Dir.cwd().createDirPath(p.io, path);
+        var to = try Io.Dir.cwd().openDir(p.io, path, .{});
+        defer to.close(p.io);
+        try testgit.copyTree(p.gpa, p.io, from, to);
+        return path;
+    }
+
     /// The same file in both git directories, or none with `null`.
     fn fileBoth(p: *Pair, name: []const u8, data: ?[]const u8, mode: u16) !void {
         for ([_][]const u8{ p.theirs, p.ours }) |target| {
@@ -927,16 +941,55 @@ test "a push kept waiting hears a keepalive every receive.keepAlive seconds, as 
     var p = try Pair.init(gpa, io, true, &.{.{ "receive.keepAlive", "1" }});
     defer p.deinit();
     try p.markBoth("slow", true, true);
-    // A push with a pack, and one that only deletes: a pre-receive of three
-    // seconds is two keepalives at least, from either server.
-    for ([_][]const []const u8{ &.{"main:refs/heads/other"}, &.{":refs/heads/other"} }) |args| {
-        try testing.expect(try p.keepalives(p.theirs, false, args) >= 2);
-        try testing.expect(try p.keepalives(p.ours, true, args) >= 2);
-    }
-    // None at all when it is zero.
+    // Each push has a repository of its own, so all of them wait at once.
+    const theirs_empty = try p.copyOfTarget(p.theirs, "-empty");
+    defer gpa.free(theirs_empty);
+    const ours_empty = try p.copyOfTarget(p.ours, "-empty");
+    defer gpa.free(ours_empty);
+    const source = try testremote.absolutePath(gpa, io, p.source.dir);
+    defer gpa.free(source);
+    try p.gitBoth(&.{ "fetch", "-q", source, "main:refs/heads/other" });
+    const theirs_filled = try p.copyOfTarget(p.theirs, "-filled");
+    defer gpa.free(theirs_filled);
+    const ours_filled = try p.copyOfTarget(p.ours, "-filled");
+    defer gpa.free(ours_filled);
     try p.gitBoth(&.{ "config", "receive.keepAlive", "0" });
-    try expect.equal(@as(usize, 0), try p.keepalives(p.theirs, false, &.{"main:refs/heads/again"}));
-    try expect.equal(@as(usize, 0), try p.keepalives(p.ours, true, &.{"main:refs/heads/again2"}));
+
+    const Push = struct {
+        target: []const u8,
+        ours: bool,
+        args: []const []const u8,
+        kept_alive: bool,
+
+        fn run(push: *const @This(), pair: *Pair) anyerror!usize {
+            return pair.keepalives(push.target, push.ours, push.args);
+        }
+    };
+    const pushes = [_]Push{
+        // One with a pack, and one that only deletes.
+        .{ .target = theirs_empty, .ours = false, .args = &.{"main:refs/heads/other"}, .kept_alive = true },
+        .{ .target = ours_empty, .ours = true, .args = &.{"main:refs/heads/other"}, .kept_alive = true },
+        .{ .target = theirs_filled, .ours = false, .args = &.{":refs/heads/other"}, .kept_alive = true },
+        .{ .target = ours_filled, .ours = true, .args = &.{":refs/heads/other"}, .kept_alive = true },
+        // `receive.keepAlive` is zero in these.
+        .{ .target = p.theirs, .ours = false, .args = &.{"main:refs/heads/again"}, .kept_alive = false },
+        .{ .target = p.ours, .ours = true, .args = &.{"main:refs/heads/again"}, .kept_alive = false },
+    };
+    var tasks: [pushes.len]Io.Future(anyerror!usize) = undefined;
+    var started: usize = 0;
+    defer for (tasks[0..started]) |*task| if (task.cancel(io)) |_| {} else |_| {};
+    for (&pushes, &tasks) |*push, *task| {
+        task.* = try io.concurrent(Push.run, .{ push, &p });
+        started += 1;
+    }
+    var heard: [pushes.len]usize = undefined;
+    for (&tasks, &heard) |*task, *count| count.* = try task.await(io);
+    for (pushes, heard) |push, count| {
+        errdefer std.debug.print("{s} {s}: {d} keepalives\n", .{ push.target, push.args[0], count });
+        // A pre-receive of three seconds is two at least, from either
+        // server; none at all when it is zero.
+        try testing.expect(if (push.kept_alive) count >= 2 else count == 0);
+    }
 }
 
 test "receive.updateServerInfo writes the dumb HTTP files after a push, as git's receive-pack does" {
