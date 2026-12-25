@@ -1980,11 +1980,18 @@ test "a clone by path from a shallow repository whose .git is a file is shallow 
     var repo = try clone(gpa, io, from, by_relic.dir.borrow().*, .{ .hooks = null, .who = test_who, .means = programs });
     repo.deinit(io);
     try expectSameClone(gpa, io, &env, by_git.dir.borrow().*, by_relic.dir.borrow().*, false);
+    // The source's boundary, one commit. git writes it once more for an
+    // annotated tag at the tip, under protocol version 2.
+    const boundary = try root.dir.readFileAlloc(io, "elsewhere/shallow", gpa, .unlimited);
+    defer gpa.free(boundary);
     const theirs = try by_git.dir.borrow().*.readFileAlloc(io, ".git/shallow", gpa, .unlimited);
     defer gpa.free(theirs);
+    try testing.expect(theirs.len != 0);
+    var lines = std.mem.tokenizeScalar(u8, theirs, '\n');
+    while (lines.next()) |line| try testing.expectEqualStrings(std.mem.trimEnd(u8, boundary, "\n"), line);
     const ours = try by_relic.dir.borrow().*.readFileAlloc(io, ".git/shallow", gpa, .unlimited);
     defer gpa.free(ours);
-    try testing.expectEqualStrings(theirs, ours);
+    try testing.expectEqualStrings(boundary, ours);
 }
 
 test "a clone at an annotated tag no branch holds asks a protocol v0 server for the tag alone, as git's does" {

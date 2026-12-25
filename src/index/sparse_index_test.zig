@@ -347,16 +347,21 @@ test "checkout and reset on a sparse index leave what they leave on the full one
     try std.testing.expect(!sparse_index.sparse);
     try expectSameEntries(&full, &sparse_index);
 
-    // A checkout writes every path, so it leaves a full index and every
-    // file on the disk, which git calls clean.
+    // A forced checkout goes over every path, so it leaves a full index; the
+    // files left out of the working tree stay out, as `git checkout -f` and
+    // `git read-tree --reset -u` leave them, and git calls that clean.
     var checked_out = try repo.openIndex(io);
     defer checked_out.deinit();
-    // Every path written, as `read-tree --reset -u` writes them.
     _ = try worktree.checkout(gpa, io, git.dir, .{ .index = &checked_out, .db = repo.objectDatabase(), .tree = head, .mode = .force }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null });
     try std.testing.expect(!checked_out.sparse and !sparseindex_mod.hasSparseDirectories(&checked_out));
-    try git.dir.access(io, "D/E/F/f.txt", .{});
+    try expect.failure(error.FileNotFound, git.dir.access(io, "D/E/F/f.txt", .{}));
+    try git.dir.access(io, "A/B/b.txt", .{});
     try checked_out.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
+    const left_out = try git.run(io, &.{ "status", "--porcelain" });
+    defer gpa.free(left_out);
+    try std.testing.expectEqualStrings("", left_out);
     try git.exec(io, &.{ "sparse-checkout", "disable" });
+    try git.dir.access(io, "D/E/F/f.txt", .{});
     const status = try git.run(io, &.{ "status", "--porcelain" });
     defer gpa.free(status);
     try std.testing.expectEqualStrings("", status);

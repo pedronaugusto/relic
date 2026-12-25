@@ -640,6 +640,7 @@ test "a tracked file that nothing converts is read in pieces to be named, whatev
     defer repo.deinit(one);
     var state = try repo.loadWorktree(one, .{ .filters = .none });
     defer state.deinit(one);
+    const head_tree = try repo.headTree(one);
 
     for ([_]bool{ false, true }, 0..) |changed, i| {
         try rewriteBig(gpa, io, &git, changed, 1_000_000_000 + @as(i64, @intCast(i)));
@@ -650,7 +651,7 @@ test "a tracked file that nothing converts is read in pieces to be named, whatev
             defer index.deinit();
             const entry = index.find("big.txt").?.*;
             try expect.equal(changed, try worktree.differsFromIndex(counted, one, git.dir, .{ .index = &index, .entry = entry, .programs = null }, state.rules()));
-            var status = try worktree.status(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .head_tree = null, .programs = null });
+            var status = try worktree.status(counted, one, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .head_tree = head_tree, .programs = null });
             defer status.deinit();
             try expect.equal(@as(usize, @intFromBool(changed)), status.entries.len);
         }
