@@ -1821,7 +1821,7 @@ test "a sparse merge with conflicts that runs out of memory at any allocation fr
     const theirs = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
     defer gpa.free(theirs.name);
     const options: Options = .{ .grants = .none };
-    var state = try repo.loadWorktree(io, .{});
+    var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var machinery: Machinery = undefined;
     try machinery.init(gpa, names.allocator(), io, &repo, git.dir, .{ .rules = state.rules(), .options = options });

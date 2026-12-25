@@ -249,7 +249,7 @@ pub fn usedElsewhere(arena: Allocator, io: Io, repo: *Repository, ref: []const u
     const common = repo.commonDirectory();
     const own = repo.gitDirectory();
     if (!try repo.configuration().getBool("core.bare", false) and !try fs.sameFile(io, common, ".", own, ".")) {
-        if (try holds(arena, io, repo, .{ .dir = common, .head = "main-worktree/HEAD" }, ref)) {
+        if (try holds(arena, io, repo, .{ .dir = .of(common), .head = "main-worktree/HEAD" }, ref)) {
             var buf: [Io.Dir.max_path_bytes]u8 = undefined;
             const path = fs.realPath(io, common, &buf) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
