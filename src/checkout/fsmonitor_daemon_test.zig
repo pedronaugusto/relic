@@ -574,6 +574,8 @@ test "a daemon's socket whose path is too long for an address is no daemon: ever
     for ([_]usize{ room, Io.net.UnixAddress.max_len, path.len }) |length| {
         errdefer std.debug.print("a path of {d}\n", .{length});
         index.find("a").?.fsmonitor_valid = true;
+        // An index asks once: each length is a question of its own.
+        index.fsmonitor_refreshed = false;
         try fsmonitor.refresh(gpa, io, repo.workDirectory().?, index, .{ .daemon = .{ .git_dir = .of(repo.gitDirectory()), .socket = path[0..length] } });
         try std.testing.expect(!index.find("a").?.fsmonitor_valid);
     }

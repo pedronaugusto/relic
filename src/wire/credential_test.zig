@@ -893,9 +893,9 @@ test "credential-cache's daemon run in process answers git's client as git's dae
     if (builtin.target.os.tag != .windows) {
         const st = try tmp.dir.statFile(io, "r", .{});
         try expect.equal(@as(u32, 0o700), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
-        try tmp.dir.createDirPath(io, "open");
-        try tmp.dir.setFilePermissions(io, "open", .fromMode(0o755), .{});
-        const open_socket = try gpa.print("{s}/open/socket", .{root});
+        try tmp.dir.createDirPath(io, "o");
+        try tmp.dir.setFilePermissions(io, "o", .fromMode(0o755), .{});
+        const open_socket = try gpa.print("{s}/o/s", .{root});
         defer gpa.free(open_socket);
         try expect.failure(error.SocketDirectoryTooOpen, cache_daemon.Daemon.listen(gpa, io, open_socket));
     }
