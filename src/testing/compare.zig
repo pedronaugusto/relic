@@ -52,23 +52,29 @@ fn caseCount(short: u32) u32 {
 
 const Comparison = struct {
     bench: twins.Bench,
-    group: operation.Group = .change,
+    group: operation.Group,
     /// How many faults a case of the last test tries.
-    faults: u32 = 1,
+    faults: u32,
+
+    fn init(c: *Comparison, group: operation.Group) !void {
+        c.* = .{ .bench = undefined, .group = group, .faults = if (isLong()) 8 else 1 };
+        try c.bench.init(testing.io);
+    }
+
+    fn deinit(c: *Comparison) void {
+        c.bench.deinit();
+    }
 };
 
-/// Draw `short` cases of `body`, or the long form's, over one bench. A
-/// shrink's replays cost what a case does, so they are few.
-fn draw(comptime body: fn (*Comparison, *shakedown.Case) anyerror!void, group: operation.Group, short: u32, seed: u64) !void {
-    var comparison: Comparison = .{ .bench = undefined, .group = group, .faults = if (isLong()) 8 else 1 };
-    try comparison.bench.init(testing.io);
-    defer comparison.bench.deinit();
-    try shakedown.check(testing.allocator, &comparison, body, .{
+/// `short` cases, or the long form's. A shrink's replays cost what a case
+/// does, so they are few.
+fn drawing(short: u32, seed: u64) shakedown.CheckOptions {
+    return .{
         .cases = caseCount(short),
         .seed = seed,
         .max_shrink_runs = if (isLong()) 1000 else 100,
         .fuzz = false,
-    });
+    };
 }
 
 /// The two repositories of a case and what each holds now.
@@ -243,48 +249,88 @@ fn compared(c: *Comparison, case: *shakedown.Case) anyerror!void {
     };
 }
 
-fn compareGroup(group: operation.Group) !void {
-    try draw(compared, group, 12, 0xc0900 + @as(u64, @backingInt(group)));
+/// What `compared` draws of one group of operations.
+fn ofGroup(group: operation.Group) shakedown.CheckOptions {
+    return drawing(12, 0xc0900 + @as(u64, @backingInt(group)));
 }
 
 test "relic and git leave the same after a switch to another branch, and lose nothing" {
-    try compareGroup(.change);
+    var comparison: Comparison = undefined;
+    try comparison.init(.change);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.change));
 }
 test "relic and git leave the same after a reset in each mode, and lose nothing" {
-    try compareGroup(.reset);
+    var comparison: Comparison = undefined;
+    try comparison.init(.reset);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.reset));
 }
 test "relic and git leave the same after a merge and its abort, and lose nothing" {
-    try compareGroup(.merge);
+    var comparison: Comparison = undefined;
+    try comparison.init(.merge);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.merge));
 }
 test "relic and git leave the same after one path is restored, and lose nothing" {
-    try compareGroup(.restore);
+    var comparison: Comparison = undefined;
+    try comparison.init(.restore);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.restore));
 }
 test "relic and git leave the same after an add, and lose nothing" {
-    try compareGroup(.add);
+    var comparison: Comparison = undefined;
+    try comparison.init(.add);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.add));
 }
 test "relic and git leave the same after a removal, and lose nothing" {
-    try compareGroup(.remove);
+    var comparison: Comparison = undefined;
+    try comparison.init(.remove);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.remove));
 }
 test "relic and git leave the same after a move, and lose nothing" {
-    try compareGroup(.move);
+    var comparison: Comparison = undefined;
+    try comparison.init(.move);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.move));
 }
 test "relic and git leave the same after a clean, and lose nothing" {
-    try compareGroup(.clean);
+    var comparison: Comparison = undefined;
+    try comparison.init(.clean);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.clean));
 }
 test "relic and git leave the same after a stash and its pop, and lose nothing" {
-    try compareGroup(.stash);
+    var comparison: Comparison = undefined;
+    try comparison.init(.stash);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.stash));
 }
 test "relic and git leave the same after a commit, and lose nothing" {
-    try compareGroup(.commit);
+    var comparison: Comparison = undefined;
+    try comparison.init(.commit);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.commit));
 }
 test "relic and git leave the same after a cherry-pick or a revert and its abort, and lose nothing" {
-    try compareGroup(.pick);
+    var comparison: Comparison = undefined;
+    try comparison.init(.pick);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.pick));
 }
 test "relic and git leave the same after a rebase and its abort, and lose nothing" {
-    try compareGroup(.rebase);
+    var comparison: Comparison = undefined;
+    try comparison.init(.rebase);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.rebase));
 }
 test "relic and git leave the same after a gc, a repack, a prune and a packing of the refs, and lose nothing" {
-    try compareGroup(.maintenance);
+    var comparison: Comparison = undefined;
+    try comparison.init(.maintenance);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, compared, ofGroup(.maintenance));
 }
 
 //=====================================================================
@@ -343,7 +389,10 @@ fn gitBetween(c: *Comparison, case: *shakedown.Case) anyerror!void {
 }
 
 test "relic and git leave the same when git repacks, prunes and moves refs between two calls on one open repository" {
-    try draw(gitBetween, .change, 12, 0xc0920);
+    var comparison: Comparison = undefined;
+    try comparison.init(.change);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, gitBetween, drawing(12, 0xc0920));
 }
 
 //=====================================================================
@@ -499,5 +548,8 @@ fn removeLocks(case: *shakedown.Case, twin: *Twin) !bool {
 }
 
 test "a fault or a cancel at a step of any operation loses nothing, and the operation can be run again or taken back" {
-    try draw(interrupted, .change, 24, 0xc0921);
+    var comparison: Comparison = undefined;
+    try comparison.init(.change);
+    defer comparison.deinit();
+    try shakedown.check(testing.allocator, &comparison, interrupted, drawing(24, 0xc0921));
 }

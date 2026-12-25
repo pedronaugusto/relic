@@ -5332,7 +5332,7 @@ const SparseUpdate = struct {
                     continue;
                 };
                 if (found) |there| {
-                    const differs = entry.intent_to_add or differsFromIndex(u.gpa, u.io, wt, .{
+                    const differs = entry.intent_to_add or (differsFromIndex(u.gpa, u.io, wt, .{
                         .index = u.index,
                         .entry = entry.*,
                         .db = u.db,
@@ -5341,7 +5341,7 @@ const SparseUpdate = struct {
                     }, u.options.rules) catch |err| switch (err) {
                         error.OutOfMemory, error.Canceled => return err,
                         else => true,
-                    };
+                    });
                     if (differs) {
                         try u.despite.append(u.arena, entry.path);
                         continue;

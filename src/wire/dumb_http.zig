@@ -752,7 +752,7 @@ fn writeLoose(io: Io, db: *odb_mod.Odb, oid: Oid, body: aegis.io.ReadEnd, receiv
     defer held.deinit(db.allocator());
     var checked: Io.Reader = undefined;
     const content = if (t == .blob or receive.fsck == null) in else whole: {
-        if (size > receive.max_object_bytes.raw()) return refuse(receive, error.ObjectTooLarge, oid, null);
+        if (aegis.units.Bytes(u64).fromRaw(size).compare(receive.max_object_bytes) == .gt) return refuse(receive, error.ObjectTooLarge, oid, null);
         const len = std.math.cast(usize, size) orelse return refuse(receive, error.ObjectTooLarge, oid, null);
         in.appendRemaining(db.allocator(), &held, .limited(len +| 1)) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,

@@ -485,15 +485,7 @@ pub const Case = struct {
                 const place: stash.Autostash = if (c.kind == .autostash) .{ .file = autostash_file } else .{ .ref = .merge_autostash };
                 if (try stash.createAutostash(io, &repo, place, .{ .who = who, .grants = .none }) == null) return error.NothingStashed;
             },
-            .retried => {
-                const tag: object.Tag.Fields = .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved };
-                // Refused once its directory is made: the second try finds
-                // that there, and owes its name all the same.
-                c.h.?.setPlan(&.{seam.fail(seam.data_sync, 1, seam.io_error)});
-                if (repo.writeTag(io, tag, .{})) |_| return error.NotRefused else |_| {}
-                c.h.?.setPlan(&.{});
-                try c.moveRef(io, &repo, "refs/tags/v1", .{ .direct = try repo.writeTag(io, tag, .{}) });
-            },
+            .retried => try c.tagRetried(io, &repo),
             .found => {
                 // Another handle's, which names it nowhere and syncs no name.
                 const tag: object.Tag.Fields = .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved };
@@ -527,6 +519,16 @@ pub const Case = struct {
         repo.deinit(io);
     }
 
+    /// A tag refused once its directory is made: the second try finds that
+    /// there, and owes its name all the same.
+    fn tagRetried(c: *Case, io: Io, repo: *repo_mod.Repository) !void {
+        const tag: object.Tag.Fields = .{ .target = try Oid.parse(.sha1, &c.seeds.first), .target_type = .commit, .name = "v1", .tagger = who, .message = moved };
+        c.h.?.setPlan(&.{seam.fail(seam.data_sync, 1, seam.io_error)});
+        if (repo.writeTag(io, tag, .{})) |_| return error.NotRefused else |_| {}
+        c.h.?.setPlan(&.{});
+        try c.moveRef(io, repo, "refs/tags/v1", .{ .direct = try repo.writeTag(io, tag, .{}) });
+    }
+
     /// Two blobs, their tree and a commit: each object's bytes ordered
     /// before its name, and the names made durable before the ref.
     fn commitBatch(c: *Case, io: Io, repo: *repo_mod.Repository) !void {
@@ -545,7 +547,7 @@ pub const Case = struct {
     /// locks hold whole values. A state right while the run was under way is
     /// judged again there.
     pub fn promised(c: *const Case) u64 {
-        return @as(u64, @intFromBool(c.owed())) | @as(u64, @intFromBool(c.prepared)) << 1;
+        return @as(u64, @intFromBool(c.owed())) | (@as(u64, @intFromBool(c.prepared)) << 1);
     }
 
     /// Whether what the run did is to be there after a crash now.

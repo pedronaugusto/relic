@@ -38,23 +38,28 @@ const Mode = struct {
     stray: bool = false,
     smudge: bool = true,
     log_dir: ?[]const u8 = null,
+
+    fn of(args: []const [:0]const u8) Mode {
+        var mode: Mode = .{};
+        for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--delay")) mode.delay = true;
+            if (std.mem.eql(u8, arg, "--abort")) mode.abort = true;
+            if (std.mem.eql(u8, arg, "--garbage")) mode.garbage = true;
+            if (std.mem.eql(u8, arg, "--flood")) mode.flood = true;
+            if (std.mem.eql(u8, arg, "--stray")) mode.stray = true;
+            if (std.mem.eql(u8, arg, "--no-smudge")) mode.smudge = false;
+            if (std.mem.startsWith(u8, arg, "--error=")) mode.error_path = arg["--error=".len..];
+            if (std.mem.startsWith(u8, arg, "--log=")) mode.log_dir = arg["--log=".len..];
+        }
+        return mode;
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.arena.allocator();
     const args = try init.minimal.args.toSlice(gpa);
-    var mode: Mode = .{};
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--delay")) mode.delay = true;
-        if (std.mem.eql(u8, arg, "--abort")) mode.abort = true;
-        if (std.mem.eql(u8, arg, "--garbage")) mode.garbage = true;
-        if (std.mem.eql(u8, arg, "--flood")) mode.flood = true;
-        if (std.mem.eql(u8, arg, "--stray")) mode.stray = true;
-        if (std.mem.eql(u8, arg, "--no-smudge")) mode.smudge = false;
-        if (std.mem.startsWith(u8, arg, "--error=")) mode.error_path = arg["--error=".len..];
-        if (std.mem.startsWith(u8, arg, "--log=")) mode.log_dir = arg["--log=".len..];
-    }
+    const mode: Mode = .of(args[1..]);
 
     const in_buffer = try gpa.alloc(u8, pkt_line.max_line);
     var in = Io.File.stdin().readerStreaming(io, in_buffer);

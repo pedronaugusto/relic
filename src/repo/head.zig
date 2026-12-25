@@ -267,26 +267,26 @@ pub fn usedElsewhere(arena: Allocator, io: Io, repo: *Repository, ref: []const u
         };
         defer admin.close(io);
         if (try fs.sameFile(io, admin, ".", own, ".")) continue;
-        if (try holds(arena, io, repo, .{ .dir = admin, .head = try arena.print("{s}/HEAD", .{sub}) }, ref)) return try arena.dupe(u8, entry.path);
+        if (try holds(arena, io, repo, .{ .dir = .of(admin), .head = try arena.print("{s}/HEAD", .{sub}) }, ref)) return try arena.dupe(u8, entry.path);
     }
     return null;
 }
 
 /// A worktree's administrative directory, and its `HEAD` as the ref store
 /// names it from here.
-const Held = struct { dir: Io.Dir, head: []const u8 };
+const Held = struct { dir: aegis.own.Unowned(Io.Dir), head: []const u8 };
 
 /// git's `is_shared_symref`, for a branch.
 fn holds(arena: Allocator, io: Io, repo: *Repository, wt: Held, ref: []const u8) CheckedOutError!bool {
-    const value = repo.refStore().read(arena, io, wt.head) catch |err| switch (err) {
+    const value = (repo.refStore().read(arena, io, wt.head) catch |err| switch (err) {
         error.MalformedRef => return false,
         else => |e| return e,
-    } orelse return false;
+    }) orelse return false;
     switch (value) {
         .symbolic => |target| return std.mem.eql(u8, target, ref),
         .direct => {},
     }
-    const busy = try busyIn(arena, io, repo, wt.dir);
+    const busy = try busyIn(arena, io, repo, wt.dir.get());
     for ([_]?[]const u8{ busy.rebasing, busy.bisecting }) |name| if (name) |n| if (std.mem.eql(u8, n, ref)) return true;
     return false;
 }

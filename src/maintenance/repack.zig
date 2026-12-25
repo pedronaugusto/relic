@@ -345,31 +345,7 @@ pub fn repack(gpa: Allocator, io: Io, repo: *Repository, asked: Options) Self.Er
     if (mode == .all_loosen and options.delete and has_old) {
         run.report.loosened = try loosenUnreachable(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, &main_objects, options);
     }
-    // `--cruft`: `write_cruft_pack`.
-    if (mode == .cruft) {
-        var cruft_options = pack_options;
-        if (config.has("repack.cruftwindow")) cruft_options.window = std.math.cast(u32, @max(try config.getInt(c_int, "repack.cruftwindow", 0), 0)) orelse std.math.maxInt(u32);
-        if (config.has("repack.cruftdepth")) cruft_options.depth = std.math.cast(u32, @max(try config.getInt(c_int, "repack.cruftdepth", 0), 0)) orelse std.math.maxInt(u32);
-        if (config.has("repack.cruftthreads")) cruft_options.threads = std.math.cast(u16, @max(try config.getInt(c_int, "repack.cruftthreads", 0), 0)) orelse std.math.maxInt(u16);
-        const limit: ?u64 = if (options.max_cruft_bytes) |l| @max(l, 1 << 20) else run.max_pack;
-        run.report.cruft_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, run.fresh.items, &run.retained, options, cruft_options, limit, pack_dir);
-        try db.refresh(io);
-        // `--expire-to`: the same cruft pack again, the one just written
-        // among the packs it leaves out, with no expiration and nothing
-        // combined, so it holds what is about to go.
-        if (options.delete) if (options.expire_to) |to| {
-            var fresh: std.ArrayList([]const u8) = .empty;
-            try fresh.appendSlice(arena, run.fresh.items);
-            try fresh.appendSlice(arena, run.retained.items);
-            var expired_options = options;
-            expired_options.cruft_expiration = null;
-            expired_options.combine_cruft_below = 0;
-            var to_options = cruft_options;
-            to_options.prefix = to.prefix;
-            var elsewhere: std.ArrayList([]const u8) = .empty;
-            run.report.expired_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, fresh.items, &elsewhere, expired_options, to_options, limit, to.dir.get());
-        };
-    }
+    if (mode == .cruft) try run.writeCruftPacks();
     if (options.filter != .none) try run.writeFiltered();
     if (main_written) |written| if (bitmaps != false and !run.kept_skipped and !options.write_midx) try run.writeBitmap(written);
     if (options.write_midx) run.report.midx = try run.writeMidx(if (geometry) |*g| g else null, bitmaps == true);
@@ -420,6 +396,39 @@ const Run = struct {
     fn deinit(run: *Run) void {
         run.promised.deinit(run.gpa);
         run.kept_objects.deinit(run.gpa);
+    }
+
+    /// `--cruft`: `write_cruft_pack`.
+    fn writeCruftPacks(run: *Run) Self.Error!void {
+        const gpa = run.gpa;
+        const arena = run.arena;
+        const io = run.io;
+        const repo = run.repo;
+        const db = run.db;
+        const options = run.options;
+        const config = repo.configuration();
+        var cruft_options = run.pack_options;
+        if (config.has("repack.cruftwindow")) cruft_options.window = std.math.cast(u32, @max(try config.getInt(c_int, "repack.cruftwindow", 0), 0)) orelse std.math.maxInt(u32);
+        if (config.has("repack.cruftdepth")) cruft_options.depth = std.math.cast(u32, @max(try config.getInt(c_int, "repack.cruftdepth", 0), 0)) orelse std.math.maxInt(u32);
+        if (config.has("repack.cruftthreads")) cruft_options.threads = std.math.cast(u16, @max(try config.getInt(c_int, "repack.cruftthreads", 0), 0)) orelse std.math.maxInt(u16);
+        const limit: ?u64 = if (options.max_cruft_bytes) |l| @max(l, 1 << 20) else run.max_pack;
+        run.report.cruft_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, run.fresh.items, &run.retained, options, cruft_options, limit, run.pack_dir.get());
+        try db.refresh(io);
+        // `--expire-to`: the same cruft pack again, the one just written
+        // among the packs it leaves out, with no expiration and nothing
+        // combined, so it holds what is about to go.
+        if (options.delete) if (options.expire_to) |to| {
+            var fresh: std.ArrayList([]const u8) = .empty;
+            try fresh.appendSlice(arena, run.fresh.items);
+            try fresh.appendSlice(arena, run.retained.items);
+            var expired_options = options;
+            expired_options.cruft_expiration = null;
+            expired_options.combine_cruft_below = 0;
+            var to_options = cruft_options;
+            to_options.prefix = to.prefix;
+            var elsewhere: std.ArrayList([]const u8) = .empty;
+            run.report.expired_written = try writeCruft(gpa, arena, io, repo, .{ .existing = &run.existing, .kept_objects = &run.kept_objects, .roots = run.roots }, fresh.items, &elsewhere, expired_options, to_options, limit, to.dir.get());
+        };
     }
 
     /// git's `repack_promisor_objects`: what the promisor packs hold, but

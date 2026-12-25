@@ -1855,6 +1855,7 @@ pub const Index = struct {
         files: std.ArrayList(File) = .empty,
 
         const File = struct { name: []u8, mtime: Io.Timestamp };
+        const Modified = aegis.units.Instant(.real, .nanosecond, i96);
 
         pub fn deinit(expired: *ExpiredShared) void {
             for (expired.files.items) |file| expired.gpa.free(file.name);
@@ -1877,7 +1878,7 @@ pub const Index = struct {
                         continue;
                     },
                 };
-                if (stat.mtime.nanoseconds != file.mtime.nanoseconds) continue;
+                if (Modified.fromTimestamp(stat.mtime, .exact).compare(.fromTimestamp(file.mtime, .exact)) != .eq) continue;
                 git_dir.deleteFile(io, file.name) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
                     error.FileNotFound => {},

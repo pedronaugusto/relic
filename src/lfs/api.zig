@@ -1136,8 +1136,7 @@ pub const Client = struct {
         const said = guard.value();
         var w: Io.Writer = .fixed(&said.buf);
         w.print(fmt, args) catch |err| switch (err) {
-            // Full: what fits is kept.
-            error.WriteFailed => {},
+            error.WriteFailed => {}, // full: what fits is kept
         };
         said.len = w.end;
     }
@@ -1908,7 +1907,7 @@ pub const Client = struct {
                     // A write that failed is `finish`'s to answer: by the
                     // server's answer where one came before it, or by its
                     // reason, a cancel among them.
-                    outgoing.writer().writeAll(chunk[0..n]) catch break;
+                    outgoing.writer().writeAll(chunk[0..n]) catch break; // answered by `finish`
                     left -= n;
                     if (request.sent) |count| count.* += n;
                     if (request.on_bytes) |cb| cb.add(n);
@@ -2036,7 +2035,7 @@ pub const Client = struct {
             ca_info orelse "",
             ca_path orelse "",
             verify,
-            if (timeouts.activity) |d| @as(i96, d.nanoseconds) else -1,
+            if (timeouts.activity) |d| aegis.units.Duration(.nanosecond, i96).fromIoDuration(d, .exact).raw() else -1,
             if (cert_files) |f| f.cert else "",
             if (cert_files) |f| f.key orelse "" else "",
         });
@@ -2805,7 +2804,7 @@ fn timeoutsFor(settings: *const Settings, scratch: Allocator, url: url_mod.Url) 
 
 /// `n` seconds, none for a number below zero.
 fn seconds(n: i64) Io.Duration {
-    return .fromSeconds(@max(n, 0));
+    return aegis.units.Duration(.second, i64).fromRaw(@max(n, 0)).toIoDuration();
 }
 
 /// How long a `Retry-After` value asks to wait, as git-lfs reads it: whole

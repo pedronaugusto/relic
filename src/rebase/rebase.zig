@@ -2191,17 +2191,7 @@ fn doPickCommit(r: *Run, item: todo.Item, final_fixup: bool) Error!Picked {
 
     try r.msg.appendSlice(arena, message.fromSubject(commit.message));
     r.have_message = true;
-    var msg_source: MessageSource = .merge_msg;
-    if (is_fixup) {
-        try updateSquashMessages(r, item, commit.message);
-        if (!final_fixup) {
-            msg_source = .squash;
-        } else if ((try r.hasState("message-fixup"))) {
-            msg_source = .fixup;
-        } else {
-            msg_source = .squash_edit;
-        }
-    }
+    const msg_source: MessageSource = if (is_fixup) try squashed(r, item, commit.message, final_fixup) else .merge_msg;
     if (r.options.signoff and !is_fixup) try message.appendSignoff(arena, &r.msg, r.options.who, r.trailers);
     try writeAuthorScript(r, commit.author);
 
@@ -2283,6 +2273,14 @@ const Applied = struct {
 /// Where a pick's message comes from: `MERGE_MSG`, the squash message so
 /// far, the fixup's, or the squash message edited at the chain's end.
 const MessageSource = enum { merge_msg, squash, fixup, squash_edit };
+
+/// The messages of a fixup chain with `text` joined to them, and which file
+/// holds the one to commit with.
+fn squashed(r: *Run, item: todo.Item, text: []const u8, final_fixup: bool) Error!MessageSource {
+    try updateSquashMessages(r, item, text);
+    if (!final_fixup) return .squash;
+    return if (try r.hasState("message-fixup")) .fixup else .squash_edit;
+}
 
 /// The commit of a pick, or the amended one of a fixup chain, and what
 /// follows it: hooks, state and the end of a chain.

@@ -1656,8 +1656,11 @@ test "commit-msg and post-checkout hooks run one at a time whatever hook.jobs sa
 /// caller's own that is not thread-safe would break at.
 const OneAtATime = struct {
     child: Allocator,
-    busy: std.atomic.Value(bool) = .init(false),
-    met: std.atomic.Value(bool) = .init(false),
+    busy: aegis.Atomic(Busy) = .init(.idle),
+    met: aegis.Atomic(Met) = .init(.never),
+
+    const Busy = enum(u8) { idle, busy };
+    const Met = enum(u8) { never, once };
 
     fn allocator(a: *OneAtATime) Allocator {
         return .{ .ptr = a, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -1665,7 +1668,7 @@ const OneAtATime = struct {
 
     fn enter(ctx: *anyopaque) *OneAtATime {
         const a: *OneAtATime = @ptrCast(@alignCast(ctx)); // std.mem.Allocator erases its context; only `allocator` installs it, on a OneAtATime
-        if (a.busy.swap(true, .acquire)) a.met.store(true, .monotonic);
+        if (a.busy.swap(.busy, .acquire) == .busy) a.met.store(.once, .monotonic);
         // Long enough for another task to come in where one can.
         for (0..2000) |_| std.atomic.spinLoopHint();
         return a;
@@ -1673,25 +1676,25 @@ const OneAtATime = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const a = enter(ctx);
-        defer a.busy.store(false, .release);
+        defer a.busy.store(.idle, .release);
         return a.child.rawAlloc(len, alignment, ret_addr);
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const a = enter(ctx);
-        defer a.busy.store(false, .release);
+        defer a.busy.store(.idle, .release);
         return a.child.rawResize(memory, alignment, new_len, ret_addr);
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const a = enter(ctx);
-        defer a.busy.store(false, .release);
+        defer a.busy.store(.idle, .release);
         return a.child.rawRemap(memory, alignment, new_len, ret_addr);
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const a = enter(ctx);
-        defer a.busy.store(false, .release);
+        defer a.busy.store(.idle, .release);
         a.child.rawFree(memory, alignment, ret_addr);
     }
 };
@@ -1715,7 +1718,7 @@ test "hooks run at once share the runner's allocator one call at a time" {
         const ran = try opened.runner.postMerge(io, .{});
         try expect.equal(@as(u32, 3), ran.count);
     }
-    try testing.expect(!watched.met.load(.monotonic));
+    try expect.equal(OneAtATime.Met.never, watched.met.load(.monotonic));
     try testing.expect(std.mem.startsWith(u8, opened.runner.captured.items, "one\ntwo\nthree\n"));
 }
 

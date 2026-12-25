@@ -541,28 +541,7 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     // `--ff`: the commit sits on `HEAD` already.
     if (r.options.allow_ff and !r.options.no_commit) {
         const ff = if (parent) |p| (head.oid != null and p.eql(head.oid.?)) else head.oid == null;
-        if (ff) {
-            // A merge goes round what is staged beside it; a pick does not.
-            if (try three_way.indexDiffers(arena, io, repo.objectDatabase(), index, head_tree)) |path| {
-                if (r.options.blocked) |b| b.set(path);
-                return error.DirtyIndex;
-            }
-            const their_tree = commit.tree;
-            var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = head_tree, .new = their_tree }, .{ .blocked = r.options.blocked, .grants = r.options.grants });
-            defer outcome.deinit();
-            r.despite_patterns = try three_way.dupePaths(arena, outcome.despite_patterns);
-            const log = try arena.print("{s}: fast-forward", .{r.action.name()});
-            {
-                // A cancel waits until `HEAD` is where the index is.
-                const protection = io.swapCancelProtection(.blocked);
-                defer _ = io.swapCancelProtection(protection);
-                try locked_index.commit(io);
-                try head_mod.advance(io, repo, head, oid, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
-            }
-            try updateAbortSafety(gpa, io, repo);
-            try r.made.append(arena, oid);
-            return .committed;
-        }
+        if (ff) return pickForward(r, &locked_index, .{ .head = head, .old = head_tree, .oid = oid, .new = commit.tree });
     }
 
     var msg: std.ArrayList(u8) = .empty;
@@ -633,6 +612,36 @@ fn pickOne(r: *Replay, oid: Oid) Error!Picked {
     }
 
     return finishPick(r, head, commit, outcome.tree.?, msg.items);
+}
+
+/// A picked commit that sits on `HEAD` already, and the two trees.
+const Forward = struct { head: head_mod.Head, old: Oid, oid: Oid, new: Oid };
+
+/// `--ff`: `HEAD` moves to the commit picked, which is not made again.
+fn pickForward(r: *Replay, locked_index: *Repository.LockedIndex, to: Forward) Error!Picked {
+    const gpa = r.gpa;
+    const io = r.io;
+    const repo = r.repo;
+    const index = &locked_index.index;
+    // A merge goes round what is staged beside it; a pick does not.
+    if (try three_way.indexDiffers(r.arena, io, repo.objectDatabase(), index, to.old)) |path| {
+        if (r.options.blocked) |b| b.set(path);
+        return error.DirtyIndex;
+    }
+    var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = to.old, .new = to.new }, .{ .blocked = r.options.blocked, .grants = r.options.grants });
+    defer outcome.deinit();
+    r.despite_patterns = try three_way.dupePaths(r.arena, outcome.despite_patterns);
+    const log = try r.arena.print("{s}: fast-forward", .{r.action.name()});
+    {
+        // A cancel waits until `HEAD` is where the index is.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try locked_index.commit(io);
+        try head_mod.advance(io, repo, to.head, to.oid, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+    }
+    try updateAbortSafety(gpa, io, repo);
+    try r.made.append(r.arena, to.oid);
+    return .committed;
 }
 
 /// The parent a pick or revert is against: the `mainline` one of a merge,

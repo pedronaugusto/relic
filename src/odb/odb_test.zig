@@ -249,7 +249,7 @@ test "an object made durable while its pack is about to be unpacked is durable l
     try db.makeDurable(seam.io(), &.{blobName(text)});
     try repo.dir.access(io, path, .{});
     // The loose file is.
-    const loose = [_]airlock_testing.Plan.Entry{failsSync(std.fs.path.basename(path))};
+    const loose = [_]airlock_testing.Plan.Entry{failsSync(std.Io.Dir.path.basename(path))};
     seam.setPlan(&loose);
     if (db.makeDurable(seam.io(), &.{blobName(text)})) |_| return error.TestUnexpectedResult else |_| {}
 }

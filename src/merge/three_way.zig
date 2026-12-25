@@ -415,19 +415,10 @@ fn carry(
     if (try sparse_index.unmarksPresent(repo.configuration())) _ = try sparse_index.clearSkipFromPresent(gpa, io, wt, index, db);
     var desired = try desiredChanges(gpa, arena, io, db, index, .{ .ours = ours, .merged = merged }, options.blocked);
     const messages = try ort.dupeMessages(arena, merged.messages);
-    // A conflict's stages, by path.
-    var conflicted: std.array_hash_map.String(ort.Conflicted) = .empty;
-    for (merged.conflicted) |c| try conflicted.put(arena, try arena.dupe(u8, c.path), c);
+    const conflicted = try stagesByPath(arena, merged.conflicted);
     var left_out: LeftOut = try .read(gpa, io, repo);
     defer left_out.deinit();
-    // A conflict that keeps our side changes nothing here, but one out of
-    // the working tree comes into it to be resolved.
-    for (conflicted.keys()) |path| {
-        if (desired.contains(path)) continue;
-        const entry = index.find(path) orelse continue;
-        if (entry.mode == .gitlink or !try staysOut(io, wt, entry.*, &left_out)) continue;
-        try desired.put(arena, path, .{ .mode = entry.mode, .oid = entry.oid });
-    }
+    try bringConflicts(arena, io, .{ .wt = .of(wt), .index = index, .conflicted = &conflicted, .left_out = &left_out }, &desired);
 
     const changed: Changed = try .of(arena, index, &desired, &conflicted, &left_out);
     const changes = changed.paths;
@@ -440,19 +431,10 @@ fn carry(
     var replaced: worktree.Replaced = .init(gpa);
     defer replaced.deinit();
     try verifyCarry(gpa, io, repo, .{ .index = index, .updates = &changed.updates, .db = db }, rules, &replaced, options);
-    // The files the merge writes, in `changes`' order: a clean change to one
-    // that is out of the working tree leaves it out.
-    var writes: std.ArrayList([]const u8) = .empty;
-    for (changes) |path| {
-        if (desired.get(path).? == null or changed.skipped.contains(path)) continue;
-        if (index.find(path)) |entry| {
-            if (!conflicted.contains(path) and try staysOut(io, wt, entry.*, &left_out)) continue;
-        }
-        try writes.append(arena, path);
-    }
+    const writes = try writtenPaths(arena, io, .{ .wt = .of(wt), .index = index, .conflicted = &conflicted, .left_out = &left_out }, &changed, &desired);
     var write_attrs = try repo.loadAttrs(io);
     defer write_attrs.deinit();
-    try mergedAttributes(arena, io, db, &write_attrs, merged, writes.items);
+    try mergedAttributes(arena, io, db, &write_attrs, merged, writes);
     var conv: convert.Session = .open(gpa, io, .{
         .wt = .of(wt),
         .kind = db.objectFormat(),
@@ -461,7 +443,7 @@ fn carry(
         .programs = options.grants.programs,
     });
     defer conv.deinit(io);
-    try verifyConversions(arena, &conv, &write_attrs, .{ .paths = writes.items, .desired = &desired }, options.blocked);
+    try verifyConversions(arena, &conv, &write_attrs, .{ .paths = writes, .desired = &desired }, options.blocked);
     if (options.dry_run) return .{
         .gpa = gpa,
         .arena = arena_instance.state,
@@ -473,7 +455,7 @@ fn carry(
         .messages = messages,
         .renames_clean = merged.renames_clean,
     };
-    if (try fetchAhead(arena, &conv, db, &write_attrs, .{ .paths = writes.items, .desired = &desired })) {
+    if (try fetchAhead(arena, &conv, db, &write_attrs, .{ .paths = writes, .desired = &desired })) {
         // A download takes its time, and what was checked before it may
         // have changed.
         replaced.deinit();
@@ -495,19 +477,13 @@ fn carry(
         .conv = &conv,
         .attrs = &write_attrs,
         .rules = write_rules,
-    }, .{ .paths = writes.items, .desired = &desired }, &stats);
+    }, .{ .paths = writes, .desired = &desired }, &stats);
 
     try updateIndex(arena, index, .{ .changes = changes, .desired = &desired, .conflicted = &conflicted, .stats = &stats, .skipped = &changed.skipped });
 
-    const conflicts = try arena.alloc(Conflict, conflicted.count());
-    for (conflicted.keys(), conflicted.values(), conflicts) |path, c, *out| {
-        out.* = .{ .path = path, .kind = merge.Conflict.Kind.of(c.stages[0] != null, c.stages[1] != null, c.stages[2] != null) };
-    }
-    // Unique: the paths are a map's keys.
-    std.mem.sortUnstable(Conflict, conflicts, {}, lessThanConflict);
+    const conflicts = try conflictList(arena, &conflicted);
 
     var merged_tree: ?Oid = null;
-    const auto_merge: Oid = merged.tree;
     if (conflicts.len == 0) {
         if (merged.renames_clean) merged_tree = merged.tree;
         if (merged.index_exact) try index.recordTree(merged.tree);
@@ -515,17 +491,13 @@ fn carry(
     // The merge's index is `unpack_trees`' result in git, which remembers
     // no resolutions.
     index.dropResolveUndo();
-    var despite: []const []const u8 = &.{};
-    if (left_out.patterns) |*patterns| {
-        var left: worktree.Obstructions = .init(gpa);
-        defer left.deinit();
-        try worktree.followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, .{
-            .rules = write_rules,
-            .programs = options.grants.programs,
-            .obstructions = &left,
-        });
-        despite = try dupePaths(arena, left.despite_patterns.items);
-    }
+    var left: worktree.Obstructions = .init(gpa);
+    defer left.deinit();
+    if (left_out.patterns) |*patterns| try worktree.followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, .{
+        .rules = write_rules,
+        .programs = options.grants.programs,
+        .obstructions = &left,
+    });
     try db.syncBatch(io);
 
     return .{
@@ -533,13 +505,65 @@ fn carry(
         .arena = arena_instance.state,
         .conflicts = conflicts,
         .tree = merged_tree,
-        .auto_merge = auto_merge,
+        .auto_merge = merged.tree,
         .written = outcome_written,
         .removed = outcome_removed,
         .messages = messages,
         .renames_clean = merged.renames_clean,
-        .despite_patterns = despite,
+        .despite_patterns = try dupePaths(arena, left.despite_patterns.items),
     };
+}
+
+/// Where a merge meets the working tree: its index, the conflicts by path,
+/// and what the sparse patterns leave out.
+const Meeting = struct {
+    wt: aegis.own.Unowned(Io.Dir),
+    index: *const Index,
+    conflicted: *const std.array_hash_map.String(ort.Conflicted),
+    left_out: *const LeftOut,
+};
+
+/// Each conflict's stages, by path.
+fn stagesByPath(arena: Allocator, given: []const ort.Conflicted) Allocator.Error!std.array_hash_map.String(ort.Conflicted) {
+    var conflicted: std.array_hash_map.String(ort.Conflicted) = .empty;
+    for (given) |c| try conflicted.put(arena, try arena.dupe(u8, c.path), c);
+    return conflicted;
+}
+
+/// A conflict that keeps our side changes nothing here, but one out of the
+/// working tree comes into it to be resolved: it joins `desired`.
+fn bringConflicts(arena: Allocator, io: Io, at: Meeting, desired: *Desired) Error!void {
+    for (at.conflicted.keys()) |path| {
+        if (desired.contains(path)) continue;
+        const entry = at.index.find(path) orelse continue;
+        if (entry.mode == .gitlink or !try staysOut(io, at.wt.get(), entry.*, at.left_out)) continue;
+        try desired.put(arena, path, .{ .mode = entry.mode, .oid = entry.oid });
+    }
+}
+
+/// The files the merge writes, in `changed.paths`' order: a clean change to
+/// one that is out of the working tree leaves it out.
+fn writtenPaths(arena: Allocator, io: Io, at: Meeting, changed: *const Changed, desired: *const Desired) Error![]const []const u8 {
+    var writes: std.ArrayList([]const u8) = .empty;
+    for (changed.paths) |path| {
+        if (desired.get(path).? == null or changed.skipped.contains(path)) continue;
+        if (at.index.find(path)) |entry| {
+            if (!at.conflicted.contains(path) and try staysOut(io, at.wt.get(), entry.*, at.left_out)) continue;
+        }
+        try writes.append(arena, path);
+    }
+    return writes.items;
+}
+
+/// The conflicts as an outcome lists them, by path.
+fn conflictList(arena: Allocator, conflicted: *const std.array_hash_map.String(ort.Conflicted)) Allocator.Error![]Conflict {
+    const conflicts = try arena.alloc(Conflict, conflicted.count());
+    for (conflicted.keys(), conflicted.values(), conflicts) |path, c, *out| {
+        out.* = .{ .path = path, .kind = merge.Conflict.Kind.of(c.stages[0] != null, c.stages[1] != null, c.stages[2] != null) };
+    }
+    // Unique: the paths are a map's keys.
+    std.mem.sortUnstable(Conflict, conflicts, {}, lessThanConflict);
+    return conflicts;
 }
 
 /// `paths` in `arena`, for an outcome that outlives the merge's.

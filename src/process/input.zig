@@ -25,6 +25,12 @@ pub fn head(io: Io, file: Io.File, comptime limit: Limit, buffer: *[limit.bytes(
     return buffer[0..n];
 }
 
+/// What a program has written on `pipe`, one read of it into `buffer` as it
+/// comes: how many bytes.
+pub fn arrived(io: Io, pipe: Io.File, buffer: []u8) Io.File.ReadStreamingError!usize {
+    return pipe.readStreaming(io, &.{buffer});
+}
+
 test "a head is the file's first bytes, never more than its limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

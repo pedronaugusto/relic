@@ -400,12 +400,12 @@ pub const Fed = struct {
     /// One of the program's output streams, read a buffer at a time.
     const Stream = struct {
         state: enum { idle, reading, ended },
-        file: ?Io.File,
+        file: ?aegis.own.Unowned(Io.File),
         sink: *Io.Writer,
         buffer: []u8,
 
         fn init(file: ?Io.File, sink: *Io.Writer, buffer: []u8) Stream {
-            return .{ .state = if (file == null) .ended else .idle, .file = file, .sink = sink, .buffer = buffer };
+            return .{ .state = if (file == null) .ended else .idle, .file = if (file) |f| .of(f) else null, .sink = sink, .buffer = buffer };
         }
 
         fn took(s: *Stream, result: Io.File.ReadStreamingError!usize) Self.Error!void {
@@ -426,7 +426,7 @@ pub const Fed = struct {
         fn rest(s: *Stream, io: Io) Self.Error!void {
             var left: usize = pipe_holds;
             while (s.state != .ended and left != 0) {
-                const n = readAvailable(io, s.file.?, s.buffer) catch |err| switch (err) {
+                const n = readAvailable(io, s.file.?.get(), s.buffer) catch |err| switch (err) {
                     error.EndOfStream => return,
                     error.EmptyBuffer => aegis.assert.never("a stream's buffer has room"),
                     else => |e| return e,
@@ -584,7 +584,7 @@ pub const Fed = struct {
         inline for (.{ .stdout, .stderr }) |name| {
             const stream = &@field(f, @tagName(name));
             if (stream.state == .idle) {
-                try f.select.concurrent(name, readSome, .{ f.io, stream.file.?, stream.buffer });
+                try f.select.concurrent(name, program_input.arrived, .{ f.io, stream.file.?.get(), stream.buffer });
                 stream.state = .reading;
             }
         }
@@ -599,10 +599,6 @@ pub const Fed = struct {
             if (n == 0) try Io.checkCancel(io);
             rest = rest[n..];
         }
-    }
-
-    fn readSome(io: Io, file: Io.File, buffer: []u8) Io.File.ReadStreamingError!usize {
-        return file.readStreaming(io, &.{buffer});
     }
 };
 
