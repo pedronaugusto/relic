@@ -1196,13 +1196,15 @@ test "a pack that comes out over the limit is replaced under any prefix, and one
     }
 }
 
-/// The files taken away by name, those of a pack named `x-` counted.
+/// The files taken away by name, those of a pack named `x-` counted: files
+/// that were there, since a pack asks after the `.mtimes` of a cruft pack of
+/// its name and finds none.
 const Removals = shakedown.Layer(struct { packs: usize = 0 }, .{ .dirDeleteFile = countRemoval });
 
 fn countRemoval(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8) Io.Dir.DeleteFileError!void {
     const l = Removals.of(userdata);
+    try l.base.vtable.dirDeleteFile(l.base.userdata, dir, path);
     l.state.packs += @intFromBool(std.mem.startsWith(u8, path, "x-"));
-    return l.base.vtable.dirDeleteFile(l.base.userdata, dir, path);
 }
 
 test "a pack that comes out over the limit takes no file of its name away, which another process may have put there" {

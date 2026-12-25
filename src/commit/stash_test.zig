@@ -285,7 +285,7 @@ test "git's stash is applied and popped here as git applies and pops it" {
             {
                 var repo = try twin.open(gpa, io);
                 defer repo.deinit(io);
-                var applied = try stash.apply(io, &repo, 0, .{ .index = with_index, .grants = .none });
+                var applied = try stash.apply(io, &repo, 0, .{ .who = who, .index = with_index, .grants = .none });
                 defer applied.deinit();
                 try testing.expect(applied.isClean());
                 try expect.equal(with_index, applied.index_restored);
@@ -302,7 +302,7 @@ test "git's stash is applied and popped here as git applies and pops it" {
             {
                 var repo = try twin.open(gpa, io);
                 defer repo.deinit(io);
-                var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+                var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
                 defer popped.deinit();
                 try testing.expect(popped.dropped);
             }
@@ -330,12 +330,12 @@ test "an index git cannot restore as a patch is not restored here either" {
         try expect.failure(error.GitFailed, twin.git.exec(io, &.{ "stash", "apply", "-q", "--index" }));
         var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
-        try expect.failure(error.IndexConflict, stash.apply(io, &repo, 0, .{ .index = true, .grants = .none }));
+        try expect.failure(error.IndexConflict, stash.apply(io, &repo, 0, .{ .who = who, .index = true, .grants = .none }));
         try twin.expectSameState(io, &files);
 
         // Without the index, both merge it.
         try twin.git.exec(io, &.{ "stash", "apply", "-q" });
-        var applied = try stash.apply(io, &repo, 0, .{ .grants = .none });
+        var applied = try stash.apply(io, &repo, 0, .{ .who = who, .grants = .none });
         defer applied.deinit();
         try twin.expectSameState(io, &files);
     }
@@ -358,7 +358,7 @@ test "a conflicting stash leaves git's stages and markers, and pop keeps it" {
         {
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try testing.expect(!popped.dropped);
             try expect.equal(@as(usize, 2), popped.conflicts.len);
@@ -394,7 +394,7 @@ test "a stash whose directory rename splits stays, unclean with nothing conflict
         {
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try testing.expect(!popped.dropped);
             try testing.expect(!popped.isClean());
@@ -422,13 +422,13 @@ test "a stash that would overwrite local changes or untracked files is refused a
         var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
         var refusal: stash.Refusal = .{};
-        try expect.failure(error.LocalChangesWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal, .grants = .none }));
+        try expect.failure(error.LocalChangesWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .who = who, .refusal = &refusal, .grants = .none }));
         try testing.expectEqualStrings("b.txt", refusal.path());
         try twin.expectSameState(io, &files);
 
         try twin.both(io, &.{ "checkout", "b.txt" });
         try twin.write(io, "new.txt", "in the way\n");
-        try expect.failure(error.UntrackedWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal, .grants = .none }));
+        try expect.failure(error.UntrackedWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .who = who, .refusal = &refusal, .grants = .none }));
         try testing.expectEqualStrings("new.txt", refusal.path());
         const kept = try twin.relic.readFile(io, "new.txt");
         defer gpa.free(kept);
@@ -454,7 +454,7 @@ test "an ignored file where a stash puts an untracked one back is refused and ke
     var repo = try twin.open(gpa, io);
     defer repo.deinit(io);
     var refusal: stash.Refusal = .{};
-    try expect.failure(error.UntrackedWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .refusal = &refusal, .grants = .none }));
+    try expect.failure(error.UntrackedWouldBeOverwritten, stash.apply(io, &repo, 0, .{ .who = who, .refusal = &refusal, .grants = .none }));
     try testing.expectEqualStrings("loose.txt", refusal.path());
     try twin.expectSameState(io, &.{ "a.txt", "loose.txt" });
 }
@@ -551,7 +551,7 @@ test "a pop and a drop take out the stash they were asked for, whatever was push
         var repo = try twin.open(gpa, watched);
         defer repo.deinit(watched);
         if (popping) {
-            var popped = try stash.pop(watched, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(watched, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try testing.expect(popped.dropped);
         } else try testing.expect((try stash.drop(watched, &repo, 0, .{ .hooks = null })).eql(ours));
@@ -643,7 +643,7 @@ test "a stash goes through the clean and smudge filters as git's does" {
         try twin.expectSameState(io, &.{ "a.up", "b.up" });
 
         try twin.git.exec(io, &.{ "stash", "pop", "-q" });
-        var popped = try stash.pop(io, &repo, 0, .{ .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } });
+        var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .{ .programs = programs, .hooks = null, .filters = .{ .drivers = &drivers } } });
         defer popped.deinit();
         try twin.expectSameState(io, &.{ "a.up", "b.up" });
     }
@@ -677,7 +677,7 @@ test "a stash in a sparse checkout leaves what is outside the patterns off the d
             try twin.expectSame(io, &.{ "ls-files", "-t" });
             try twin.expectSameState(io, &.{ "dir/c.txt", "out/x.txt", "out/deep/y.txt" });
             try twin.git.exec(io, &.{ "stash", "pop", "-q" });
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try twin.expectSame(io, &.{ "ls-files", "-t" });
             try twin.expectSameState(io, &.{ "dir/c.txt", "out/x.txt", "out/deep/y.txt" });
@@ -729,7 +729,7 @@ test "a stash records the file on the disk where only the index differs from HEA
             try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2", "stash^{tree}" });
             try twin.expectSameState(io, &.{ "a.txt", "b.txt" });
             try twin.git.exec(io, &.{ "stash", "pop", "-q" });
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try testing.expect(popped.dropped);
             try twin.expectSameState(io, &.{ "a.txt", "b.txt" });
@@ -814,7 +814,7 @@ test "a stash is merged under the attributes and settings git's stash reads" {
             try expect.equal(case.clean, theirs.code == 0);
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try expect.equal(case.clean, popped.dropped);
             try twin.expectSameState(io, &.{ "log", ".gitattributes" });
@@ -841,7 +841,7 @@ test "a stash whose file a configured merge driver merges is refused, the file n
         var repo = try Repository.open(gpa, io, fixture.dir, .{});
         defer repo.deinit(io);
         var refusal: stash.Refusal = .{};
-        try expect.failure(error.UnsupportedMergeDriver, stash.pop(io, &repo, 0, .{ .refusal = &refusal, .grants = .none }));
+        try expect.failure(error.UnsupportedMergeDriver, stash.pop(io, &repo, 0, .{ .who = who, .refusal = &refusal, .grants = .none }));
         try testing.expectEqualStrings("log", refusal.path());
         const status = try fixture.run(io, &.{ "status", "--porcelain" });
         defer gpa.free(status);
@@ -901,7 +901,7 @@ test "a stash is refused before anything changes where something stands on the w
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
             var refusal: stash.Refusal = .{};
-            try expect.failure(case.err, stash.apply(io, &repo, 0, .{ .refusal = &refusal, .grants = .none }));
+            try expect.failure(case.err, stash.apply(io, &repo, 0, .{ .who = who, .refusal = &refusal, .grants = .none }));
             try testing.expectEqualStrings(case.blocked, refusal.path());
             const after = try twin.relic.run(io, &.{ "status", "--porcelain", "--untracked-files=all" });
             defer gpa.free(after);
@@ -950,7 +950,7 @@ test "a stash is applied where its files are gone from the working tree, as git'
             try expect.equal(!conflicts, theirs.code == 0);
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try expect.equal(!conflicts, popped.dropped);
             try twin.expectSameState(io, &.{ "a.txt", "b.txt", "dir" });
@@ -983,7 +983,7 @@ test "a stash a required filter cannot write is refused before anything changes"
                 var repo = try Repository.open(gpa, io, fixture.dir, .{});
                 defer repo.deinit(io);
                 var refusal: stash.Refusal = .{};
-                try expect.failure(error.UnsupportedAttribute, stash.apply(io, &repo, 0, .{ .refusal = &refusal, .grants = .none }));
+                try expect.failure(error.UnsupportedAttribute, stash.apply(io, &repo, 0, .{ .who = who, .refusal = &refusal, .grants = .none }));
                 try testing.expectEqualStrings(name, refusal.path());
             }
             const status = try fixture.run(io, &.{ "status", "--porcelain" });
@@ -1019,7 +1019,7 @@ test "a file taken out of the index and kept comes back from a stash that took t
             var theirs = try twin.git.capture(io, &.{ "stash", "pop", "-q" });
             defer theirs.deinit(gpa);
             try testing.expect(theirs.code != 0);
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try testing.expect(popped.dropped);
             try twin.expectSameState(io, &.{ "a.txt", "b.txt", "loose.txt" });
@@ -1054,7 +1054,7 @@ test "a stash takes the file standing where HEAD has a submodule, staged or not,
             try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2", "stash^{tree}" });
             try twin.expectSameState(io, &.{"a.txt"});
             try twin.git.exec(io, &.{ "stash", "pop", "-q" });
-            var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+            var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
             defer popped.deinit();
             try twin.expectSameState(io, &.{ "a.txt", "sub" });
             const kept = try twin.relic.readFile(io, "sub");
@@ -1087,10 +1087,60 @@ test "a stash brought back leaves one of a file and a directory of its name in t
         try twin.git.exec(io, if (with_index) &.{ "stash", "pop", "-q", "--index" } else &.{ "stash", "pop", "-q" });
         var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
-        var applied = try stash.pop(io, &repo, 0, .{ .index = with_index, .grants = .none });
+        var applied = try stash.pop(io, &repo, 0, .{ .who = who, .index = with_index, .grants = .none });
         defer applied.deinit();
         try testing.expect(applied.dropped);
         try twin.expectSameState(io, &.{ case.staged, "z" });
+    };
+}
+
+test "a stash brought back with its index resets as git's does, and ends the merge under way; without, or with nothing staged, it does neither" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { pop: bool, index: bool, staged: bool, moved: bool = false };
+    for (try Format.all(gpa, io)) |format| for ([_]Case{
+        .{ .pop = true, .index = true, .staged = true },
+        .{ .pop = false, .index = true, .staged = true },
+        .{ .pop = true, .index = true, .staged = true, .moved = true },
+        .{ .pop = true, .index = false, .staged = true },
+        .{ .pop = true, .index = true, .staged = false },
+    }) |case| {
+        errdefer std.debug.print("{t}: {any}\n", .{ format, case });
+        var twin = try Twin.create(gpa, io, format);
+        defer twin.destroy(gpa);
+        try twin.write(io, "a.txt", ten);
+        try twin.write(io, "b.txt", "bee\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+        try twin.both(io, &.{ "branch", "side" });
+        try twin.write(io, "a.txt", ten ++ "11\n");
+        if (case.staged) try twin.both(io, &.{ "add", "a.txt" });
+        try twin.write(io, "b.txt", "bee, unstaged\n");
+        try twin.both(io, &.{ "stash", "push", "-q" });
+        // `moved`: the staged change is merged onto another tree.
+        if (case.moved) try twin.write(io, "a.txt", "0\n" ++ ten);
+        try twin.both(io, &.{ "commit", "-q", "--allow-empty", "-am", "main" });
+        try twin.both(io, &.{ "checkout", "-q", "side" });
+        try twin.both(io, &.{ "commit", "-q", "--allow-empty", "-m", "side" });
+        try twin.both(io, &.{ "checkout", "-q", "main" });
+        // A merge under way with nothing staged, and an ORIG_HEAD that a
+        // reset to HEAD changes.
+        try twin.both(io, &.{ "merge", "-q", "-s", "ours", "--no-commit", "side" });
+        try twin.both(io, &.{ "update-ref", "ORIG_HEAD", "HEAD~1" });
+
+        try twin.git.exec(io, if (case.index) &.{ "stash", if (case.pop) "pop" else "apply", "-q", "--index" } else &.{ "stash", if (case.pop) "pop" else "apply", "-q" });
+        var repo = try twin.open(gpa, io);
+        defer repo.deinit(io);
+        const options: stash.ApplyOptions = .{ .who = who, .index = case.index, .grants = .none };
+        var applied = if (case.pop) try stash.pop(io, &repo, 0, options) else try stash.apply(io, &repo, 0, options);
+        defer applied.deinit();
+        try expect.equal(case.index and case.staged, applied.index_restored);
+        try twin.expectSame(io, &.{ "log", "-g", "--format=%gd %H %gn %ge %gs", "HEAD" });
+        try twin.expectSame(io, &.{ "rev-parse", "ORIG_HEAD", "AUTO_MERGE" });
+        // Whether the merge is under way still, as git tells the person.
+        try twin.expectSame(io, &.{"status"});
+        try twin.expectSame(io, &.{ "stash", "list" });
+        try twin.expectSameState(io, &.{ "a.txt", "b.txt" });
     };
 }
 
@@ -1133,7 +1183,7 @@ test "a stash brought back applies the sparse patterns to every path but its own
         try twin.git.exec(io, if (case.index) &.{ "stash", "pop", "-q", "--index" } else &.{ "stash", "pop", "-q" });
         var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
-        var applied = try stash.pop(io, &repo, 0, .{ .index = case.index, .grants = .none });
+        var applied = try stash.pop(io, &repo, 0, .{ .who = who, .index = case.index, .grants = .none });
         defer applied.deinit();
         try twin.expectSame(io, &.{ "ls-files", "-v", "-s" });
         try twin.expectSameState(io, &.{ "a.txt", "out/x.txt", "out/new.txt" });
@@ -1159,7 +1209,7 @@ test "a stash brought back with its index keeps a file outside the sparse patter
     try fixture.exec(io, &.{ "stash", "push", "-q" });
     var repo = try Repository.open(gpa, io, fixture.dir, .{});
     defer repo.deinit(io);
-    var applied = try stash.pop(io, &repo, 0, .{ .index = true, .grants = .none });
+    var applied = try stash.pop(io, &repo, 0, .{ .who = who, .index = true, .grants = .none });
     defer applied.deinit();
     const kept = try fixture.readFile(io, "out/x.txt");
     defer gpa.free(kept);
@@ -1320,7 +1370,7 @@ test "a symbolic link standing where a directory goes back is not lost by a stas
         const back = try fixture.readFile(io, "dir/c.txt");
         defer gpa.free(back);
         try testing.expectEqualStrings("sea\n", back);
-        var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+        var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
         defer popped.deinit();
         try testing.expect(popped.dropped);
         const after = try fixture.run(io, &.{ "status", "--porcelain" });
@@ -1350,7 +1400,7 @@ test "a stash's new file takes the place of a directory of empty directories, as
         try twin.git.exec(io, &.{ "stash", "pop", "-q" });
         var repo = try twin.open(gpa, io);
         defer repo.deinit(io);
-        var popped = try stash.pop(io, &repo, 0, .{ .grants = .none });
+        var popped = try stash.pop(io, &repo, 0, .{ .who = who, .grants = .none });
         defer popped.deinit();
         try testing.expect(popped.dropped);
         try twin.expectSameState(io, &.{ "a.txt", "new.txt" });
@@ -1394,7 +1444,7 @@ test "a stash whose files are its base's leaves AUTO_MERGE and the resolutions t
             try twin.git.exec(io, &.{ "stash", "apply", "-q" });
             var repo = try twin.open(gpa, io);
             defer repo.deinit(io);
-            var applied = try stash.apply(io, &repo, 0, .{ .grants = .none });
+            var applied = try stash.apply(io, &repo, 0, .{ .who = who, .grants = .none });
             defer applied.deinit();
             try testing.expect(applied.isClean());
             try twin.expectSame(io, &.{ "for-each-ref", "--include-root-refs", "--format=%(refname) %(objectname)", "AUTO_MERGE" });

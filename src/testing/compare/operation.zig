@@ -415,7 +415,7 @@ pub const Op = union(enum) {
             },
             .stash_push => |o| _ = try stash.push(io, repo, .{ .who = who, .untracked = o.untracked, .keep_index = o.keep_index, .grants = grants }),
             .stash_pop => |o| {
-                var applied = try stash.pop(io, repo, 0, .{ .index = o.index, .grants = grants });
+                var applied = try stash.pop(io, repo, 0, .{ .who = who, .index = o.index, .grants = grants });
                 defer applied.deinit();
                 if (!applied.isClean()) return .stopped;
             },

@@ -2506,11 +2506,13 @@ test "a submodule's .git directory that no repository opens in is kept by deinit
         try expect.failure(error.GitFailed, theirs.git.exec(io, &.{ "rm", "-q", "-f", "vendor/lib" }));
         for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
             try g.dir.access(io, "vendor/lib/.git/objects", .{});
-            try expect.failure(error.FileNotFound, g.dir.access(io, ".git/modules/vendor/lib", .{}));
+            // git makes the directory it would move it to, and leaves it empty.
+            try expect.failure(error.FileNotFound, g.dir.access(io, ".git/modules/vendor/lib/objects", .{}));
             const staged = try g.line(io, &.{ "ls-files", "-s", "vendor/lib" });
             defer gpa.free(staged);
             try testing.expect(std.mem.startsWith(u8, staged, "160000 "));
         }
+        try expect.failure(error.FileNotFound, ours.git.dir.access(io, ".git/modules/vendor/lib", .{}));
         try expectSameFile(gpa, io, ours.git.dir, theirs.git.dir, ".git/config");
     }
 }

@@ -165,12 +165,18 @@ pub const PushOptions = struct {
 
 /// How `apply` and `pop` restore.
 pub const ApplyOptions = struct {
+    /// Whom `HEAD`'s log names for the reset `index` makes.
+    who: object.Signature,
     /// `--index`: restore the index as it was stashed, not only the working
-    /// tree. `null` asks `stash.index`, which is off unless set.
+    /// tree. `null` asks `stash.index`, which is off unless set. Where it
+    /// brings a staged change back it also resets as `git stash` does:
+    /// `ORIG_HEAD` and `HEAD`'s log record it, `HEAD` staying where it is,
+    /// and the cherry-pick, revert or merge under way ends.
     index: ?bool = null,
     refusal: ?*Refusal = null,
     /// As for `push`, its hook told of `AUTO_MERGE` where the stash changed a
-    /// file, and of `refs/stash` when it goes.
+    /// file, of `refs/stash` when it goes, and of what a reset by `index`
+    /// moves.
     grants: Grants,
 };
 
@@ -685,23 +691,22 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     if (options.grants.hooks != null) try ctx.takeIndex();
     try resetAfterPush(&ctx, &head_map, head_commit.tree, index_tree, untracked_files.items, options);
     try ctx.locked.commit(io);
-    if (options.paths.len == 0) try endUnderWay(io, repo, options);
+    if (options.paths.len == 0) try endUnderWay(io, repo, options.who, options.grants.hooks);
     return stash_commit;
 }
 
 /// What git's `reset --hard` does once the index and the working tree are
 /// reset: `ORIG_HEAD` and `HEAD`'s log record it, `HEAD` staying where it is
 /// now, and what was under way ends.
-fn endUnderWay(io: Io, repo: *Repository, options: PushOptions) Error!void {
-    const runner = options.grants.hooks;
+fn endUnderWay(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks.Runner) Error!void {
     var head = try head_mod.read(repo.allocator(), io, repo);
     defer head.deinit(repo.allocator());
     const at = head.oid orelse return error.NoInitialCommit;
     try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = at, .hooks = runner });
-    try head_mod.advance(io, repo, head, at, .{ .who = options.who, .message = "reset: moving to HEAD", .hooks = runner });
+    try head_mod.advance(io, repo, head, at, .{ .who = who, .message = "reset: moving to HEAD", .hooks = runner });
     try under_way.endLastPick(io, repo, runner);
     try under_way.endMerge(io, repo, runner);
-    _ = try restoreAutostash(io, repo, merge_autostash, .{ .who = options.who, .apply = false, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
+    _ = try restoreAutostash(io, repo, merge_autostash, .{ .who = who, .apply = false, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
 }
 
 /// A path whose file `push` takes from the disk: `null` where it is gone.
@@ -1096,6 +1101,16 @@ pub fn pop(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Erro
 
 /// Apply a stash commit, by name rather than by its place in the list.
 pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions) Self.Error!Applied {
+    return bringBack(io, repo, stash, options, .asked);
+}
+
+/// Whom a stash is brought back for: the person who asked for it, or an
+/// operation at its end, whose autostash it is. git's `--index` resets for
+/// that one too, as `stash.index` has it, and `ORIG_HEAD` then no longer
+/// says where the merge or the rebase began: relic leaves that as it is.
+const BroughtFor = enum { asked, operation };
+
+fn bringBack(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions, brought_for: BroughtFor) Error!Applied {
     const gpa = repo.allocator();
     var result_arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer result_arena.deinit();
@@ -1131,10 +1146,13 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
     // merge wrote, conflicts and all. A stash whose files are its base's is
     // "Already up to date." to git, which then merges nothing: both stay as
     // they are.
+    const resets = restored_index != null and brought_for == .asked;
+    var auto_merge: ?Oid = null;
     if (!stash.base_tree.eql(stash.tree)) {
         ctx.locked.index.dropResolveUndo();
-        try repo.refStore().root().write(gpa, io, .auto_merge, .{ .oid = try merge.conflictedTree(gpa, io, db, &result), .hooks = options.grants.hooks });
+        auto_merge = try merge.conflictedTree(gpa, io, db, &result);
     }
+    if (!resets) if (auto_merge) |tree| try repo.refStore().root().write(gpa, io, .auto_merge, .{ .oid = tree, .hooks = options.grants.hooks });
 
     const result_alloc = result_arena.allocator();
     var conflicts: std.ArrayList([]const u8) = .empty;
@@ -1164,6 +1182,13 @@ pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions
 
     _ = try worktree.writePaths(gpa, io, ctx.wt.get(), .{ .index = &ctx.locked.index, .db = db, .writes = plan.untracked.items }, checkout_options);
     try ctx.locked.commit(io);
+    // The reset ends what was under way and takes its `AUTO_MERGE`, so this
+    // merge's is named after it, as git's is. The index is in place by then:
+    // a merge is not ended by a stash that does not come back.
+    if (resets) {
+        try endUnderWay(io, repo, options.who, options.grants.hooks);
+        if (auto_merge) |tree| try repo.refStore().root().write(gpa, io, .auto_merge, .{ .oid = tree, .hooks = options.grants.hooks });
+    }
 
     return .{
         .gpa = gpa,
@@ -1755,7 +1780,7 @@ pub fn restoreStash(io: Io, repo: *Repository, commit: Oid, options: RestoreOpti
 /// and the stash is kept.
 fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Error!Restored {
     const stash = try inspect(io, repo, commit);
-    var applied = applyEntry(io, repo, stash, .{ .grants = options.grants }) catch |err| switch (err) {
+    var applied = bringBack(io, repo, stash, .{ .who = options.who, .grants = options.grants }, .operation) catch |err| switch (err) {
         error.UnmergedIndex,
         error.IndexConflict,
         error.LocalChangesWouldBeOverwritten,

@@ -192,7 +192,7 @@ const operations = struct {
     }
 
     fn popStash(_: Allocator, io: Io, repo: *Repository, runner: ?*hooks.Runner) anyerror!void {
-        var applied = try stash.pop(io, repo, 0, .{ .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
+        var applied = try stash.pop(io, repo, 0, .{ .who = who, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
         applied.deinit();
     }
 
