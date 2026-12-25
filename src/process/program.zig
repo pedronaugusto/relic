@@ -36,7 +36,7 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const conduit = @import("conduit");
 const program_input = @import("input.zig");
-const fs = @import("../fs/fs.zig");
+const airlock = @import("airlock");
 pub const Child = conduit.Child;
 /// What a program's pipe holds now, read without waiting for more: once the
 /// program has ended, the rest of what it wrote, even while something it
@@ -711,7 +711,9 @@ pub fn lookupOnPath(gpa: Allocator, io: Io, path: ?[]const u8, name: []const u8)
         for ([_]bool{ true, false }) |with_exe| {
             if (with_exe and (!windows or has_exe)) continue;
             const candidate = try gpa.print("{s}{c}{s}{s}", .{ dir, std.Io.Dir.path.sep, name, if (with_exe) ".exe" else "" });
-            const stat = fs.statFollowing(io, .cwd(), candidate) catch |err| switch (err) {
+            // airlock's, as `name` and `path` come from outside: std's panics on
+            // Linux at a component of 256 bytes or more.
+            const stat = airlock.stat(io, .cwd(), candidate, .{ .follow_symlinks = true }) catch |err| switch (err) {
                 error.Canceled => {
                     gpa.free(candidate);
                     return error.Canceled;

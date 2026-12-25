@@ -1187,6 +1187,27 @@ pub fn eachRefFormat(in_format: *const fn (RefFormat) anyerror!void) !void {
     }
 }
 
+/// Every table of the reftable repository checked out in `work_dir` is one
+/// `tables.list` names: no compaction left the ones it replaced.
+pub fn expectTablesListed(io: Io, work_dir: Io.Dir) !void {
+    const gpa = std.testing.allocator;
+    const dir = try work_dir.openDir(io, ".git/reftable", .{ .iterate = true });
+    defer dir.close(io);
+    const list = try dir.readFileAlloc(io, "tables.list", gpa, .limited(1 << 16));
+    defer gpa.free(list);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".ref")) continue;
+        var lines = std.mem.tokenizeScalar(u8, list, '\n');
+        while (lines.next()) |name| {
+            if (std.mem.eql(u8, name, entry.name)) break;
+        } else {
+            std.log.err("no list names {s}", .{entry.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 /// `eachRefFormat` for one format, for a comparison too long to run in
 /// both under one test's bound. `error.SkipZigTest` when there is no git,
 /// or when the build's `-Dref-formats` leaves the format out.
