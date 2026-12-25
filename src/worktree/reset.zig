@@ -356,6 +356,7 @@ fn install(
     // One entry for each path of the tree, at stage 0.
     aegis.assert.invariant(index.entries.items.len == plan.wanted.count(), "the index holds one entry for each path of the tree");
     try index.recordTree(tree);
+    index.dropResolveUndo();
 }
 
 /// Remove `paths`, sorted, last first: a submodule as `rules.submodules`

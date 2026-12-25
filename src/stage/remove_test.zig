@@ -463,6 +463,48 @@ test "rm refuses a conflicted submodule with changes, and takes one without, as 
     }
 }
 
+/// The index entry `path` in conflict in `repo`: three sides, the last two
+/// in no commit, and a file that holds none of them.
+pub fn putInConflict(repo: *testgit.Repo, path: []const u8) !void {
+    var names: [3][]u8 = undefined;
+    var made: usize = 0;
+    defer for (names[0..made]) |name| gpa.free(name);
+    for (&names, [_][]const u8{ "base\n", "ours\n", "theirs\n" }) |*name, bytes| {
+        name.* = try repo.runInput(io, &.{ "hash-object", "-w", "--stdin" }, bytes);
+        made += 1;
+    }
+    var entries: std.ArrayList(u8) = .empty;
+    defer entries.deinit(gpa);
+    for (names, 1..) |name, stage| try entries.print(gpa, "100644 {s} {d}\t{s}\n", .{ std.mem.trimEnd(u8, name, "\r\n"), stage, path });
+    gpa.free(try repo.runInput(io, &.{ "update-index", "--index-info" }, entries.items));
+}
+
+test "rm takes a path in conflict without force, and the index remembers its sides, as git's does" {
+    const cases = [_]Case{
+        .{ .args = &.{"e"}, .options = .{ .pathspecs = &.{"e"}, .grants = .none } },
+        .{ .args = &.{ "--cached", "e" }, .options = .{ .pathspecs = &.{"e"}, .cached = true, .grants = .none } },
+        .{ .args = &.{ "-f", "e" }, .options = .{ .pathspecs = &.{"e"}, .force = true, .grants = .none } },
+        .{ .args = &.{ "-r", "--", "clean.txt", "e", "dir" }, .options = .{ .pathspecs = &.{ "clean.txt", "e", "dir" }, .recursive = true, .grants = .none } },
+    };
+    for (cases, 0..) |case, n| {
+        var theirs = try fixture();
+        defer theirs.deinit();
+        var ours = try fixture();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            try putInConflict(repo, "e");
+            try repo.writeFile(io, "e", "what a person made of them\n");
+        }
+        try compare(&theirs, &ours, n, case);
+        const expected = try theirs.run(io, &.{ "ls-files", "--resolve-undo" });
+        defer gpa.free(expected);
+        const actual = try ours.run(io, &.{ "ls-files", "--resolve-undo" });
+        defer gpa.free(actual);
+        try std.testing.expect(expected.len != 0);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "rm refuses a submodule behind a symbolic link, as git's does" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var theirs = try submodules(.none);

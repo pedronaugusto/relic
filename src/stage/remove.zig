@@ -105,7 +105,10 @@ pub const Error = repo_mod.Error || Repository.LockIndexError || Repository.Writ
 
 const Picked = struct { path: []const u8, gitlink: bool };
 
-/// git's `rm`.
+/// git's `rm`. A path in conflict goes without `force`, as in git: the index
+/// remembers its three sides, which `git checkout --merge` puts back and no
+/// `gc` drops, and what a person wrote in its file goes with it. `cached`
+/// leaves the file.
 pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     if (options.pathspecs.len == 0) return error.NoPathspec;
     var outcome: Outcome = .{ .arena = .init(gpa) };
@@ -192,12 +195,12 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
 }
 
 /// The picked paths out of the index together, every stage of each, in the
-/// index's own order, as they were picked. The result is theirs, in
-/// `arena`.
+/// index's own order, as they were picked, a conflict's stages remembered.
+/// The result is theirs, in `arena`.
 fn takeOut(arena: Allocator, index: *Index, picked: []const Picked) Allocator.Error![]const []const u8 {
     const paths = try arena.alloc([]const u8, picked.len);
     for (picked, paths) |p, *path| path.* = try arena.dupe(u8, p.path);
-    index.removeMany(paths);
+    try index.resolveMany(paths);
     return paths;
 }
 

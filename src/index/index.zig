@@ -1554,6 +1554,18 @@ pub const Index = struct {
         index.entries.shrinkRetainingCapacity(write_at);
     }
 
+    /// `removeMany` for a command that gives the paths up one by one, as
+    /// git's `rm`, `add` and mixed reset do: the stages of a conflict among
+    /// them are remembered with `recordResolveUndo`, so the objects they name
+    /// stay reachable. On an error every entry is still there.
+    pub fn resolveMany(index: *Index, paths: []const []const u8) Allocator.Error!void {
+        for (index.entries.items) |entry| {
+            if (entry.stage == 0 or std.sort.binarySearch([]const u8, paths, entry.path, orderPath) == null) continue;
+            try index.recordResolveUndo(entry);
+        }
+        index.removeMany(paths);
+    }
+
     /// Remove `path` at every stage. Returns how many entries went.
     /// `path` may be an entry's own: it is read before any is freed.
     pub fn remove(index: *Index, path: []const u8) usize {
@@ -1576,9 +1588,10 @@ pub const Index = struct {
 
     /// Move the stage-0 entry at `from` to `to`, whole, as git's
     /// `rename_index_entry_at` does, and drop what it would collide with
-    /// there, as `add_index_entry` replacing does: `to` at every stage, the
-    /// entries under `to/`, and one for a directory above `to`. The cache
-    /// tree forgets both paths. `false` when `from` has no stage-0 entry.
+    /// there, as `add_index_entry` replacing does: `to` at every stage, a
+    /// conflict's remembered with `recordResolveUndo`, and what `takeRoom`
+    /// takes. The cache tree forgets both paths. `false` when `from` has no
+    /// stage-0 entry.
     pub fn rename(index: *Index, from: []const u8, to: []const u8) AddError!bool {
         const found = index.find(from) orelse return false;
         var moved = found.*;
@@ -1587,15 +1600,27 @@ pub const Index = struct {
         try index.verifyPath(moved);
         moved.shared_at = 0;
         _ = index.remove(from);
+        _ = try index.resolveStages(to);
         _ = index.remove(to);
-        _ = try index.removeDirectory(to);
-        var above = to;
-        while (std.mem.findScalarLast(u8, above, '/')) |slash| {
-            above = above[0..slash];
-            _ = index.remove(above);
-        }
+        try index.takeRoom(to);
         try index.add(moved);
         return true;
+    }
+
+    /// Take out the entries no tree can hold beside `path`: one for a
+    /// directory above it, and those under it. The stages of a conflict stay
+    /// in both places, as git's `add_index_entry` leaves them.
+    pub fn takeRoom(index: *Index, path: []const u8) Allocator.Error!void {
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+            if (index.find(path[0..slash]) != null) _ = index.remove(path[0..slash]);
+        }
+        const below = index.under(path);
+        if (below.len == 0) return;
+        var gone: std.ArrayList([]const u8) = try .initCapacity(index.gpa, below.len);
+        defer gone.deinit(index.gpa);
+        for (below) |entry| if (entry.stage == 0) gone.appendAssumeCapacity(entry.path);
+        index.removeMany(gone.items);
     }
 
     /// Remove every entry under the directory `dir`. Returns how many went.
@@ -1653,8 +1678,8 @@ pub const Index = struct {
     }
 
     /// Forget what resolutions replaced, as git's `unpack_trees` does when
-    /// its result becomes the index: a checkout, a reset or a merge leaves
-    /// no `REUC` behind.
+    /// its result becomes the index: a checkout, a hard reset or a merge
+    /// leaves no `REUC` behind.
     pub fn dropResolveUndo(index: *Index) void {
         if (index.resolve_undo) |*undo| undo.deinit();
         index.resolve_undo = null;
@@ -1662,14 +1687,12 @@ pub const Index = struct {
 
     /// The entries are now exactly those of `tree`, one for each of its
     /// paths, as a checkout, a reset or a merge leaves them: the cache tree
-    /// is told so rather than rebuilt, and no resolution is remembered, as
-    /// git's `unpack_trees` leaves an index. The directories in the cache
-    /// tree stay what the changes that led here left them.
+    /// is told so rather than rebuilt. The directories in the cache tree stay
+    /// what the changes that led here left them.
     pub fn recordTree(index: *Index, tree: Oid) Allocator.Error!void {
         const cache = try index.cacheTree();
         cache.root.entry_count = @intCast(index.entries.items.len);
         cache.root.oid = tree;
-        index.dropResolveUndo();
     }
 
     /// Drop every entry. The cache tree and the untracked cache forget
@@ -3317,6 +3340,33 @@ test "a conflict's stages leave with their resolution remembered, in path order"
     try expect.equal(@as(usize, 2), back.resolve_undo.?.entries.items.len);
     index.dropResolveUndo();
     try std.testing.expect(index.resolve_undo == null);
+}
+
+test "entries given up together have their conflicts remembered, and what makes room for a path leaves a conflict's stages beside it" {
+    const gpa = std.testing.allocator;
+    var index: Index = .initEmpty(gpa, .sha1);
+    defer index.deinit();
+    const oid = try Oid.parse(.sha1, "1111111111111111111111111111111111111111");
+    for ([_][]const u8{ "a", "b", "c", "e/g" }) |p| try index.add(.{ .path = p, .oid = oid, .mode = .file });
+    for ([_][]const u8{ "d", "e/f", "m" }) |p| for ([_]u2{ 2, 3 }) |stage| try index.add(.{ .path = p, .oid = oid, .mode = .file, .stage = stage });
+    // Below `d`, which stays in conflict.
+    try std.testing.expect(try index.rename("a", "d/a"));
+    try std.testing.expect(index.findStage("d", 2) != null and index.findStage("d", 3) != null);
+    // Over the directory `e`: `e/g` goes, and `e/f` stays in conflict.
+    try std.testing.expect(try index.rename("b", "e"));
+    try std.testing.expect(index.find("e/g") == null and index.findStage("e/f", 2) != null);
+    try std.testing.expect(index.resolve_undo == null);
+    // Onto `d`, whose stages go.
+    try std.testing.expect(try index.rename("c", "d"));
+    try std.testing.expect(index.findStage("d", 2) == null and index.find("d/a") == null);
+    try index.resolveMany(&.{ "e", "m" });
+    try expect.equal(@as(usize, 3), index.entries.items.len);
+    const undo = index.resolve_undo.?;
+    try expect.equal(@as(usize, 2), undo.entries.items.len);
+    for (undo.entries.items, [_][]const u8{ "d", "m" }) |item, path| {
+        try std.testing.expectEqualStrings(path, item.path);
+        try expect.equal([3]u32{ 0, 0o100644, 0o100644 }, item.modes);
+    }
 }
 
 test "an entry added many at once replaces the one already there, whatever the count" {

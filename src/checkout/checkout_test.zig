@@ -2163,6 +2163,40 @@ test "writePaths leaves a path it brings the index along for at stage zero alone
     }
     try std.testing.expect(index.find("added") == null);
     try std.testing.expect(index.findStage("added", 2) != null);
+    // The sides that left the index are remembered.
+    const undo = index.resolve_undo.?;
+    try expect.equal(@as(usize, 2), undo.entries.items.len);
+    try std.testing.expectEqualStrings("both", undo.entries.items[0].path);
+    try std.testing.expectEqualStrings("gone", undo.entries.items[1].path);
+}
+
+test "resetIndex takes a conflict out of the index and remembers its sides, as git reset does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var ours = try conflictedFixture(gpa, io);
+    defer ours.deinit();
+    var theirs = try testgit.Repo.copyOf(gpa, io, &ours);
+    defer theirs.deinit();
+    try theirs.exec(io, &.{ "reset", "-q" });
+    {
+        var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer native.deinit(io);
+        var locked = try native.lockIndex(io);
+        defer locked.deinit(io);
+        _ = try worktree.resetIndex(gpa, io, &locked.index, native.objectDatabase(), try treeNamed(gpa, io, &ours, "HEAD"));
+        try locked.commit(io);
+    }
+    const expected = try theirs.run(io, &.{ "ls-files", "--resolve-undo" });
+    defer gpa.free(expected);
+    const actual = try ours.run(io, &.{ "ls-files", "--resolve-undo" });
+    defer gpa.free(actual);
+    try std.testing.expect(expected.len != 0);
+    try std.testing.expectEqualStrings(expected, actual);
+    const their_index = try standing(gpa, io, &theirs);
+    defer gpa.free(their_index);
+    const our_index = try standing(gpa, io, &ours);
+    defer gpa.free(our_index);
+    try std.testing.expectEqualStrings(their_index, our_index);
 }
 
 test "empty directories inside a directory give way with it, as git's checkout takes them" {

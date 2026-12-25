@@ -114,7 +114,7 @@ fn takenByRemoval(arena: Allocator, before: *const Left, model: *const Left, aft
     return (try losses(arena, .{ .state = &State.plain, .before = before, .after = after, .model = model, .gives = removal })).len;
 }
 
-test "a removal without force may take a conflict's sides and file, and no file that git leaves" {
+test "a removal without force may take a conflict's file, and no side or file that git leaves" {
     var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -125,12 +125,16 @@ test "a removal without force may take a conflict's sides and file, and no file 
     };
     const before = try lefts.made(arena, &.{own}, &sides);
     const nothing = try lefts.made(arena, &.{}, &.{});
-    const file_left = try lefts.made(arena, &.{own}, &.{});
-    // `git rm a`, which takes all three.
-    try testing.expectEqual(0, try takenByRemoval(arena, &before, &nothing, &nothing));
+    // The index has no entry, and remembers the sides.
+    var remembered = try lefts.made(arena, &.{}, &.{});
+    var file_left = try lefts.made(arena, &.{own}, &.{});
+    for (sides) |side| for ([_]*Left{ &remembered, &file_left }) |after| try after.named.put(arena, side.name, .blob);
+    // `git rm a`, which takes the file.
+    try testing.expectEqual(0, try takenByRemoval(arena, &before, &remembered, &remembered));
+    try testing.expectEqual(2, try takenByRemoval(arena, &before, &remembered, &nothing));
     // `git rm --cached a`, which leaves the file.
     try testing.expectEqual(0, try takenByRemoval(arena, &before, &file_left, &file_left));
-    try testing.expectEqual(1, try takenByRemoval(arena, &before, &file_left, &nothing));
+    try testing.expectEqual(1, try takenByRemoval(arena, &before, &file_left, &remembered));
     // git refused.
     try testing.expectEqual(3, try takenByRemoval(arena, &before, &before, &nothing));
 }

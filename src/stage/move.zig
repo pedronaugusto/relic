@@ -706,9 +706,10 @@ fn entryAs(index: *const Index, item: Item) index_mod.Entry {
 
 /// The entry of every one of `items` at its new name, whole, as git's
 /// `rename_index_entry_at` moves one, in place of what would collide with it
-/// there: every stage of the name, the entries under it as a directory, and
-/// one for a directory above it. They leave together and join together, one
-/// pass over the entries each.
+/// there: every stage of the name, a conflict's remembered, the entries under
+/// it as a directory, and one for a directory above it. The stages of a
+/// conflict above it or under it stay. They leave together and join together,
+/// one pass over the entries each.
 fn renameEntries(arena: Allocator, index: *Index, items: []const Item) Self.Error!void {
     if (items.len == 0) return;
     const joining = try arena.alloc(index_mod.Entry, items.len);
@@ -719,10 +720,13 @@ fn renameEntries(arena: Allocator, index: *Index, items: []const Item) Self.Erro
         try gone.put(arena, item.source, {});
         var name = item.destination;
         try gone.put(arena, name, {});
-        while (std.Io.Dir.path.dirnamePosix(name)) |parent| : (name = parent) try gone.put(arena, parent, {});
+        while (std.Io.Dir.path.dirnamePosix(name)) |parent| : (name = parent) {
+            if (index.find(parent) != null) try gone.put(arena, parent, {});
+        }
         if (index.hasDirectory(item.destination)) try under.put(arena, item.destination, {});
     }
     if (under.count() != 0) for (index.items()) |entry| {
+        if (entry.stage != 0) continue;
         var name = entry.path;
         while (std.Io.Dir.path.dirnamePosix(name)) |parent| : (name = parent) {
             if (under.contains(parent)) break;
@@ -731,7 +735,7 @@ fn renameEntries(arena: Allocator, index: *Index, items: []const Item) Self.Erro
     };
     const paths = try arena.dupe([]const u8, gone.keys());
     order.bytes([]const u8, paths);
-    index.removeMany(paths);
+    try index.resolveMany(paths);
     try index.addMany(joining);
 }
 

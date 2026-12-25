@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- `index.Index.recordTree` leaves the resolve-undo record as it is. Migration: call `index.Index.dropResolveUndo` after it where the index becomes a checkout's, a hard reset's or a merge's.
 - `relic_lfs` and `relic_net` are asked for in `build.zig`: `relic.lfs(dep)` and `relic.net(dep)`, null until what they need is fetched. A project on `relic` alone no longer fetches uplink, cloak and strand. Migration: `@import("relic").lfs(relic_dep) orelse return` for `relic_dep.module("relic_lfs")`, and `net` for `relic_net`; `relic_lfs.server` needs `net` too.
 - `odb.Odb.commitGraph` is null in a shallow repository and with `core.commitGraph=false`, where only replace refs made it null. Migration: open the file with `odb.commit_graph.Graph.open` to read a graph that must not be believed.
 - `repo.Settings` has the field `use_commit_graph`, without a default. Migration: code that builds a `Settings` itself sets it.
@@ -118,6 +119,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `index.Index.resolveMany`: `removeMany` that remembers the stages of a conflict.
+- `index.Index.takeRoom`: takes out the entries no tree can hold beside a path.
 - `refs.Store.resolveUnbroken`: `resolve`, with `null` too for a ref that is broken.
 - `commit.signing.Verdict.unchecked` and `commit.signing.Verdict.reached_program`: why a signature could not be checked, and whether its program was to be asked.
 - `object.Commit.author_line`, `object.Commit.Fields.author_line` and `repo.Repository.CommitRequest.author_line`: a commit's author line byte for byte, to write into another commit in place of `author`.
@@ -282,6 +285,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `.gitattributes`, an `info/attributes` or a `core.attributesFile` the process may not read counts as absent, as git counts it, where it failed the whole status, add or checkout.
 - `refs.Store.list` holds a ref another process packs while it lists: the loose refs are read before `packed-refs`, as git reads them, where a ref between the two was missing and `maintenance.prune` could take its objects.
 - A loose ref whose last component is `@`, such as `refs/tags/@`, is listed like any other, where it counted as broken and stopped every prune, repack and gc.
+- `worktree.remove.remove`, `worktree.move.move` onto a path in conflict, `worktree.engine.resetIndex` and a path `worktree.engine.writePaths` removes keep the three sides of a conflict in the index's resolve-undo record, as git does: `git checkout --merge` puts them back, and no `gc` drops them. They were forgotten.
+- `worktree.engine.writePaths`, `worktree.move.move` and `index.Index.rename` leave the stages of a conflict above or below the path they put into the index, as git does. They took them out.
 - `refs.Store.expireLog` with `update_ref` leaves the ref as it is when the newest entry kept records its deletion, as git does; it wrote the all-zero name into it.
 - `refs.Transaction.EditOptions.message` reaches the logs of an edit that goes through a symbolic ref, which had the words of the whole transaction.
 - `refs.Store.writeInitial` into a reftable refuses a name beside one under it, `refs/heads/a` and `refs/heads/a/b`, with `RefNameConflict`, as git does cloning or migrating into one; `packed-refs` takes both, as git has it there.

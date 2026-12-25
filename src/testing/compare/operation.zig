@@ -64,7 +64,8 @@ pub const Gives = struct {
     /// Changes in the files the index names.
     tracked: bool = false,
     /// The file and the sides of a path in conflict, those that git takes
-    /// too: `rm --cached` leaves the file.
+    /// too: `rm --cached` leaves the file, and no `rm` loses a side, which
+    /// the index's resolve-undo record names.
     conflicted: bool = false,
     /// What the index has for a path with no file on the disk any more,
     /// where git takes it too: it does not where a directory stands there,
@@ -228,9 +229,10 @@ pub const Op = union(enum) {
             },
             .restore => |o| .{ .staged = o.from_topic, .tracked = true, .as_git = true, .under = o.place.path() },
             .add => |o| .{ .staged = true, .under = if (o.place) |place| place.path() else null },
-            // Without force too it settles a conflict, by taking the path's
-            // three sides and the file a merge left there, and finishes the
-            // removal of a file that is gone already.
+            // Without force too it settles a conflict, by taking the file a
+            // merge left there, whatever it holds by now, and finishes the
+            // removal of a file that is gone already. The three sides stay
+            // to be had: git's index remembers them.
             .remove => |o| .{
                 .staged = o.force,
                 .tracked = o.force,

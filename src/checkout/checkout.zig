@@ -539,13 +539,11 @@ fn addFrom(
         defer gone.deinit(gpa);
         for (index.entries.items) |entry| {
             if (!scope.names(entry.path, entry.mode == .gitlink) or unwatched(entry) or entry.isSparseDirectory() or seen.contains(entry.path)) continue;
-            // The file is gone from the working tree: stage its removal,
-            // remembering a conflict's stages as git does.
-            try index.recordResolveUndo(entry);
+            // The file is gone from the working tree: stage its removal.
             try gone.append(gpa, entry.path);
             outcome.removed += 1;
         }
-        index.removeMany(gone.items);
+        try index.resolveMany(gone.items);
     }
     return outcome;
 }
@@ -2439,7 +2437,8 @@ pub const ResetOutcome = struct {
 /// This is `git reset` with no paths and no `--hard`: what is staged goes
 /// back to what the commit says, and the files on the disk are not touched.
 /// An entry that keeps its object name and mode keeps its cached stat too,
-/// so the next `addAll` still takes the stat shortcut over it.
+/// so the next `addAll` still takes the stat shortcut over it. The sides of
+/// a conflict stay in the index's resolve-undo record, as git keeps them.
 pub fn resetIndex(
     gpa: Allocator,
     io: Io,
@@ -2461,8 +2460,8 @@ pub fn resetIndex(
     defer gone.deinit(gpa);
     for (index.entries.items) |entry| {
         if (entry.stage != 0) {
-            // A conflict's stages are not part of any tree; a reset drops
-            // them, which is what makes the result clean.
+            // A conflict's stages are not part of any tree; a reset takes
+            // them out, which is what makes the result clean.
             try gone.append(gpa, entry.path);
             continue;
         }
@@ -2503,7 +2502,7 @@ pub fn resetIndex(
         outcome.updated += 1;
     }
     outcome.removed = @intCast(gone.items.len);
-    index.removeMany(gone.items);
+    try index.resolveMany(gone.items);
     try index.addMany(fresh.items);
 
     try index.recordTree(tree_oid);
@@ -2706,7 +2705,8 @@ pub fn checkout(
     if (options.left_out) |left_out| if (left_out.patterns) |patterns| {
         try followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, options);
     };
-    if (goal.exact) try index.recordTree(tree_oid) else index.dropResolveUndo();
+    if (goal.exact) try index.recordTree(tree_oid);
+    index.dropResolveUndo();
     return outcome;
 }
 
@@ -3772,11 +3772,12 @@ pub const PathWrite = struct {
     /// The mode and blob to write, or `null` to remove the file.
     blob: ?Blob,
     /// Whether the index follows: the path's entry becomes `blob` at stage
-    /// zero, every other stage of it going, or leaves with the file; and an
-    /// entry whose name is a directory above it, or that is below it, goes,
-    /// as git's index lets it replace them. `false`
-    /// leaves the index to the caller, which is how a conflict's stages sit
-    /// beside the marked-up file.
+    /// zero, or leaves with the file, and the stages of a conflict there are
+    /// remembered as `Index.recordResolveUndo` has them; and an entry whose
+    /// name is a directory above it, or that is below it, goes, as git's
+    /// index lets it replace them, but for the stages of a conflict, which
+    /// stay. `false` leaves the index to the caller, which is how a
+    /// conflict's stages sit beside the marked-up file.
     index: bool = true,
 
     /// A mode and a blob's name.
@@ -3866,18 +3867,9 @@ fn writePathsWhere(
         .landed = landed,
     };
     try changes.settle(writing.run(writes, checked));
-    for (writes) |w| if (w.index and w.blob != null) try takeRoom(index, w.path);
+    for (writes) |w| if (w.index and w.blob != null) try index.takeRoom(w.path);
     outcome.native_fallbacks = conv.fallbackCount();
     return outcome;
-}
-
-/// Take the entries out of `index` that no tree can hold beside `path`.
-fn takeRoom(index: *Index, path: []const u8) Allocator.Error!void {
-    var at: usize = 0;
-    while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
-        if (index.find(path[0..slash]) != null) _ = index.remove(path[0..slash]);
-    }
-    if (index.hasDirectory(path)) _ = try index.removeDirectory(path);
 }
 
 /// What `writePaths` writes its paths with.
@@ -4000,7 +3992,10 @@ fn removePaths(
             error.FileNotFound, error.NotDir => {},
             else => |e| return e,
         };
-        if (w.index) gone.appendAssumeCapacity(w.path);
+        if (w.index) {
+            for ([_]u2{ 1, 2, 3 }) |stage| if (index.findStage(w.path, stage)) |entry| try index.recordResolveUndo(entry.*);
+            gone.appendAssumeCapacity(w.path);
+        }
         outcome.removed += 1;
         if (remove_empty_directories) {
             if (path.dirname()) |parent| try removeEmptyDirectories(io, wt, parent);

@@ -125,7 +125,8 @@ an operation in one and relic in the other, and both are read by git after.
 Bytes, modes, index entries, refs, logs, operation state and success against
 refusal agree, or the difference is one of a short list the README states.
 Where git itself loses a content nobody gave up, relic may refuse to write over
-it, or differ at that path alone.
+it, or differ at that path alone. What an operation may give up without force,
+as a removal the file of a path in conflict, it takes only where git took it.
 One rule asks git nothing: no content disappears without force, so each
 content there before is in a file after, or in an object something still
 names. The same rule holds with git repacking and moving refs between two

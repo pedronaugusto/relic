@@ -120,6 +120,33 @@ test "mv renames, moves into directories and refuses what git's does" {
     }
 }
 
+test "mv onto a path in conflict remembers its sides, and mv below one leaves them, as git's does" {
+    // The destination is `e`, a file that is written over or a directory.
+    for ([_]bool{ false, true }) |directory| {
+        var theirs = try fixture();
+        defer theirs.deinit();
+        var ours = try fixture();
+        defer ours.deinit();
+        for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
+            try remove_test.putInConflict(repo, "e");
+            if (directory) try repo.dir.createDirPath(io, "e") else try repo.writeFile(io, "e", "between them\n");
+        }
+        try theirs.exec(io, &.{ "mv", "-f", "a.txt", "e" });
+        var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+        defer native.deinit(io);
+        var outcome = try move_mod.move(gpa, io, &native, .{ .sources = &.{"a.txt"}, .destination = "e", .force = true, .grants = .none });
+        defer outcome.deinit();
+        try std.testing.expect(!outcome.refused());
+        for ([_][]const []const u8{ &.{ "ls-files", "-s" }, &.{ "ls-files", "--resolve-undo" } }) |args| {
+            const expected = try theirs.run(io, args);
+            defer gpa.free(expected);
+            const actual = try ours.run(io, args);
+            defer gpa.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }
+}
+
 test "mv takes a name too long for the disk for one that is not there, as git's does" {
     // git for Windows says what is wrong with such a name in other words.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
