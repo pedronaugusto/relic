@@ -186,6 +186,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.api.Client.say`: a client's message written by a format, as much of it as there is room for.
 - `process.program.Fed`: a program fed as its input is made, its output written to the caller's writers meanwhile, for input too long to hold.
 - `process.program.Invocation.stdout_on_own_task`: a captured standard output the caller reads on a task of its own, as `stderr_on_own_task` has standard error.
+- `worktree.engine.verifyUnwatched` and `worktree.engine.unwatched`: the check a forced checkout and a hard reset make of the files marked assume-unchanged or `skip-worktree`, and whether an entry is so marked.
 - `commit.reset.Options.keep_assumed`: a hard reset leaves the file of an assume-unchanged path the tree does not change as it is, as git's reset before an autostash does.
 
 ### Changed

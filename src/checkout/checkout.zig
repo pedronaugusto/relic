@@ -5366,7 +5366,7 @@ const SparseUpdate = struct {
             try emptied.put(u.arena, parent.bytes, parent);
         }
         if (written.count() == 0 and emptied.count() == 0) return;
-        try syncCheckout(u.arena, u.io, u.wt.get(), .{ .wanted = &written, .updates = null, .staying = &.{}, .removed = &emptied });
+        try syncCheckout(u.arena, u.io, u.wt.get(), .{ .wanted = &written, .updates = null, .staying = &.{}, .skipped = &.{}, .removed = &emptied });
     }
 
     fn session(u: *const SparseUpdate) convert.Session {
