@@ -1787,3 +1787,79 @@ test "a submodule that runs out of memory being opened is not one that is not ch
     }
     try std.testing.expect(at != 0);
 }
+
+test "a sparse merge with conflicts that runs out of memory at any allocation frees what it had" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    // Changed here and left despite the patterns: enough of them that their
+    // list, the last thing the outcome is given, takes a buffer of its own.
+    var strays: [48][]const u8 = undefined;
+    var names: std.heap.ArenaAllocator = .init(gpa);
+    defer names.deinit();
+    for (&strays, 0..) |*path, i| path.* = try names.allocator().print("out/{d:0>100}", .{i});
+    for ([_][]const u8{ "in/clash", "in/theirs", "out/clash" }) |path| try git.writeFile(io, path, "base\n");
+    for (strays) |path| try git.writeFile(io, path, "base\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-qm", "base" });
+    try git.exec(io, &.{ "checkout", "-qb", "side" });
+    try git.exec(io, &.{ "rm", "-q", "out/clash" });
+    for ([_][]const u8{ "in/clash", "in/theirs" }) |path| try git.writeFile(io, path, "theirs\n");
+    try git.exec(io, &.{ "commit", "-qam", "theirs" });
+    try git.exec(io, &.{ "checkout", "-q", "main" });
+    for ([_][]const u8{ "in/clash", "out/clash" }) |path| try git.writeFile(io, path, "ours\n");
+    try git.exec(io, &.{ "commit", "-qam", "ours" });
+    try git.exec(io, &.{ "sparse-checkout", "set", "--cone", "--no-sparse-index", "in" });
+    for (strays) |path| try git.writeFile(io, path, "mine\n");
+
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const ours = (try repo.head(io)).?;
+    defer gpa.free(ours.name);
+    const theirs = (try repo.refStore().resolve(gpa, io, "refs/heads/side")).?;
+    defer gpa.free(theirs.name);
+    const options: Options = .{ .grants = .none };
+    var state = try repo.loadWorktree(io, .{});
+    defer state.deinit(io);
+    var machinery: Machinery = undefined;
+    try machinery.init(gpa, names.allocator(), io, &repo, git.dir, .{ .rules = state.rules(), .options = options });
+    defer machinery.deinit(io);
+    var merged = try ort.commits(gpa, io, repo.objectDatabase(), .{ .ours = ours.oid, .theirs = theirs.oid }, machinery.ort);
+    defer merged.deinit();
+    const tree = try repo.commitTree(io, ours.oid);
+
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        errdefer std.debug.print("allocation {d}\n", .{at});
+        // What the try before wrote is put back; its index was never committed.
+        try git.writeFile(io, "in/clash", "ours\n");
+        try git.writeFile(io, "in/theirs", "base\n");
+        git.dir.deleteFile(io, "out/clash") catch |err| switch (err) {
+            error.FileNotFound => {}, // not written yet
+            else => |e| return e,
+        };
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = at });
+        var arena: std.heap.ArenaAllocator = .init(failing.allocator());
+        if (carry(failing.allocator(), io, &repo, &locked.index, &arena, tree, state.rules(), .{
+            .tree = merged.tree,
+            .conflicted = merged.conflicted,
+            .messages = merged.messages,
+        }, options)) |carried| {
+            // An allocation it can do without may fail.
+            var outcome = carried;
+            defer outcome.deinit();
+            try expect.equal(2, outcome.conflicts.len);
+            try expect.equal(strays.len, outcome.despite_patterns.len);
+        } else |err| {
+            arena.deinit();
+            try expect.equal(error.OutOfMemory, err);
+        }
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(at > strays.len);
+}
