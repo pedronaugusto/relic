@@ -95,3 +95,27 @@ test "CVE-2018-19486, git for Windows' path_lookup: a bare name is found in PATH
     try expect.equal(null, try program.lookupOnPath(gpa, io, path, "absent"));
     try expect.equal(null, try program.lookupOnPath(gpa, io, null, "tool"));
 }
+
+test "git's locate_in_PATH: a file that may not be run is passed over, and a link is what it names" {
+    // Windows runs what is there: it has no execute bit.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    for ([_][]const u8{ "plain", "dangling", "linked", "to" }) |name| try tmp.dir.createDir(io, name, .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain/tool", .data = "#!/bin/sh\n" });
+    try tmp.dir.symLink(io, "../absent", "dangling/tool", .{});
+    var to = try tmp.dir.openDir(io, "to", .{});
+    defer to.close(io);
+    try plant(io, to, "program");
+    try tmp.dir.symLink(io, "../to/program", "linked/tool", .{});
+
+    const path = try arena.print("{s}/plain:{s}/dangling:{s}/linked", .{ base, base, base });
+    try std.testing.expectEqualStrings(try arena.print("{s}/linked/tool", .{base}), (try program.lookupOnPath(arena, io, path, "tool")).?);
+    try expect.equal(null, try program.lookupOnPath(arena, io, path[0..std.mem.findLast(u8, path, ":").?], "tool"));
+}
