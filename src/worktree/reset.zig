@@ -9,8 +9,10 @@
 //! holds, because its markers were written by the command being undone; and
 //! any other path is put back only if the file still matches the index and
 //! nothing untracked stands in its way, since otherwise the only copy of
-//! something would be lost. `hard` puts everything back and asks nothing,
-//! which is what `git rebase --abort` does. Neither moves `HEAD`, and neither
+//! something would be lost. `hard` puts everything back, which is what `git
+//! rebase --abort` does, and refuses one thing: to change a path marked
+//! `skip-worktree` or assume-unchanged whose file has changes, which nothing
+//! has shown. Neither moves `HEAD`, and neither
 //! removes a submodule's checkout from where a submodule goes back. In a
 //! sparse checkout a path left out of the working tree stays out of it, and once
 //! the tree is there the patterns are applied to every path.
@@ -52,7 +54,10 @@ pub const Error = three_way.Error;
 pub const Mode = enum {
     /// `--merge`: refuse to lose a change that is not the command's own.
     merge,
-    /// `--hard`: overwrite everything.
+    /// `--hard`: overwrite everything but the changes of a file whose path
+    /// is marked `skip-worktree` or assume-unchanged. Where the tree changes
+    /// such a path the reset is `error.LocalChangesWouldBeOverwritten`; where
+    /// it does not, the first is left as it is and the second written again.
     hard,
 };
 
@@ -61,6 +66,11 @@ pub const Options = struct {
     index: *Index,
     tree: Oid,
     mode: Mode = .merge,
+    /// With `hard`, leave a file whose path is marked assume-unchanged as it
+    /// is, changed or gone, where the index already has the path as the tree
+    /// has it: git's reset before an autostash, whose index takes that file
+    /// to be unchanged.
+    keep_assumed: bool = false,
     blocked: ?*three_way.Blocked = null,
     /// The filters the files are compared and written through. With none a
     /// required one is refused and any other passed over. No hook runs
@@ -120,7 +130,7 @@ pub fn toTree(
             entry.skip_worktree = false;
         };
     };
-    try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .db = db, .programs = options.grants.programs, .rules = rules, .left_out = &left_out });
+    try plan.choose(gpa, arena, io, .{ .wt = .of(wt), .index = index, .mode = options.mode, .keep_assumed = options.keep_assumed, .db = db, .programs = options.grants.programs, .rules = rules, .left_out = &left_out });
     const updates = try plan.updates(arena);
     var replaced: worktree.Replaced = .init(gpa);
     defer replaced.deinit();
@@ -186,12 +196,17 @@ pub fn toTree(
 /// way.
 fn verify(gpa: Allocator, io: Io, repo: *Repository, updates: *const losses.Updates, rules: worktree.Rules, replaced: *worktree.Replaced, options: Options) Error!void {
     const index = options.index;
-    if (options.mode == .merge) try losses.refuse(gpa, io, repo, .{ .index = index, .updates = updates, .db = repo.objectDatabase() }, .{
+    const inputs: worktree.VerifyInputs = .{ .index = index, .updates = updates, .db = repo.objectDatabase() };
+    const checks: losses.Options = .{
         .rules = rules,
         .programs = options.grants.programs,
         .replaced = replaced,
         .blocked = options.blocked,
-    });
+    };
+    switch (options.mode) {
+        .merge => try losses.refuse(gpa, io, repo, inputs, checks),
+        .hard => try losses.refuseUnwatched(gpa, io, repo, inputs, checks),
+    }
     const mover = rules.submodules orelse return;
     try worktree.verifySubmoduleMoves(gpa, io, repo.workDirectory().?, .{ .index = index, .updates = updates }, .{
         .mover = mover,
@@ -218,6 +233,7 @@ const Plan = struct {
         wt: WorkTree,
         index: *const Index,
         mode: Mode,
+        keep_assumed: bool,
         db: *odb_mod.Odb,
         programs: ?program.Programs,
         rules: worktree.Rules,
@@ -250,7 +266,7 @@ const Plan = struct {
                 // and a file back where it is gone (`oneway_merge`'s failed
                 // `lstat`).
                 const moved = e.mode == .gitlink and inputs.rules.submodules != null;
-                if (inputs.mode == .merge or e.skip_worktree) continue;
+                if (inputs.mode == .merge or e.skip_worktree or (e.assume_valid and inputs.keep_assumed)) continue;
                 if (!moved and !try worktree.missingOrDiffers(gpa, io, wt, .{ .index = inputs.index, .entry = e, .db = inputs.db, .programs = inputs.programs }, inputs.rules)) continue;
             };
             try plan.rewrite.append(arena, path);

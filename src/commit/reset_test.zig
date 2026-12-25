@@ -645,6 +645,73 @@ test "a file standing above a path of the sparse patterns stops neither a move n
     }
 }
 
+test "a hard reset refuses to lose what a file marked assume-unchanged or skip-worktree has where it changes the path, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Disk = enum { as_indexed, gone, changed, executable, directory };
+    for ([_][]const u8{ "--assume-unchanged", "--skip-worktree" }) |mark| for ([_][]const u8{ "topic", "HEAD" }) |to| for (std.enums.values(Disk)) |disk| {
+        if (disk == .executable and !Io.File.Permissions.has_executable_bit) continue;
+        errdefer std.debug.print("{s}, to {s}, the file {t}\n", .{ mark, to, disk });
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, beyondScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            // What `HEAD` has is asked about only where something else is
+            // staged; `topic` changes the path.
+            if (std.mem.eql(u8, to, "HEAD")) {
+                try r.writeFile(io, "a/f", "staged\n");
+                try r.exec(io, &.{ "add", "a/f" });
+            }
+            try r.exec(io, &.{ "update-index", mark, "a/f", "b/x" });
+            try r.writeFile(io, "b/x", "mine\n");
+            switch (disk) {
+                .as_indexed => {},
+                .gone => try r.dir.deleteFile(io, "a/f"),
+                .changed => try r.writeFile(io, "a/f", "mine\n"),
+                .executable => if (Io.File.Permissions.has_executable_bit) try r.dir.setFilePermissions(io, "a/f", .fromMode(0o755), .{}),
+                .directory => {
+                    try r.dir.deleteFile(io, "a/f");
+                    try r.dir.createDirPath(io, "a/f");
+                },
+            }
+        }
+        const refused = disk != .as_indexed and disk != .gone;
+        var theirs = try pair.git.capture(io, &.{ "reset", "-q", "--hard", to });
+        defer theirs.deinit(gpa);
+        try expect.equal(refused, theirs.code != 0);
+        {
+            const target = try history.oidOf(gpa, io, &pair.ours, to);
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var locked = try repo.lockIndex(io);
+            defer locked.deinit(io);
+            const tree = try repo.commitTree(io, target);
+            var blocked: three_way.Blocked = .{};
+            const done = reset.toTree(gpa, io, &repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .blocked = &blocked, .grants = .none });
+            if (refused) {
+                try expect.failure(error.LocalChangesWouldBeOverwritten, done);
+                try std.testing.expectEqualStrings("a/f", blocked.path());
+            } else {
+                try done;
+                try locked.commit(io);
+            }
+        }
+        try expectSameLines(&pair, io, &.{ "ls-files", "-v", "-s" });
+        // The path it leaves alone: written again under the one mark, and
+        // not under the other.
+        const rewritten = !refused and std.mem.eql(u8, mark, "--assume-unchanged");
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            try expectFile(io, r, "b/x", if (rewritten) "1\n" else "mine\n");
+            switch (disk) {
+                .as_indexed, .gone => try expectFile(io, r, "a/f", if (std.mem.eql(u8, to, "HEAD")) "1\n" else "topic\n"),
+                .changed => try expectFile(io, r, "a/f", "mine\n"),
+                .executable => if (Io.File.Permissions.has_executable_bit) try std.testing.expect((try r.dir.statFile(io, "a/f", .{})).permissions.toMode() & 0o100 != 0),
+                .directory => try expect.equal(Io.File.Kind.directory, (try r.dir.statFile(io, "a/f", .{})).kind),
+            }
+        }
+    };
+}
+
 /// How many paths a hard reset to `HEAD` stats with `files` tracked files,
 /// every one as the index has it.
 fn statsOfHardReset(gpa: std.mem.Allocator, io: Io, files: usize) !usize {

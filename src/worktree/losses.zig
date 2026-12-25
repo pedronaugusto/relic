@@ -1,6 +1,6 @@
 //! What an operation that puts files back must not lose: the one check a
 //! merge reset and an applied stash make, over every path they change,
-//! before the first is touched.
+//! before the first is touched, and the lesser one a hard reset makes.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -59,17 +59,34 @@ pub fn refuse(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.Verify
     if (options.replaced == null) rules.ignore = null;
     var obstructions: worktree.Obstructions = .init(gpa);
     defer obstructions.deinit();
-    worktree.verifyUpdates(gpa, io, wt, inputs, .{
+    errdefer nameFirst(&obstructions, blocked);
+    try worktree.verifyUpdates(gpa, io, wt, inputs, .{
         .rules = rules,
         .obstructions = &obstructions,
         .replaced = options.replaced,
         .programs = options.programs,
-    }) catch |err| {
-        if (obstructions.first()) |path| {
-            if (blocked) |b| b.set(path);
-        }
-        return err;
-    };
+    });
+}
+
+/// Refuse an update that gives up the files' changes, where it would lose
+/// those of a file the index takes unseen: `worktree.verifyUnwatched`,
+/// the check a forced checkout makes, the first path refused into
+/// `options.blocked`.
+pub fn refuseUnwatched(gpa: Allocator, io: Io, repo: *Repository, inputs: worktree.VerifyInputs, options: Options) Error!void {
+    const wt = repo.workDirectory() orelse return error.BareRepository;
+    var obstructions: worktree.Obstructions = .init(gpa);
+    defer obstructions.deinit();
+    errdefer nameFirst(&obstructions, options.blocked);
+    try worktree.verifyUnwatched(gpa, io, wt, inputs, .{
+        .rules = options.rules,
+        .obstructions = &obstructions,
+        .programs = options.programs,
+    });
+}
+
+fn nameFirst(obstructions: *const worktree.Obstructions, blocked: ?*three_way.Blocked) void {
+    const path = obstructions.first() orelse return;
+    if (blocked) |b| b.set(path);
 }
 
 /// Whether something other than an empty directory stands at `path`, where a
