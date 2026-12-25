@@ -203,6 +203,12 @@ that wrote them has returned:
 
 Where a finished update must outlast a power cut, keep the refs in reftable.
 
+A repository just made by `Repository.create` is not durable yet, in either
+format: after a power cut it may be gone or incomplete, as after git's `init`.
+Of what it writes only the bytes of `HEAD` and the name of `objects/pack` are
+synced. The table holds once the caller has synced the repository's files, its
+directories and the directory it is in.
+
 This holds under `core.fsyncMethod=fsync`, the default here, and `batch`.
 `core.fsync=none` and `core.fsyncMethod=writeout-only` promise none of it.
 

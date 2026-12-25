@@ -1444,6 +1444,10 @@ pub const Repository = struct {
     /// `dir` is the caller's, what was written stays: until `objects/`, which
     /// comes last, is there it is no repository and the same call finishes
     /// it, and from then on it is one, which `open` opens.
+    ///
+    /// What it made is not durable when it returns, in either ref format: a
+    /// power cut may leave none of it or a part, as with git's `init`. A
+    /// caller that must keep it syncs its files and directories, and `dir`.
     pub fn create(gpa: Allocator, io: Io, dir: Io.Dir, options: CreateOptions) Self.Error!Repository {
         if (options.default_branch) |name| try checkInitialBranch(gpa, name);
         if (options.bare) {
