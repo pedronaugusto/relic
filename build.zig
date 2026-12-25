@@ -832,9 +832,8 @@ fn lfsTree(b: *std.Build, target: std.Build.ResolvedTarget, comptime machine: en
 fn rootFilters(b: *std.Build, p: *std.Build, sub_path: []const u8) []const []const u8 {
     const io = b.graph.io;
     const a = b.allocator;
-    const root = p.path(sub_path);
-    b.dependOnFileContents(root);
     const path = p.root.join(a, sub_path) catch @panic("out of memory");
+    b.dependOnFileContents(fromHere(b, path));
     const source = path.root_dir.handle.readFileAlloc(io, path.sub_path, a, .limited(1024 * 1024)) catch |err| std.debug.panic("{s}: {t}", .{ sub_path, err });
     var filters: std.ArrayList([]const u8) = .empty;
     const opening = "_ = @import(\"";
@@ -851,6 +850,12 @@ fn rootFilters(b: *std.Build, p: *std.Build, sub_path: []const u8) []const []con
     return filters.items;
 }
 
+/// `path`, a package's, from the working directory, as Zig finds every other file of a package:
+/// it looks for a fetched one's `path(...)` below the build file's directory, where bay's is not.
+fn fromHere(b: *std.Build, path: std.Build.Cache.Path) std.Build.LazyPath {
+    return b.graph.cwdRelativePath(path.toString(b.graph.arena) catch @panic("out of memory"));
+}
+
 fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const u8 {
     const File = struct {
         name: []const u8,
@@ -861,8 +866,8 @@ fn testParts(b: *std.Build, p: *std.Build, count: usize) []const []const []const
         fn under(build_: *std.Build, package: *std.Build, files: *std.ArrayList(@This()), path: []const u8, prefix: []const u8) void {
             const io = build_.graph.io;
             const a = build_.allocator;
-            build_.dependOnDirectoryContents(package.path(path));
             const root = package.root.join(a, path) catch @panic("out of memory");
+            build_.dependOnDirectoryContents(fromHere(build_, root));
             var directory = root.root_dir.handle.openDir(io, root.sub_path, .{ .iterate = true }) catch |err| std.debug.panic("{s}: {t}", .{ path, err });
             defer directory.close(io);
             var entries = directory.iterate();
