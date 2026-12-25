@@ -532,7 +532,8 @@ fn resetTo(gpa: Allocator, io: Io, repo: *Repository, mode: Op.Mode, name: []con
 }
 
 /// `git checkout [topic] -- <path>`: each entry at the path or below it, of
-/// the index or of the other branch, written over what is there.
+/// the index or of the other branch, written over what is there, a file over
+/// a directory and a directory over a file among it.
 fn restore(gpa: Allocator, io: Io, repo: *Repository, place: Place, from_topic: bool, grants: Grants) !void {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
@@ -561,6 +562,8 @@ fn restore(gpa: Allocator, io: Io, repo: *Repository, place: Place, from_topic: 
         .index = &locked.index,
         .db = repo.objectDatabase(),
         .writes = writes.items,
+        .force = true,
+        .replace_directories = true,
     }, .{ .rules = state.rules(), .programs = grants.programs });
     try locked.commit(io);
 }

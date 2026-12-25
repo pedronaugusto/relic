@@ -2199,6 +2199,122 @@ test "resetIndex takes a conflict out of the index and remembers its sides, as g
     try std.testing.expectEqualStrings(their_index, our_index);
 }
 
+/// `git checkout <rev> -- e` in `repo`: what `rev` has at `e` and below it.
+fn restoreE(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo, rev: []const u8) !void {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const name = try repo.line(io, &.{ "rev-parse", try arena.print("{s}^{{tree}}", .{rev}) });
+    defer gpa.free(name);
+    const tree = try Oid.parse(.sha1, name);
+    var native = try repo_mod.Repository.open(gpa, io, repo.dir, .{});
+    defer native.deinit(io);
+    var locked = try native.lockIndex(io);
+    defer locked.deinit(io);
+    var state = try native.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    const flat = try worktree.flatten(arena, io, native.objectDatabase(), tree);
+    var writes: std.ArrayList(worktree.PathWrite) = .empty;
+    var it = flat.iterator();
+    while (it.next()) |item| {
+        const path = item.key_ptr.*;
+        if (!std.mem.eql(u8, path, "e") and !std.mem.startsWith(u8, path, "e/")) continue;
+        try writes.append(arena, .{ .path = path, .blob = .{ .mode = item.value_ptr.mode, .oid = item.value_ptr.oid } });
+    }
+    _ = try worktree.writePaths(gpa, io, repo.dir, .{
+        .index = &locked.index,
+        .db = native.objectDatabase(),
+        .writes = writes.items,
+        .force = true,
+        .replace_directories = true,
+    }, .{ .rules = state.rules(), .programs = null });
+    try locked.commit(io);
+}
+
+test "a path restored puts a file where a directory stands and a directory where a file does, as git checkout of a path does, and leaves a directory with an untracked file in it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    // `file` has a file `e`, and `directory` a file `e/f`.
+    var source = try testgit.Repo.init(gpa, io, &.{});
+    defer source.deinit();
+    try source.writeFile(io, "a", "a\n");
+    try source.writeFile(io, "e", "a file\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "file" });
+    try source.exec(io, &.{ "branch", "file" });
+    try source.dir.deleteFile(io, "e");
+    try source.writeFile(io, "e/f", "in a directory\n");
+    try source.exec(io, &.{ "add", "-A" });
+    try source.exec(io, &.{ "commit", "-q", "-m", "directory" });
+    try source.exec(io, &.{ "branch", "directory" });
+
+    const Restore = struct {
+        /// The branch checked out, and the one `e` is restored from.
+        onto: []const u8 = "directory",
+        from: []const u8 = "file",
+        /// Taken out of the index before `mine`, its file left.
+        untrack: ?[]const u8 = null,
+        /// Left in conflict in the index.
+        conflict: ?[]const u8 = null,
+        mine: []const Step = &.{},
+        ignored: []const u8 = "",
+        /// git deletes it.
+        kept: bool = false,
+    };
+    const cases = [_]Restore{
+        .{},
+        .{ .mine = &.{.{ .text = .{ .path = "e/f", .bytes = "mine\n" } }} },
+        .{ .mine = &.{.{ .remove = "e/f" }} },
+        .{ .mine = &.{.{ .dir = "e/x/y" }} },
+        .{ .mine = &.{ .{ .file = "e/a.o" }, .{ .file = "e/build/a" } }, .ignored = "*.o\nbuild/\n" },
+        .{ .mine = &.{ .{ .file = "e/a.o" }, .{ .file = "e/mine" } }, .ignored = "*.o\n", .kept = true },
+        .{ .mine = &.{.{ .file = "e/x/mine" }}, .kept = true },
+        .{ .mine = &.{.{ .repository = "e/tool" }}, .kept = true },
+        .{ .untrack = "e/f", .kept = true },
+        .{ .conflict = "e/f" },
+        // From the branch that is checked out.
+        .{ .onto = "file", .mine = &.{ .{ .remove = "e" }, .{ .dir = "e" } } },
+        .{ .onto = "file", .mine = &.{ .{ .remove = "e" }, .{ .file = "e/mine" } }, .kept = true },
+        .{ .onto = "file", .mine = &.{ .{ .remove = "e" }, .{ .file = "e/mine" } }, .ignored = "mine\n" },
+        // A directory over a file.
+        .{ .onto = "file", .from = "directory" },
+        .{ .onto = "file", .from = "directory", .mine = &.{.{ .text = .{ .path = "e", .bytes = "mine\n" } }} },
+        .{ .onto = "file", .from = "directory", .untrack = "e" },
+        .{ .onto = "file", .from = "directory", .conflict = "e" },
+        .{ .from = "directory", .mine = &.{ .{ .remove = "e" }, .{ .file = "e" } } },
+    };
+    for (cases, 0..) |case, n| {
+        errdefer std.debug.print("restore case {d}\n", .{n});
+        var ours = try testgit.Repo.copyOf(gpa, io, &source);
+        defer ours.deinit();
+        var theirs = try testgit.Repo.copyOf(gpa, io, &source);
+        defer theirs.deinit();
+        for ([_]*testgit.Repo{ &ours, &theirs }) |repo| {
+            try repo.exec(io, &.{ "checkout", "-q", case.onto });
+            try repo.writeFile(io, ".git/info/exclude", case.ignored);
+            if (case.untrack orelse case.conflict) |path| try repo.exec(io, &.{ "rm", "-q", "--cached", path });
+            if (case.conflict) |path| {
+                const blob = try repo.line(io, &.{ "rev-parse", "HEAD:a" });
+                defer gpa.free(blob);
+                const entries = try gpa.print("100644 {0s} 1\t{1s}\n100644 {0s} 2\t{1s}\n100644 {0s} 3\t{1s}\n", .{ blob, path });
+                defer gpa.free(entries);
+                gpa.free(try repo.runInput(io, &.{ "update-index", "--index-info" }, entries));
+            }
+            for (case.mine) |step| try step.take(io, repo);
+        }
+        const before = try standing(gpa, io, &ours);
+        defer gpa.free(before);
+        try theirs.exec(io, &.{ "checkout", "-q", case.from, "--", "e" });
+        const restored = restoreE(gpa, io, &ours, case.from);
+        if (case.kept) try expect.failure(error.UntrackedWouldBeOverwritten, restored) else try restored;
+        const expected = if (case.kept) try gpa.dupe(u8, before) else try standing(gpa, io, &theirs);
+        defer gpa.free(expected);
+        const actual = try standing(gpa, io, &ours);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "empty directories inside a directory give way with it, as git's checkout takes them" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

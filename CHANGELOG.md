@@ -119,6 +119,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `worktree.engine.PathInputs.replace_directories`: a file or a link takes the place of a directory, with the tracked and the ignored files in it. With `force` it is `git checkout [<tree>] -- <path>`; a directory that holds an untracked file or a repository is `error.UntrackedWouldBeOverwritten`, with nothing touched.
 - `index.Index.resolveMany`: `removeMany` that remembers the stages of a conflict.
 - `index.Index.takeRoom`: takes out the entries no tree can hold beside a path.
 - `refs.Store.resolveUnbroken`: `resolve`, with `null` too for a ref that is broken.

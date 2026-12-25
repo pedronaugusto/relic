@@ -383,6 +383,12 @@ pub const PathInputs = struct {
     writes: []const PathWrite,
     /// Whether a file or a link gives way where a path needs a directory.
     force: bool = false,
+    /// Whether a directory gives way where a path needs a file or a link,
+    /// with the files the index has in it, changed or not, and the ignored
+    /// ones. One that holds anything else, an untracked file or a repository,
+    /// is `error.UntrackedWouldBeOverwritten` with nothing touched. `false`
+    /// lets go only of a directory with no file in it.
+    replace_directories: bool = false,
 };
 /// The index, what an update does to it, and the objects the index names,
 /// for what `CompareInputs.db` says of them.
@@ -3792,6 +3798,9 @@ pub const PathWrite = struct {
 /// way to a directory of the same name. A file is written as a checkout
 /// writes it, through the same line-ending conversion, smudge filters and
 /// LFS, and one a filter hands over late is written after the others.
+///
+/// `git checkout [<tree>] -- <path>` is this with `force` and
+/// `replace_directories`.
 pub fn writePaths(
     gpa: Allocator,
     io: Io,
@@ -3850,7 +3859,11 @@ fn writePathsWhere(
     });
     defer conv.deinit(io);
 
+    var going: Replaced = .init(gpa);
+    defer going.deinit();
+    if (inputs.replace_directories) try findReplaced(gpa, io, wt, inputs, options, &going);
     try removePaths(gpa, io, wt, index, writes, checked, options.remove_empty_directories, &outcome);
+    try going.remove(io, wt);
     var changes: IndexChanges = .{ .gpa = gpa, .index = index, .rules = options.rules };
     defer changes.deinit();
 
@@ -3870,6 +3883,61 @@ fn writePathsWhere(
     for (writes) |w| if (w.index and w.blob != null) try index.takeRoom(w.path);
     outcome.native_fallbacks = conv.fallbackCount();
     return outcome;
+}
+
+/// List in `going` what is to be gone before a directory gives way to a file
+/// or a link of `inputs.writes`, as `PathInputs.replace_directories` says.
+/// Every directory is asked about, and nothing is touched.
+fn findReplaced(gpa: Allocator, io: Io, wt: Io.Dir, inputs: PathInputs, options: CheckoutOptions, going: *Replaced) Error!void {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var leading: LeadingDirs = .{};
+    var directories: std.ArrayList([]const u8) = .empty;
+    for (inputs.writes) |w| {
+        try io.checkCancel();
+        const want = w.blob orelse continue;
+        if (want.mode == .gitlink) continue;
+        // Past a link or a file nothing is the working tree's.
+        if (!try leading.real(io, wt, std.Io.Dir.path.dirnamePosix(w.path) orelse "")) continue;
+        const found = try fs.statAt(io, wt, w.path) orelse continue;
+        if (found.kind == .directory) try directories.append(arena, w.path);
+    }
+    if (directories.items.len == 0) return;
+
+    var updates: std.array_hash_map.String(?TreeEntry) = .empty;
+    for (directories.items) |path| for (inputs.index.under(path)) |entry| try updates.put(arena, entry.path, null);
+    for (inputs.writes) |w| try updates.put(arena, w.path, if (w.blob) |b| .{ .mode = b.mode, .oid = b.oid } else null);
+    // the caller's rules go back to the caller as they were
+    const ignore_mark = if (options.rules.ignore) |rules| rules.mark() else null;
+    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, wt) else null;
+    defer if (ignores) |*checker| {
+        options.rules.ignore.?.* = checker.toStack();
+        options.rules.ignore.?.popTo(ignore_mark.?);
+    };
+    var way: InTheWay = .{
+        .arena = arena,
+        .io = io,
+        .wt = .of(wt),
+        .index = inputs.index,
+        .updates = &updates,
+        .takes_untracked = true,
+        .ignores = if (ignores) |*checker| checker else null,
+        .precompose = options.rules.precompose_unicode,
+        .folded = .init(arena, inputs.index, options.rules.ignore_case),
+    };
+    for (directories.items) |path| {
+        if (try way.directoryGoes(path)) continue;
+        if (options.obstructions) |out| try out.untracked.append(out.gpa, try out.gpa.dupe(u8, path));
+        return error.UntrackedWouldBeOverwritten;
+    }
+    for (directories.items) |path| for (inputs.index.under(path)) |entry| {
+        const file = try readable(entry.path, options.rules.protect);
+        if (!try leading.real(io, wt, if (file.dirname()) |parent| parent.bytes else "")) continue;
+        const found = try fs.statAt(io, wt, file.bytes) orelse continue;
+        if (found.kind != .directory) try going.add(file.bytes);
+    };
+    for (way.ignored.items) |path| try going.add(path);
 }
 
 /// What `writePaths` writes its paths with.
@@ -4336,6 +4404,8 @@ const InTheWay = struct {
     index: *const Index,
     /// Each path the update changes, `null` where it removes one.
     updates: *const std.array_hash_map.String(?TreeEntry),
+    /// Whether a path the update removes goes where the index has none of it.
+    takes_untracked: bool = false,
     /// Without rules, nothing is ignored.
     ignores: ?*ignore.Checker,
     precompose: bool,
@@ -4409,6 +4479,7 @@ const InTheWay = struct {
                 if (!w.goes(name)) return false;
                 continue;
             }
+            if (w.takes_untracked and w.goes(path)) continue;
             if (!try w.isIgnored(path, .file)) return false;
             try w.giveWay(path);
         }

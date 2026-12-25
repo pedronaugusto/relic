@@ -95,6 +95,12 @@ pub const all = [_]Difference{
         .readme = "**A switch, a merge or a fast-forward is refused where a staged file has no room beside the files it brings.**",
         .meets = stagedInTheWay,
     },
+    .{
+        .name = "a restored path does not replace a directory that holds an untracked file",
+        .why = "git deletes the directory with all it holds",
+        .readme = "**A file restored by its path never replaces a directory that holds an untracked file.**",
+        .meets = untrackedBelowRestored,
+    },
 };
 
 /// The difference `met` is, or null for one nobody chose.
@@ -223,6 +229,20 @@ fn stagedInTheWay(met: Met) bool {
             var buffer: [drawn.max_file_path]u8 = undefined;
             const file = met.state.filePath(place, .target, &buffer) orelse continue;
             if (isAboveOrBelow(entry.path, file)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether relic refused to put a file where a directory stands with a file
+/// in it that is neither tracked nor ignored, and git put it there.
+fn untrackedBelowRestored(met: Met) bool {
+    if (met.op != .restore or met.git != .done or met.relic != .refused) return false;
+    if ((met.why orelse return false) != error.UntrackedWouldBeOverwritten) return false;
+    for (met.before.files) |file| {
+        if (file.area != .tree or met.before.entryAt(file.path) != null or met.state.ignores(file.path)) continue;
+        for (met.theirs.files) |put| {
+            if (put.area == .tree and put.path.len < file.path.len and drawn.isUnder(file.path, put.path)) return true;
         }
     }
     return false;
@@ -401,6 +421,27 @@ test "a switch refused for a staged file above one it brings is meant, and for o
     met.theirs = &after;
     met.before = &beside;
     try testing.expect(!stagedInTheWay(met));
+}
+
+test "a path not restored over an untracked file below it is meant, and over a tracked or an ignored one is not" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const own: lefts.File = .{ .path = "e/f", .area = .tree, .name = "own" };
+    const before = try lefts.made(arena, &.{own}, &.{});
+    const tracked = try lefts.made(arena, &.{own}, &.{.{ .path = "e/f", .name = "own", .stage = 0, .submodule = false }});
+    const after = try lefts.made(arena, &.{.{ .path = "e", .area = .tree, .name = "theirs" }}, &.{});
+    var met = metWith(.{ .restore = .{ .place = .turning, .from_topic = true } }, &before, .done, .refused);
+    met.theirs = &after;
+    met.why = error.UntrackedWouldBeOverwritten;
+    try testing.expect(untrackedBelowRestored(met));
+    met.before = &tracked;
+    try testing.expect(!untrackedBelowRestored(met));
+    met.before = &before;
+    var state: drawn.State = .plain;
+    state.drawn[@backingInt(drawn.Place.turning)].ignored = true;
+    met.state = &state;
+    try testing.expect(!untrackedBelowRestored(met));
 }
 
 test "a difference where git lost a file is relic's keeping it only at that file or as a refusal to write over one" {
