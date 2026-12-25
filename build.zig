@@ -688,21 +688,23 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
         },
     });
-    // A project that depends on relic as a fetch gives it, and calls neither
-    // `lfs` nor `net`: `relic` alone, over the packages every project fetches.
+    // A project that depends on relic as a fetch gives it: one that calls `lfs`
+    // and `net`, whose program names relic_lfs's entry points and relic_net's
+    // network put in a `Means`; and one that calls neither, over `relic` alone
+    // and from a store with none of the packages those two ask for.
     preflight.addConsumerCheck(b, p, .{
         .package = "relic",
         .program = p.path("ci/consumer.zig"),
         .modules = &.{"relic"},
+        .functions = &.{ "lfs", "net" },
     });
-    // One that calls both: its program names relic_lfs's entry points, and
-    // relic_net's network put in a `Means`. Compiled here over the modules the
-    // functions made, as part of `check`.
+    // The same program over the modules the functions made here, as part of
+    // `check`, for every target: the check above builds for this machine.
     // A static library, not an object: an object must link cloak's assembly and
     // its Zig into one, and Zig 0.17's COFF linker cannot, so a Windows target
     // could not build it; an archive keeps them apart.
     const all_modules = b.addLibrary(.{ .linkage = .static, .name = "relic-consumer-net", .root_module = b.createModule(.{
-        .root_source_file = p.path("ci/consumer_net.zig"),
+        .root_source_file = p.path("ci/consumer.zig"),
         .target = target,
         .optimize = optimize,
     }) });
