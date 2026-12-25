@@ -498,6 +498,7 @@ fn carry(
         .programs = options.grants.programs,
         .obstructions = &left,
     });
+    const despite = try dupePaths(arena, left.despite_patterns.items);
     try db.syncBatch(io);
 
     return .{
@@ -510,7 +511,7 @@ fn carry(
         .removed = outcome_removed,
         .messages = messages,
         .renames_clean = merged.renames_clean,
-        .despite_patterns = try dupePaths(arena, left.despite_patterns.items),
+        .despite_patterns = despite,
     };
 }
 
