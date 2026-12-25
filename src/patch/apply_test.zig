@@ -317,6 +317,8 @@ test "a patch that takes files away and makes others, canceled anywhere, is appl
                 try fs.setTimestamps(io, s.copy.?.dir, name, .{ .modify_timestamp = .{ .new = at } });
             }
             try fs.setTimestamps(io, s.copy.?.dir, ".git/index", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = at.nanoseconds + 10 * std.time.ns_per_s } } });
+            // The patch puts a file in it.
+            try s.copy.?.dir.createDir(io, "empty", .default_dir);
         }
         pub fn tearDown(s: *@This()) void {
             if (s.copy) |*c| c.deinit();
@@ -335,7 +337,12 @@ test "a patch that takes files away and makes others, canceled anywhere, is appl
             const now = try snapshot(gpa, std.testing.io, &s.copy.?);
             defer gpa.free(now);
             const whole = std.mem.eql(u8, now, s.after);
-            if (!whole) try std.testing.expectEqualStrings(s.before, now);
+            if (!whole) {
+                try std.testing.expectEqualStrings(s.before, now);
+                // The directories made for a file go with it, and no other.
+                try expect.failure(error.FileNotFound, s.copy.?.dir.access(std.testing.io, "n", .{}));
+                try s.copy.?.dir.access(std.testing.io, "empty", .{});
+            }
             if (result) |_| try std.testing.expect(whole) else |_| {}
             try testing_io.cancelKept(io, result, injected);
         }
@@ -351,6 +358,8 @@ test "a patch that takes files away and makes others, canceled anywhere, is appl
         fn change(q: *Pair, i: Io) anyerror!void {
             try q.git.exec(i, &.{ "rm", "-q", "-r", "d1", "d2", "e" });
             try q.git.writeFile(i, "e/f", "two\n");
+            try q.git.writeFile(i, "empty/g", "two\n");
+            try q.git.writeFile(i, "n/deep/h", "two\n");
         }
     }.change);
     defer gpa.free(patch);

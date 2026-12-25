@@ -1261,6 +1261,56 @@ test "a stash's new file takes the place of a directory of empty directories, as
     }
 }
 
+test "a stash whose files are its base's leaves AUTO_MERGE and the resolutions the index remembers as they are, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for (try Format.all(gpa, io)) |format| {
+        var twin = try Twin.create(gpa, io, format);
+        defer twin.destroy(gpa);
+        try twin.write(io, "a.txt", "base\n");
+        try twin.write(io, "b.txt", "base\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+        // Staged, and gone from the file again.
+        try twin.write(io, "b.txt", "staged\n");
+        try twin.both(io, &.{ "add", "b.txt" });
+        try twin.write(io, "b.txt", "base\n");
+        try twin.both(io, &.{ "stash", "push", "-q" });
+
+        // Nothing named by `AUTO_MERGE`, and then what a merge named.
+        for ([_]bool{ false, true }) |merging| {
+            errdefer std.debug.print("in a merge: {}\n", .{merging});
+            if (merging) {
+                try twin.both(io, &.{ "checkout", "-q", "-b", "side" });
+                try twin.write(io, "a.txt", "side\n");
+                try twin.both(io, &.{ "commit", "-q", "-am", "side" });
+                try twin.both(io, &.{ "checkout", "-q", "-" });
+                try twin.write(io, "a.txt", "ours\n");
+                try twin.both(io, &.{ "commit", "-q", "-am", "ours" });
+                for ([_]*testgit.Repo{ &twin.git, &twin.relic }) |r| {
+                    var stopped = try r.capture(io, &.{ "merge", "-q", "side" });
+                    defer stopped.deinit(gpa);
+                    try testing.expect(stopped.code != 0);
+                }
+                try twin.write(io, "a.txt", "resolved\n");
+                try twin.both(io, &.{ "add", "a.txt" });
+            }
+            try twin.git.exec(io, &.{ "stash", "apply", "-q" });
+            var repo = try twin.open(gpa, io);
+            defer repo.deinit(io);
+            var applied = try stash.apply(io, &repo, 0, .{ .grants = .none });
+            defer applied.deinit();
+            try testing.expect(applied.isClean());
+            try twin.expectSame(io, &.{ "for-each-ref", "--include-root-refs", "--format=%(refname) %(objectname)", "AUTO_MERGE" });
+            const undo = try twin.relic.run(io, &.{ "ls-files", "--resolve-undo" });
+            defer gpa.free(undo);
+            try expect.equal(merging, undo.len != 0);
+            try twin.expectSame(io, &.{ "ls-files", "--resolve-undo" });
+            try twin.expectSameState(io, &.{ "a.txt", "b.txt" });
+        }
+    }
+}
+
 test "an autostash a merge setting git dies on stops goes on the list, as git's does" {
     const gpa = testing.allocator;
     const io = testing.io;

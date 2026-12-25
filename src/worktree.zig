@@ -80,6 +80,7 @@ pub const engine = struct {
     pub const missingOrDiffers = @import("checkout/checkout.zig").missingOrDiffers;
     pub const Conversion = @import("checkout/checkout.zig").Conversion;
     pub const streamsIn = @import("checkout/checkout.zig").streamsIn;
+    pub const namedInPieces = @import("checkout/checkout.zig").namedInPieces;
     pub const hashFile = @import("checkout/checkout.zig").hashFile;
     pub const writeFileInto = @import("checkout/checkout.zig").writeFileInto;
     pub const streamedPackOptions = @import("checkout/checkout.zig").streamedPackOptions;

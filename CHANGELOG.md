@@ -180,6 +180,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.rev_parse.resolveMergeBase`: what `resolve` gives, or the merge base `<a>...<b>` names, as `git branch`, `git switch` and `git rebase --onto` read a revision.
 - `diff.Change.isDirectory`, and `diff.FilePair.binary_bytes`: whether a side's bytes are binary, converted by a `textconv` or not.
 - `worktree.convert.Session.fetchAhead`: have native LFS fetch at once what the files about to be written need.
+- `worktree.engine.namedInPieces`: whether `hashFile` gives the name a working-tree file is stored under, because nothing converts it.
+- `worktree.engine.WriteBytesOptions.progress`, a `worktree.engine.WriteBytesOptions.Progress`: what `writeBytes` has put in the working tree, for a caller that takes back what a failed write left.
 - `relic_lfs.api.lockRef`: the ref git-lfs names in a lock request.
 - `relic_lfs.api.Client.say`: a client's message written by a format, as much of it as there is room for.
 - `process.program.Fed`: a program fed as its input is made, its output written to the caller's writers meanwhile, for input too long to hold.
@@ -223,6 +225,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A transaction over loose refs holds a few files open however many refs it changes, as git's does. It held two for each, so a push, an atomic fetch or a deletion of some hundred refs failed with `ProcessFdQuotaExceeded`.
 - A ref's new value is synced before any ref of its transaction moves, as git syncs it. A sync that failed left the refs before it moved.
 - `AUTO_MERGE` is removed where git removes it, with or without hooks: by a merge with nothing to do, the skip, abort and continue of a rebase or an `am`, and the checkouts of a bisect and of a submodule update.
+- `commit.stash.apply`, `pop`, `applyEntry` and a returning autostash leave `AUTO_MERGE` and the index's resolve-undo record alone where the stash changed no file, as git does, which then has nothing to merge.
 - `odb.Odb.verify` checks each copy of a loose object, where an alternate's was passed over when another source held the object too.
 - A `core.fsmonitorHookVersion` other than 1 and 2 is passed over, and version 2 and then 1 asked, as git does.
 - `worktree.linked.remove` takes a worktree away where a file stands in place of a directory above it, as `git worktree remove` does; it was `error.CorruptWorktree`. One where only a link that leads nowhere is left is refused, as git refuses it.
@@ -384,6 +387,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.notes.prune` keeps the notes on objects another process packed since the repository was opened, and in a partial clone those on what its promisor remote has, as `git notes prune` does. It dropped both.
 - `commit.notes.merge` follows a tag to the commit it names, and a side that names a tree or a blob is `error.NotACommit`, as git refuses it; the notes ref was moved to it. No notes commit is made on top of a tag, which git refuses too.
 - `commit.stash.push`, `create` and every autostash read a file under relic's own LFS in pieces, as `git add` does: it was held whole, and one past 2 GiB was `error.StreamTooLong`. So do `worktree.engine.differsFromIndex`, which took such a file for changed, and the update of a sparse checkout.
+- A working-tree file that nothing converts is read in pieces to be named, whatever its size and `core.bigFileThreshold`: by `worktree.engine.status`, `worktree.engine.differsFromIndex`, `commit.stash`, the update of a sparse checkout, and `repo.Repository.LockedIndex.commit`, which reads a file as new as the index. So is a Git LFS file where the operation has no LFS filter.
 - `diff.blame.file` goes on through a file whose path does not lead to it, an entry named `a/b` beside a directory `a`, where it panicked.
 - `fast.importer.import` takes a stream that deletes a note and adds it again in one commit; it panicked.
 - `fast.importer.import`: an `ls` of a changed tree that is canceled, or cannot be written, no longer frees a tree it holds twice.
@@ -393,6 +397,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `patch.apply.apply` with the index as a target, or with `intent_to_add`, refuses a file whose name is a directory of the index, or that goes below one of its files, as `git apply` does, and before a file is written. The index was left with both, and no tree could be made from it.
 - `worktree.engine.writeEntry` reads the `.gitattributes` of the directories above the file it writes. `patch.apply.apply` with the index as a target put a file missing from the working tree back without its directory's encoding or line endings, and then refused the patch for it.
 - `patch.apply.apply`: a cancel that comes once every file is written leaves the patch applied, its index written and no `.relic-` file behind.
+- `patch.apply.apply`: a cancel or an error while a file is written takes back what was made of that file too, and the directories made for it, and leaves a directory that was there. An old file whose place it took comes back.
 - `commit.rebase.start` and `commit.rebase.proceed`: a `fixup` or `squash` that ends its chain and is dropped as empty no longer gives its chain's message to the next chain's commit.
 - `commit.rebase.abort` gives up a rebase whatever strategy and options its commits were replayed with, `git rebase -s ours` among them; it was `error.UnsupportedStrategy`, with rerere's record already cleared.
 - `commit.rebase.proceed` and `commit.rebase.skip` refuse a sheet with an `exec` line and no programs granted before anything moves, as `commit.rebase.start` does. They worked down to the line and took it off the sheet, so the next `proceed` passed over it.
