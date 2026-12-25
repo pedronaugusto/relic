@@ -1027,6 +1027,45 @@ test "with the index a file past a symbolic link does not match its entry, and w
     }
 }
 
+test "a file created or renamed onto a path in conflict takes its place and the index remembers its sides, and the old file of a patch in conflict is refused, as in git's apply" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var p = try Pair.init(gpa, io);
+    defer p.deinit();
+    try setupBase(&p, io);
+    const create = comptime creation("n.txt");
+    const rename = "diff --git a/b.txt b/n.txt\nsimilarity index 100%\nrename from b.txt\nrename to n.txt\n";
+    const Case = struct { conflict: []const u8 = "n.txt", patch: []const u8 = create, args: []const []const u8, options: apply_mod.Options, remembered: bool = true };
+    const cases = [_]Case{
+        .{ .args = &.{"--index"}, .options = .{ .target = .index, .grants = .none } },
+        .{ .args = &.{"--cached"}, .options = .{ .target = .cached, .grants = .none } },
+        .{ .args = &.{ "--index", "--3way" }, .options = .{ .target = .index, .three_way = true, .grants = .none } },
+        .{ .args = &.{"-N"}, .options = .{ .intent_to_add = true, .grants = .none } },
+        .{ .patch = rename, .args = &.{"--index"}, .options = .{ .target = .index, .grants = .none } },
+        .{ .patch = rename, .args = &.{"--cached"}, .options = .{ .target = .cached, .grants = .none } },
+        .{ .conflict = "b.txt", .patch = rename, .args = &.{"--index"}, .options = .{ .target = .index, .grants = .none }, .remembered = false },
+        .{ .conflict = "b.txt", .patch = change_b, .args = &.{"--cached"}, .options = .{ .target = .cached, .grants = .none }, .remembered = false },
+    };
+    for (cases, 0..) |case, n| {
+        errdefer std.debug.print("conflict case {d}\n", .{n});
+        try reset(&p, io);
+        for ([_]*testgit.Repo{ &p.git, &p.ours }) |repo| {
+            const blob = try repo.line(io, &.{ "rev-parse", "HEAD:a.txt" });
+            defer gpa.free(blob);
+            const entries = try gpa.print("0 {0s}\t{1s}\n100644 {0s} 1\t{1s}\n100644 {0s} 2\t{1s}\n100644 {0s} 3\t{1s}\n", .{ blob, case.conflict });
+            defer gpa.free(entries);
+            gpa.free(try repo.runInput(io, &.{ "update-index", "--index-info" }, entries));
+        }
+        try compare(&p, io, case.patch, case.args, case.options);
+        const theirs = try p.git.run(io, &.{ "ls-files", "--resolve-undo" });
+        defer gpa.free(theirs);
+        const ours = try p.ours.run(io, &.{ "ls-files", "--resolve-undo" });
+        defer gpa.free(ours);
+        try expect.equal(case.remembered, theirs.len != 0);
+        try std.testing.expectEqualStrings(theirs, ours);
+    }
+}
+
 test "intent to add says nothing with the index as a target, as in git's apply" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

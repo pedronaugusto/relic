@@ -2217,6 +2217,8 @@ fn addIndexFile(st: *State, path: []const u8, mode: Mode, buf: []const u8, stat:
         if (!st.cached) st.rules.fillStat(&e, stat);
         e.oid = try writeBlob(st, buf);
     }
+    // The stages of a conflict it replaces are remembered, as git does.
+    _ = try ix.resolveStages(path);
     _ = ix.remove(path);
     try ix.add(e);
 }
@@ -2226,6 +2228,7 @@ fn addConflictedStages(st: *State, entry: *Entry) Error!void {
     const ix = st.index.?;
     const name = entry.p.new_name.?;
     const mode = if (entry.p.new_mode != 0) entry.p.new_mode else patchparse.mode_file;
+    _ = try ix.resolveStages(name);
     _ = ix.remove(name);
     for (entry.threeway_stage, 0..) |maybe, i| {
         const oid = maybe orelse continue;

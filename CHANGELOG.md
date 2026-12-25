@@ -290,6 +290,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.Store.list` holds a ref another process packs while it lists: the loose refs are read before `packed-refs`, as git reads them, where a ref between the two was missing and `maintenance.prune` could take its objects.
 - A loose ref whose last component is `@`, such as `refs/tags/@`, is listed like any other, where it counted as broken and stopped every prune, repack and gc.
 - `worktree.remove.remove`, `worktree.move.move` onto a path in conflict, `worktree.engine.resetIndex` and a path `worktree.engine.writePaths` removes keep the three sides of a conflict in the index's resolve-undo record, as git does: `git checkout --merge` puts them back, and no `gc` drops them. They were forgotten.
+- `patch.apply.apply` keeps the three sides of a conflict in the index's resolve-undo record where it puts a file in the path's place, as git does.
 - `worktree.engine.writePaths`, `worktree.move.move` and `index.Index.rename` leave the stages of a conflict above or below the path they put into the index, as git does. They took them out.
 - `refs.Store.expireLog` with `update_ref` leaves the ref as it is when the newest entry kept records its deletion, as git does; it wrote the all-zero name into it.
 - `refs.Transaction.EditOptions.message` reaches the logs of an edit that goes through a symbolic ref, which had the words of the whole transaction.
