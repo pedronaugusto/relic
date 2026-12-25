@@ -549,7 +549,7 @@ test "with no daemon listening every file is looked at and builtin:fake is kept"
     try std.testing.expectEqualStrings("builtin:fake", token);
 }
 
-test "a daemon's socket whose path is too long for an address is no daemon: every file is looked at" {
+test "with a socket path no daemon can listen on, of any length, every file is looked at" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
