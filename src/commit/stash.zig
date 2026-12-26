@@ -70,6 +70,8 @@ const losses = @import("../worktree/losses.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
+const FoldedNames = @import("../index/folded_names.zig").FoldedNames;
+const sparse = @import("../patterns.zig").sparse;
 const Index = index_mod.Index;
 
 /// The ref every stash hangs from.
@@ -823,8 +825,9 @@ fn refuseUnwatched(ctx: *Ctx, staged: *const losses.Updates, refusal: ?*Refusal)
 /// take. git's stash loses it.
 fn refuseUnstashed(ctx: *Ctx, displaced: []const []const u8, untracked: []const []const u8, refusal: ?*Refusal) Error!void {
     if (displaced.len == 0) return;
-    var held: std.StringHashMapUnmanaged(void) = .empty;
-    for (untracked) |path| try held.put(ctx.arena, path, {});
+    const fold = ctx.repo.settings().ignore_case;
+    var held: Held = .{ .tracked = .init(ctx.arena, &ctx.locked.index, fold), .untracked = .init(ctx.arena, fold) };
+    for (untracked) |path| try held.untracked.put(path);
     for (displaced) |path| {
         const lost = (try unheld(ctx, &held, path)) orelse continue;
         if (refusal) |r| r.set(lost);
@@ -832,11 +835,48 @@ fn refuseUnstashed(ctx: *Ctx, displaced: []const []const u8, untracked: []const 
     }
 }
 
-/// The first file at `path` or under it that is neither tracked nor in
-/// `held`, or `null`.
-fn unheld(ctx: *Ctx, held: *const std.StringHashMapUnmanaged(void), path: []const u8) Error!?[]const u8 {
+/// What a stash holds of the files on the disk, by their names.
+const Held = struct {
+    /// The index's names.
+    tracked: FoldedNames,
+    /// The untracked files it takes.
+    untracked: Names,
+
+    const Names = struct {
+        arena: Allocator,
+        names: std.HashMapUnmanaged([]const u8, []const u8, Context, std.hash_map.default_max_load_percentage) = .empty,
+        context: Context,
+
+        const Context = sparse.Cone.DirContext;
+
+        fn init(arena: Allocator, fold: bool) Names {
+            return .{ .arena = arena, .context = .{ .fold = fold } };
+        }
+
+        fn put(u: *Names, path: []const u8) Allocator.Error!void {
+            try u.names.putContext(u.arena, path, path, u.context);
+        }
+    };
+
+    /// Whether the file at `path` is one of them. Under
+    /// `core.ignoreCase` it may be asked for in another case than the disk
+    /// has it, and is the one so named where that is the same file.
+    fn has(h: *Held, ctx: *Ctx, path: []const u8) Error!bool {
+        if (ctx.stage0(path) != null) return true;
+        const names = [_]?[]const u8{ h.untracked.names.getContext(path, h.untracked.context), (try h.tracked.find(path)).entry };
+        for (names) |named| {
+            const name = named orelse continue;
+            if (std.mem.eql(u8, name, path)) return true;
+            if (try fs.sameFile(ctx.io, ctx.wt.get(), name, ctx.wt.get(), path)) return true;
+        }
+        return false;
+    }
+};
+
+/// The first file at `path` or under it that is not in `held`, or `null`.
+fn unheld(ctx: *Ctx, held: *Held, path: []const u8) Error!?[]const u8 {
     const found = (try fs.statAt(ctx.io, ctx.wt.get(), path)) orelse return null;
-    if (found.kind != .directory) return if (ctx.stage0(path) != null or held.contains(path)) null else path;
+    if (found.kind != .directory) return if (try held.has(ctx, path)) null else path;
     var dir = try ctx.wt.get().openDir(ctx.io, path, .{ .iterate = true });
     defer dir.close(ctx.io);
     var it: fs.Names = .init(dir, ctx.repo.settings().precompose_unicode);
