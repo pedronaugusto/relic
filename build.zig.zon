@@ -1,6 +1,6 @@
 .{
     .name = .relic,
-    .version = "0.31.2",
+    .version = "0.32.0",
     .dependencies = .{
         .aegis = .{
             .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.6.0#4316d55f13214f2c2ede08677e947c0dd57b1993",
