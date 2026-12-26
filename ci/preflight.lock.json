@@ -11,23 +11,31 @@
     }
   },
   "measured": {
+    "setup_seconds": 164,
     "legs_seconds": {
-      "ReleaseSafe": 234,
-      "ReleaseFast": 216,
-      "hardened": 381,
-      "coverage": 336
+      "ReleaseSafe": 308,
+      "ReleaseFast": 235,
+      "hardened": 468,
+      "coverage": 262
+    },
+    "steps_seconds": {
+      "documented snippets": 1,
+      "lint-types": 112,
+      "link aarch64-linux-gnu": 441,
+      "source checks": 74,
+      "link x86_64-linux-musl": 528
     },
     "options_seconds": {
-      "large-objects=true": 389,
-      "large-objects=false": 436,
-      "long-comparison=true": null,
-      "long-comparison=false": null,
-      "ref-formats=files": 433,
-      "ref-formats=reftable": 389,
-      "ref-formats=both": 48,
-      "suite=whole": 47,
-      "suite=quick": null,
-      "suite=arch": null
+      "large-objects=true": 57,
+      "large-objects=false": 57,
+      "long-comparison=true": 58,
+      "long-comparison=false": 58,
+      "ref-formats=files": 45,
+      "ref-formats=reftable": 44,
+      "ref-formats=both": 2,
+      "suite=whole": 2,
+      "suite=quick": 32,
+      "suite=arch": 12
     }
   }
 }
