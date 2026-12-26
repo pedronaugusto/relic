@@ -3,6 +3,7 @@
 //! has, against git's, on a disk that folds case and on one that does not.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testgit = @import("git.zig");
 const object = @import("../object/object.zig");
 const Repository = @import("../repo/repo.zig").Repository;
@@ -230,6 +231,9 @@ fn onPurpose(layout: Layout, op: Op, folds: bool, ended: ?anyerror) bool {
     // git's switch drops a staged file that stands where a directory of the
     // other branch goes, and relic refuses.
     if (folds and is(op.git[0], "checkout") and is(layout.name, "a file for a directory, staged")) return if (ended) |err| err == error.UntrackedWouldBeOverwritten else false;
+    // git for Windows says it applied a patch that makes a file below
+    // another file, and writes nothing; elsewhere git refuses it, as relic does.
+    if (builtin.os.tag == .windows and is(op.git[0], "apply") and op.git.len == 2 and std.mem.startsWith(u8, layout.name, "a file for a directory")) return if (ended) |err| err == error.PatchDoesNotApply else false;
     return false;
 }
 
