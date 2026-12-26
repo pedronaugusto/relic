@@ -936,6 +936,7 @@ retrying.
 - **No editor for a note.** Refused by name.
 - **A merge or a fast-forward never replaces a populated submodule by a file.** It is refused as `UntrackedWouldBeOverwritten`, as a checkout refuses it, where git deletes the submodule's directory, uncommitted work included.
 - **`apply` with the index compares content where a stat differs.** git says "does not match index" until the index is refreshed; this reads the file and agrees when its content does. A tracked file past a symbolic link never matches.
+- **`apply` refuses a new file below another file on Windows too.** A patch that makes `a/b` where `a` is a file is `PatchDoesNotApply`; git for Windows ends well there and writes nothing, and on other systems git refuses it as well.
 - **`apply --3way` never replaces a file it did not read.** A rename or a copy onto an untracked file, or a tracked one with changes of its own, is refused as it is without `--3way`, where git replaces the file. With `--cached`, a file missing from the working tree stays missing, where git writes it back.
 - **An add takes both of two new files whose names differ in case alone,** under `core.ignoreCase` on a disk that keeps them apart. git refuses the whole add (`will not add file alias`).
 - **An add of a directory typed in another case than the disk's takes what the disk opens by that name,** on a disk that folds case. `git add src` where the disk has `Src` adds nothing and says nothing.
