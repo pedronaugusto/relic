@@ -443,14 +443,25 @@ fn updateAbortSafety(gpa: Allocator, io: Io, repo: *Repository) Error!void {
     if (!try state_file.exists(io, repo.gitDirectory(), seq_dir)) return;
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
+    try writeAbortSafety(io, repo, head.oid);
+}
+
+/// `updateAbortSafety` where `HEAD` was just moved to `at`: in one with the
+/// move, so that no cancel comes between the two and an abort then takes the
+/// move for another's.
+fn followHead(io: Io, repo: *Repository, at: Oid) Error!void {
+    if (try state_file.exists(io, repo.gitDirectory(), seq_dir)) try writeAbortSafety(io, repo, at);
+}
+
+fn writeAbortSafety(io: Io, repo: *Repository, at: ?Oid) Error!void {
     var buf: [hash.max_hex_len + 1]u8 = undefined;
     var hex: [hash.max_hex_len]u8 = undefined;
-    const text = std.mem.print(&buf, "{s}\n", .{if (head.oid) |oid| oid.hex(&hex) else ""}) catch aegis.assert.never("a hex name is at most max_hex_len digits, which the buffer holds with its newline");
+    const text = std.mem.print(&buf, "{s}\n", .{if (at) |oid| oid.hex(&hex) else ""}) catch aegis.assert.never("a hex name is at most max_hex_len digits, which the buffer holds with its newline");
     try state_file.write(io, repo.gitDirectory(), safety_path, text);
 }
 
 fn removeSequencerState(io: Io, repo: *Repository) Error!void {
-    try repo.gitDirectory().deleteTree(io, seq_dir);
+    try under_way.removeState(io, repo, seq_dir);
 }
 
 //=========================================================================
@@ -638,8 +649,8 @@ fn pickForward(r: *Replay, locked_index: *Repository.LockedIndex, to: Forward) E
         defer _ = io.swapCancelProtection(protection);
         try locked_index.commit(io);
         try head_mod.advance(io, repo, to.head, to.oid, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+        try followHead(io, repo, to.oid);
     }
-    try updateAbortSafety(gpa, io, repo);
     try r.made.append(r.arena, to.oid);
     return .committed;
 }
@@ -738,12 +749,18 @@ fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid,
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try arena.print("{s}: {s}", .{ r.action.name(), firstLine(cleaned) });
-    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+    {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+        try followHead(io, repo, made);
+    }
     try commit_hooks.postCommit(arena, io, null);
     // git removes it after a revert too, where it never was.
     try repo.refStore().root().delete(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
     try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
-    try updateAbortSafety(gpa, io, repo);
+    // A `post-commit` hook may have moved `HEAD` itself.
+    if (r.options.grants.hooks != null) try updateAbortSafety(gpa, io, repo);
     try r.made.append(arena, made);
     return .committed;
 }
@@ -827,12 +844,23 @@ fn start(gpa: Allocator, io: Io, repo: *Repository, action: Action, commits: []c
         error.PathAlreadyExists => return error.SequencerInProgress,
         else => |e| return e,
     };
+    errdefer dropUnbegun(io, repo);
     var hex: [hash.max_hex_len]u8 = undefined;
     const head_text = if (head.oid) |oid| try arena.print("{s}\n", .{oid.hex(&hex)}) else "\n";
     try state_file.write(io, repo.gitDirectory(), head_path, head_text);
     try writeOpts(gpa, io, repo, action, options);
     try updateAbortSafety(gpa, io, repo);
     return runSequence(&r, &arena_instance, items.items);
+}
+
+/// Take away the directory of a sequence an error stopped before its sheet
+/// was written: it is no sequence to go on with or to abort, and it would
+/// refuse the next one. The error that stopped it is the one to tell.
+fn dropUnbegun(io: Io, repo: *Repository) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    if (state_file.exists(io, repo.gitDirectory(), todo_path) catch true) return;
+    removeSequencerState(io, repo) catch |err| std.log.warn("could not remove '{s}': {t}", .{ seq_dir, err });
 }
 
 /// Work through `items`, writing what is left to `todo` before each one, as
@@ -880,22 +908,26 @@ const Sheet = struct {
     fn of(r: *Replay, items: []const todo.Item) Error!Sheet {
         const Short = struct {
             replay: *Replay,
+            out_of_memory: *bool,
 
             pub fn shorten(s: @This(), oid: Oid, buf: *[hash.max_hex_len]u8) []const u8 {
                 // The full name where no short one is found, which reads back
                 // as well; a cancel is put back for the write that follows.
                 return abbrev.unique(s.replay.io, s.replay.repo.objectDatabase(), oid, s.replay.abbrev_len, buf) catch |err| {
                     if (err == error.Canceled) s.replay.io.recancel();
+                    if (err == error.OutOfMemory) s.out_of_memory.* = true;
                     return oid.hex(buf);
                 };
             }
         };
         const starts = try r.arena.alloc(usize, items.len);
         var out: std.Io.Writer.Allocating = .init(r.arena);
+        var out_of_memory = false;
         for (items, starts) |item, *at| {
             at.* = out.written().len;
-            todo.formatItem(&out.writer, item, .{}, Short{ .replay = r }) catch return error.OutOfMemory;
+            todo.formatItem(&out.writer, item, .{}, Short{ .replay = r, .out_of_memory = &out_of_memory }) catch return error.OutOfMemory;
         }
+        if (out_of_memory) return error.OutOfMemory;
         return .{ .bytes = out.written(), .starts = starts };
     }
 
@@ -1051,11 +1083,7 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
         return finishOutcome(&r, &arena_instance, .committed, null);
     }
     const list = try readTodo(&r);
-    if ((try repo.refStore().root().exists(repo.allocator(), io, .cherry_pick_head)) or
-        (try repo.refStore().root().exists(repo.allocator(), io, .revert_head)))
-    {
-        _ = try commitStaged(&r);
-    }
+    if (try under_way.isPicking(io, repo)) _ = try commitStaged(&r);
     try requireIndexIsHead(&r);
     // The first line is the pick that stopped, done now one way or another.
     var rest: std.ArrayList(todo.Item) = .empty;
@@ -1119,8 +1147,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
 pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: ResetOptions) Self.Error!void {
     try initConfig(repo);
     const text = (try state_file.read(gpa, io, repo.gitDirectory(), head_path)) orelse {
-        if (!(try repo.refStore().root().exists(repo.allocator(), io, .cherry_pick_head)) and
-            !(try repo.refStore().root().exists(repo.allocator(), io, .revert_head))) return error.NoSequencerInProgress;
+        if (!try under_way.isPicking(io, repo)) return error.NoSequencerInProgress;
         return resetMerge(gpa, io, repo, try currentHead(gpa, io, repo), options);
     };
     defer gpa.free(text);

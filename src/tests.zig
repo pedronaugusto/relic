@@ -218,6 +218,7 @@ test {
         _ = @import("testing/big_files.zig");
         _ = @import("testing/canceled_scans.zig");
         _ = @import("testing/every_cancel.zig");
+        _ = @import("testing/interrupted.zig");
         _ = @import("testing/compare.zig");
         _ = @import("testing/compare/state.zig");
         _ = @import("testing/compare/kept.zig");

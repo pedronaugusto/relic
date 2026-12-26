@@ -2096,6 +2096,28 @@ pub const Index = struct {
         // streaming hash would save.
         var body: Io.Writer.Allocating = .init(index.gpa);
         defer body.deinit();
+        index.fillBody(&body, version, options, spec) catch |err| switch (err) {
+            // Every writer it writes to is one in memory.
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
+
+        try w.writeAll(body.written());
+        if (options.skip_hash) {
+            const zeros: [hash.max_raw_len]u8 = @splat(0);
+            try w.writeAll(zeros[0..raw_len]);
+        } else {
+            var hasher: hash.Hasher = .init(index.kind);
+            hasher.update(body.written());
+            const checksum = hasher.final();
+            try w.writeAll(checksum.raw());
+        }
+        try w.flush();
+    }
+
+    /// The header, the entries and the extensions, all but the trailer.
+    fn fillBody(index: *Index, body: *Io.Writer.Allocating, version: u32, options: WriteOptions, spec: Body) WriteToError!void {
+        const entries = spec.entries;
         const out = &body.writer;
 
         var header: [12]u8 = undefined;
@@ -2150,18 +2172,6 @@ pub const Index = struct {
         const extensions_at: u32 = @intCast(body.written().len);
 
         try index.writeExtensions(out, table.items, extensions_at, options, spec);
-
-        try w.writeAll(body.written());
-        if (options.skip_hash) {
-            const zeros: [hash.max_raw_len]u8 = @splat(0);
-            try w.writeAll(zeros[0..raw_len]);
-        } else {
-            var hasher: hash.Hasher = .init(index.kind);
-            hasher.update(body.written());
-            const checksum = hasher.final();
-            try w.writeAll(checksum.raw());
-        }
-        try w.flush();
     }
 
     /// One entry as `writeTo` lays it down at `version`: the fixed part,

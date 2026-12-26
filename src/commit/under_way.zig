@@ -25,6 +25,21 @@ pub const sequence_dir = "sequencer";
 /// The sequence's instructions, from the one it stopped at on.
 pub const sequence_todo = sequence_dir ++ "/todo";
 
+/// Whether a pick or a revert waits to be concluded: `CHERRY_PICK_HEAD` or
+/// `REVERT_HEAD` is there. One that cannot be read is not, as in git; no
+/// memory to read it with is an error, and says nothing of it.
+pub fn isPicking(io: Io, repo: *Repository) error{ OutOfMemory, Canceled }!bool {
+    const root = repo.refStore().root();
+    inline for (.{ .cherry_pick_head, .revert_head }) |ref| {
+        const found = root.read(repo.allocator(), io, ref) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => null,
+        };
+        if (found != null) return true;
+    }
+    return false;
+}
+
 /// Remove `CHERRY_PICK_HEAD`, `REVERT_HEAD` and `AUTO_MERGE`. `runner`'s
 /// `reference-transaction` hook is told of the first two when they are
 /// there, and of `AUTO_MERGE` always, as git tells it.
@@ -39,10 +54,18 @@ pub fn endPick(io: Io, repo: *Repository, runner: ?*hooks.Runner) ErrorNamespace
 /// `sequencer_post_commit_cleanup`. A sequence with more to do stays, for
 /// its `--continue` to go on with.
 pub fn endLastPick(io: Io, repo: *Repository, runner: ?*hooks.Runner) ErrorNamespace.Error!void {
-    const root = repo.refStore().root();
-    const picking = try root.exists(repo.allocator(), io, .cherry_pick_head) or try root.exists(repo.allocator(), io, .revert_head);
+    const picking = try isPicking(io, repo);
     try endPick(io, repo, runner);
-    if (picking and try atLast(io, repo)) try repo.gitDirectory().deleteTree(io, sequence_dir);
+    if (picking and try atLast(io, repo)) try removeState(io, repo, sequence_dir);
+}
+
+/// Remove `sub_path` of the git directory, where the state of an operation
+/// that is over was kept. A cancel waits until all of it is gone: half of it
+/// is an operation nothing can go on with or abort.
+pub fn removeState(io: Io, repo: *Repository, sub_path: []const u8) Io.Dir.DeleteTreeError!void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    try repo.gitDirectory().deleteTree(io, sub_path);
 }
 
 /// Whether the sequence has one instruction left, the one it stopped at:

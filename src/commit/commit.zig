@@ -48,6 +48,7 @@ const worktree = @import("../checkout/checkout.zig");
 const index_mod = @import("../index/index.zig");
 const hooks = @import("../hooks.zig");
 const fs = @import("../fs/fs.zig");
+const under_way = @import("under_way.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -156,9 +157,7 @@ pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Sel
     if (repo.workDirectory() == null) return error.BareRepository;
     // Through the ref store: a reftable repository keeps the pick's and
     // the revert's refs in its tables, where no file says they are there.
-    if ((try repo.refStore().special().exists(io, .merge_head)) or
-        (try repo.refStore().root().exists(gpa, io, .cherry_pick_head)) or
-        (try repo.refStore().root().exists(gpa, io, .revert_head))) return error.OperationInProgress;
+    if ((try repo.refStore().special().exists(io, .merge_head)) or try under_way.isPicking(io, repo)) return error.OperationInProgress;
     const cleanup = options.cleanup orelse try message.commitCleanup(repo.configuration());
 
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);

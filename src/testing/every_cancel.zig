@@ -59,7 +59,7 @@ const who: object.Signature = .{ .name = "Sweep", .email = "sweep@example.com", 
 /// Every file of the copy at one time, the index after it, so its stat, the
 /// racy checks and the configuration's freshness answer the same in every
 /// run, whenever in the second it is made.
-fn settle(io: Io, git: *testgit.Repo) !void {
+pub fn settle(io: Io, git: *testgit.Repo) !void {
     const at: Io.Timestamp = .{ .nanoseconds = @as(i96, testgit.fixture_date) * std.time.ns_per_s };
     var walker = try git.dir.walk(testing.allocator);
     defer walker.deinit();

@@ -466,10 +466,13 @@ pub fn inProgress(io: Io, repo: *Repository) Io.Cancelable!bool {
 
 /// Merge `target` into the current branch.
 ///
-/// An error met before the merge is in the index leaves none in progress. One
-/// met while committing a clean merge -- a hook that rejects it, an empty
-/// message, a signing that fails -- leaves it to be concluded or aborted, as
-/// git does: `inProgress` says which, and an autostash waits with it.
+/// An error met before the merge is in the index leaves none in progress, and
+/// `HEAD` and the index as they were. One that stops the checkout in the
+/// middle leaves the files it had changed, which git's puts back: a hard
+/// reset does. One met while committing a clean merge -- a hook that
+/// rejects it, an empty message, a signing that fails -- leaves it to be
+/// concluded or aborted, as git does: `inProgress` says which, and an
+/// autostash waits with it.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, target: Target, options: Options) Self.Error!Outcome {
     return startHeads(gpa, io, repo, &.{target}, options);
 }
@@ -706,8 +709,7 @@ pub fn startHeads(gpa: Allocator, io: Io, repo: *Repository, targets: []const Ta
 
     if (targets.len == 0) return error.NoMergeTarget;
     if ((try inProgress(io, repo))) return error.MergeInProgress;
-    if ((try repo.refStore().root().exists(repo.allocator(), io, .cherry_pick_head)) or
-        (try repo.refStore().root().exists(repo.allocator(), io, .revert_head))) return error.SequencerInProgress;
+    if (try under_way.isPicking(io, repo)) return error.SequencerInProgress;
     // `git merge` reads `fmt_merge_msg_config`'s settings at its start too,
     // and the diff's (`git_diff_ui_config`): every `diff.renames` and
     // `diff.renameLimit` value, where the merge itself reads the last.

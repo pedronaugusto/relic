@@ -59,6 +59,7 @@ const index_mod = @import("../index/index.zig");
 const merging = @import("../commit/merging.zig");
 const stash = @import("../commit/stash.zig");
 const sequencer = @import("../commit/sequencer.zig");
+const under_way = @import("../commit/under_way.zig");
 const patch_id = @import("../diff/patch_id.zig");
 const rev_walk = @import("../walk/walk.zig");
 const diff = @import("../diff/diff.zig");
@@ -442,6 +443,8 @@ const Run = struct {
     /// How trailers are read, for `--signoff`.
     trailers: trailer.Settings,
     abbrev_len: usize,
+    /// Set by `shorten` when it had no memory to look a short name up.
+    out_of_memory: bool = false,
     allow_ff: bool,
     empty: Empty,
     /// `rebase_merges`, or `rebase.rebaseMerges`, which is read and
@@ -536,6 +539,7 @@ const Run = struct {
     pub fn shorten(r: *Run, oid: Oid, buf: *[hash.max_hex_len]u8) []const u8 {
         return abbrev.unique(r.io, r.repo.objectDatabase(), oid, r.abbrev_len, buf) catch |err| {
             if (err == error.Canceled) r.io.recancel();
+            if (err == error.OutOfMemory) r.out_of_memory = true;
             return oid.hex(buf);
         };
     }
@@ -1350,6 +1354,7 @@ fn sheetText(r: *Run, gpa: Allocator, items: []const todo.Item, upstream: Oid, o
     errdefer out.deinit();
     const options: todo.FormatOptions = .{ .abbreviate_commands = try r.repo.configuration().getBool("rebase.abbreviatecommands", false) };
     (if (short) todo.format(&out.writer, items, options, r) else todo.format(&out.writer, items, options, todo.full_names)) catch return error.OutOfMemory;
+    if (r.out_of_memory) return error.OutOfMemory;
     var count: usize = 0;
     for (items) |item| {
         if (item.command != .comment) count += 1;
@@ -1367,8 +1372,10 @@ fn sheetText(r: *Run, gpa: Allocator, items: []const todo.Item, upstream: Oid, o
 }
 
 /// Rebase the current branch, or `options.branch`, onto `upstream` (or
-/// `options.onto`). An error before `HEAD` moves leaves everything as it
-/// was and no rebase in progress; one after it leaves the rebase in
+/// `options.onto`). An error before `HEAD` moves leaves no rebase in
+/// progress and `HEAD` and the index as they were; one that stops the
+/// checkout in the middle leaves the files it had changed, as git's does,
+/// for a hard reset to take back. One after it leaves the rebase in
 /// progress (`inProgress`), for `proceed`, `skip` or `abort`, as git's does.
 /// A commit applied by then and refused only its message, by a hook or as
 /// `error.EmptyMessage`, is not applied again: `proceed` goes on from it, as
@@ -1796,7 +1803,7 @@ fn removeState(r: *Run) Error!void {
             }
         } else try r.repo.refStore().deleteRefs(r.repo.allocator(), r.io, labels.items, .{ .hooks = null });
     }
-    try r.repo.gitDirectory().deleteTree(r.io, r.backend.dir());
+    try under_way.removeState(r.io, r.repo, r.backend.dir());
     if (failed) |err| return err;
 }
 

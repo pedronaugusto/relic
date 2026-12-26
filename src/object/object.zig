@@ -755,7 +755,10 @@ pub const Commit = struct {
     pub fn build(gpa: Allocator, kind: Kind, f: Fields) BuildError![]u8 {
         var out: std.Io.Writer.Allocating = .init(gpa);
         errdefer out.deinit();
-        try write(&out.writer, kind, f);
+        write(&out.writer, kind, f) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
         return out.toOwnedSlice();
     }
 };
@@ -943,7 +946,10 @@ pub const Tag = struct {
     pub fn build(gpa: Allocator, kind: Kind, f: Fields) BuildError![]u8 {
         var out: std.Io.Writer.Allocating = .init(gpa);
         errdefer out.deinit();
-        try write(&out.writer, kind, f);
+        write(&out.writer, kind, f) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
         return out.toOwnedSlice();
     }
 };

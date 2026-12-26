@@ -12,6 +12,8 @@ const testing_io = @import("../testing/io.zig");
 const fs = @import("../fs/fs.zig");
 const Repository = @import("../repo/repo.zig").Repository;
 const sequencer = @import("sequencer.zig");
+const under_way = @import("under_way.zig");
+const object = @import("../object/object.zig");
 const three_way = @import("../merge/three_way.zig");
 
 const Oid = hash.Oid;
@@ -183,4 +185,41 @@ test "a conflicted pick or revert canceled anywhere has no conflict in the index
     try pair.ours.exec(io, &.{ "checkout", "-q", "main" });
     var pick: Sweep = .{ .source = pair.ours, .commit = try history.oidOf(gpa, io, &pair.ours, "topic"), .reverts = false };
     try testing_io.everyCancel(gpa, io, &pick);
+}
+
+test "no memory to read CHERRY_PICK_HEAD or REVERT_HEAD is an error, not neither of them there" {
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(std.testing.allocator, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "f", "1\n");
+    try git.exec(io, &.{ "add", "f" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    for ([_][]const u8{ "CHERRY_PICK_HEAD", "REVERT_HEAD" }) |name| {
+        try git.exec(io, &.{ "update-ref", name, "HEAD" });
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        var repo = try Repository.open(failing.allocator(), io, git.dir, .{});
+        defer repo.deinit(io);
+        const before = failing.alloc_index;
+        try std.testing.expect(try under_way.isPicking(io, &repo));
+        const last = failing.alloc_index;
+        try std.testing.expect(last > before);
+        for (0..last - before) |at| {
+            failing.fail_index = failing.alloc_index + at;
+            try expect.failure(error.OutOfMemory, under_way.isPicking(io, &repo));
+            failing.fail_index = std.math.maxInt(usize);
+        }
+        try git.exec(io, &.{ "update-ref", "-d", name });
+    }
+}
+
+test "a commit that cannot be built for want of memory is OutOfMemory" {
+    const Check = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const zero: Oid = .zero(.sha1);
+            const bytes = try object.Commit.build(gpa, .sha1, .{ .tree = zero, .parents = &.{zero}, .author = who, .committer = who, .message = "m\n" });
+            gpa.free(bytes);
+        }
+    };
+    var no_resize: shakedown.alloc.NoResize = .init(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Check.run, .{});
 }
