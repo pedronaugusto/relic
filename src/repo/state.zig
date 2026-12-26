@@ -4,6 +4,7 @@
 
 const Self = @This();
 
+const builtin = @import("builtin");
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
@@ -246,12 +247,13 @@ test "an append writes only what it adds, and a failed one adds nothing" {
     try expect.equal("first\n".len + long.len + "last\n".len, held.len);
     try std.testing.expect(std.mem.endsWith(u8, held, "x\nlast\n"));
 
-    // After a line cut short, one write adds its newline and the new line.
+    // After a line cut short, one write adds its newline and the new line;
+    // on Windows two, where std writes one slice at a call.
     try faults.setPlan(&.{});
     try tmp.dir.writeFile(io, .{ .sub_path = "CUT", .data = "whole\ncu" });
     faults.reset();
     try append(io, tmp.dir, "CUT", "last\n");
-    try expect.equal(@as(u64, 1), faults.count(.fileWritePositional));
+    try expect.equal(@as(u64, if (builtin.target.os.tag == .windows) 2 else 1), faults.count(.fileWritePositional));
     const cut = (try read(gpa, std.testing.io, tmp.dir, "CUT")).?;
     defer gpa.free(cut);
     try std.testing.expectEqualStrings("whole\ncu\nlast\n", cut);
