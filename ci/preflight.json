@@ -5,44 +5,11 @@
     "category": "development",
     "license": "MIT"
   },
-  "sources": [
-    "src"
-  ],
-  "test_roots": [
-    "src/tests.zig",
-    "src/quick_tests.zig",
-    "src/concurrent_tests.zig",
-    "src/arch_tests.zig"
-  ],
   "test_dependencies": [
     "shakedown",
     "airlock.testing",
     "iconv_record"
   ],
-  "test_support": [
-    "src/testing/**",
-    "src/lfs_tests.zig",
-    "src/quick_tests.zig",
-    "src/concurrent_tests.zig",
-    "src/arch_tests.zig",
-    "src/quick_lfs_tests.zig",
-    "bench/scratchgit.zig",
-    "src/benchmark.zig"
-  ],
-  "function_exceptions": {
-    "src/hash/sha1.zig:compressAarch64": {
-      "lines": 142,
-      "reason": "One inline-asm block: ABCD and E stay in v0 and v1, and the message schedule in v4 to v7, across all eighty rounds, so cutting the block would spill them between blocks; its length is the rounds' instructions, one per line."
-    },
-    "src/hash/sha1.zig:compressX86": {
-      "lines": 159,
-      "reason": "One inline-asm block: ABCD stays in xmm0 and the message schedule in xmm3 to xmm6 across all eighty rounds, so cutting the block would spill them between blocks; its length is the rounds' instructions, one per line."
-    },
-    "src/hash/sha1dc.zig:ubcCheck": {
-      "lines": 153,
-      "reason": "The published unavoidable bit conditions of the thirty-two disturbance vectors (sha1collisiondetection's ubc_check), transcribed one condition per line in their order and run on every block; a table, not steps, with no seam to split along."
-    }
-  },
   "layout_exceptions": {},
   "docs": {
     "zig build docs -- usage": {
@@ -53,41 +20,8 @@
       ]
     }
   },
-  "extra_checks": [
-    [
-      "zig",
-      "build",
-      "check-ci-setup"
-    ],
-    [
-      "zig",
-      "build",
-      "check-source"
-    ],
-    [
-      "zig",
-      "build",
-      "check-consumer"
-    ]
-  ],
-  "glint": {
-    "rules": [
-      {
-        "id": "P003",
-        "level": "gate"
-      },
-      {
-        "id": "Z026",
-        "level": "gate"
-      },
-      {
-        "id": "A001",
-        "level": "gate"
-      },
-      {
-        "id": "A004",
-        "level": "gate"
-      }
-    ]
-  }
+  "checks": [
+    "check-ci-setup",
+    "check-source"
+  ]
 }

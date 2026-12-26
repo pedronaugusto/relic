@@ -984,6 +984,7 @@ having one written over or through the other.
 running it, and CI does that for `x86_64-linux-gnu`, `aarch64-linux-gnu`,
 `x86_64-linux-musl`, `x86_64-windows-gnu`, `aarch64-windows-gnu`,
 `x86_64-macos` and `aarch64-macos`.
+32-bit targets are not among them, as reactor, which relic is built on, has none.
 
 ## Built with
 

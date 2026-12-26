@@ -219,13 +219,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Pins aegis 0.6.0, airlock 0.9.0, cloak 0.26.0, conduit 0.13.0, ladar 0.1.3, parallax 0.5.0, reactor 0.11.1, strand 0.18.0, sweep 0.5.0, uplink 0.14.0, warp 0.6.0 and xenoglyph 0.7.0.
 - Every history walk, merge base and ancestry question reads commits from the commit-graph where git would believe it. As in git, a commit the graph holds is walked though its object is missing.
 - An operation with a `who` reads a revision's `@{<date>}` against that time and zone.
 - `odb.commit_graph.Graph.parse` and `open` refuse a graph with a parent or generation row past its tables (`CorruptCommitGraph`).
 - `odb.commit_graph.Graph.verify` checks topological levels where a layer has no corrected commit dates, and takes a file where only some generation numbers are zero as corrupt, as git does.
 - `transport.clone` with `hooks` tells `reference-transaction` of the refs it writes, and needs `means.programs` from the start, whether or not it checks anything out.
 - For development: on macOS the crash sweeps run in Debug, in the quick suite too, and not in ReleaseSafe.
-- For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the test reads and writes the blob about half as often.
+- For development: `-Dlarge-objects` tells the tests' run to take the blob past 4 GiB, and compiles nothing again; the ReleaseSafe suite on Linux takes it, in place of a job of its own. The test reads and writes the blob about half as often.
 - `repo.Repository.openIndex` and `openIndexAt` give the index as `core.splitIndex` has it, split or whole, as git reads one.
 - `repo.Repository.workDirectory` is the directory `core.worktree` names when the repository's own configuration sets one, and `null` when it says `core.bare = true`, as git has it. Both were ignored: the directory holding `.git` was taken, and a checkout or a reset wrote there. A `core.worktree` that cannot be opened is the new `error.UnusableWorkTree`; `repo.Repository.OpenOptions.core_worktree` opens such a repository for its objects and refs.
 - `repo.Repository.isBare` is what `core.bare` said when the repository was opened, and whether there is a working tree only where that is not set: a `.git` opened as it is, with its working tree beside it, is not bare, and logs its refs as git does.

@@ -8,20 +8,57 @@ concurrency:
   cancel-in-progress: false
 permissions:
   contents: read
+  actions: read
 jobs:
   git-master:
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       RELIC_GIT: master
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The preflight build.zig.zon pins, the toolchain its release carries (`generate` records it
+      # in the lock) and the Zig relic names: read here, so a new pin moves this job with it.
+      - name: Read the pins
+        id: pins
+        shell: bash
+        run: |
+          preflight=$(sed -nE 's|.*pedronaugusto/preflight\?ref=[^#"]*#([0-9a-f]{40})".*|\1|p' build.zig.zon)
+          zig=$(sed -nE 's|.*\.minimum_zig_version = "([0-9.]+)".*|\1|p' build.zig.zon)
+          held=$(jq -ce '.toolchain | select(.tag and .hashes)' ci/preflight.lock.json)
+          [[ "$preflight" =~ ^[0-9a-f]{40}$ && -n "$zig" && -n "$held" ]]
+          { echo "preflight=$preflight"; echo "zig=$zig"; echo "held=$held"; } | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: pedronaugusto/preflight
-          ref: b28046cc22055fcd32640117fc0e6965283a8ae5
+          ref: ${{ steps.pins.outputs.preflight }}
           path: .preflight
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.pins.outputs.zig }}
+          use-cache: false
+      # preflight's checks and bay, from the release; the setup takes them as the run's artifact.
+      - uses: ./.preflight/.github/actions/toolchain
+        with:
+          preflight-ref: ${{ steps.pins.outputs.preflight }}
+          runner: linux-zig-${{ steps.pins.outputs.zig }}
+          held: ${{ steps.pins.outputs.held }}
+          job-timeout: 60
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: toolchain-git-master
+          path: ${{ runner.temp }}/toolchain-carried/toolchain.tar
+          retention-days: 1
+          overwrite: true
       - uses: ./.preflight/.github/actions/setup
-      - run: zig build ci-setup -- master
-      - run: zig build ci -Dci-lint=false -Doptimize=safe
+        with:
+          job-timeout: 60
+          saves: 'false'
+          build-key: git-master
+          build-args: -Dci-lint=false -Doptimize=safe
+          zig-version: ${{ steps.pins.outputs.zig }}
+          toolchain: toolchain-git-master
+          held: ${{ steps.pins.outputs.held }}
+      - run: bay dev ci-setup -- master
+      - run: bay dev ci-test -Dci-lint=false -Doptimize=safe

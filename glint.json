@@ -1,4 +1,48 @@
 {
+  "profile": "strict",
+  "rules": [
+    {
+      "id": "A004",
+      "level": "gate"
+    },
+    {
+      "id": "P003",
+      "level": "gate"
+    }
+  ],
+  "sources": [
+    "src"
+  ],
+  "test_support": [
+    "src/testing/**",
+    "src/lfs_tests.zig",
+    "src/quick_tests.zig",
+    "src/concurrent_tests.zig",
+    "src/arch_tests.zig",
+    "src/quick_lfs_tests.zig",
+    "bench/scratchgit.zig",
+    "src/benchmark.zig"
+  ],
+  "function_exceptions": [
+    {
+      "path": "src/hash/sha1.zig",
+      "function": "compressAarch64",
+      "lines": 142,
+      "reason": "One inline-asm block: ABCD and E stay in v0 and v1, and the message schedule in v4 to v7, across all eighty rounds, so cutting the block would spill them between blocks; its length is the rounds' instructions, one per line."
+    },
+    {
+      "path": "src/hash/sha1.zig",
+      "function": "compressX86",
+      "lines": 159,
+      "reason": "One inline-asm block: ABCD stays in xmm0 and the message schedule in xmm3 to xmm6 across all eighty rounds, so cutting the block would spill them between blocks; its length is the rounds' instructions, one per line."
+    },
+    {
+      "path": "src/hash/sha1dc.zig",
+      "function": "ubcCheck",
+      "lines": 153,
+      "reason": "The published unavoidable bit conditions of the thirty-two disturbance vectors (sha1collisiondetection's ubc_check), transcribed one condition per line in their order and run on every block; a table, not steps, with no seam to split along."
+    }
+  ],
   "seams": [
     {
       "file": "src/checkout/input.zig",

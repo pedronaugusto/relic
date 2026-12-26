@@ -10,15 +10,7 @@
     "aarch64-macos"
   ],
   "setup_step": "ci-setup",
-  "hardened": true,
-  "sdk_targets": [],
   "compile_timeout_minutes": 19,
-  "legs_seconds": {
-    "ReleaseSafe": 234,
-    "ReleaseFast": 216,
-    "hardened": 381,
-    "coverage": 336
-  },
   "compile_jobs": {
     "linux": {
       "ReleaseFast": 2
@@ -47,18 +39,6 @@
   "links_in_one_job": [
     "macos"
   ],
-  "options_seconds": {
-    "large-objects=false": 436,
-    "ref-formats=files": 433,
-    "ref-formats=reftable": 389,
-    "large-objects=true": 389,
-    "ref-formats=both": 48,
-    "suite=whole": 47,
-    "suite=quick": null,
-    "suite=arch": null,
-    "long-comparison=false": null,
-    "long-comparison=true": null
-  },
   "suite_args": {
     "ci": [
       "-Dref-formats=files",
@@ -66,6 +46,9 @@
     ],
     "riscv64": [
       "-Dsuite=arch"
+    ],
+    "test (ubuntu-latest, ReleaseSafe)": [
+      "-Dlarge-objects=true"
     ]
   },
   "git": {
@@ -76,30 +59,18 @@
       "aarch64": "0dca0d9f760924a7e6752235d7dd6eb1a9b508ee714b6ed15d89252e5a58c5c9"
     }
   },
-  "jobs": [
-    {
-      "name": "Objects past 4 GiB (Linux)",
-      "step": "test-suite",
-      "args": [
-        "-Doptimize=safe",
-        "-Dci-lint=false",
-        "-Dlarge-objects=true",
-        "-Dtest-filter=GiB"
-      ],
-      "tiers": [
-        "release"
-      ],
-      "within": "source checks"
-    }
-  ],
-  "toolchain": {
-    "tag": "v0.24.1",
-    "hashes": {
-      "linux-zig-0.17.1": "N-V-__8AAICMUgXB2CmFTcpHjsAlXRFFsEOcg9YYW_CMXdBC",
-      "linux-arm-zig-0.17.1": "N-V-__8AAMBHLwX4YHSiZtoQLoRZL3iNWdXdImMDdrS-OBR9",
-      "macos-zig-0.17.1": "N-V-__8AAFiszgC1dFXKZhGJkly611XyQYyLHkRhtFE8gy3P",
-      "windows-zig-0.17.1": "N-V-__8AAAB23QBHFkr75fqQIBrhhCgcGtIH56avEZwKhjY6",
-      "windows-arm-zig-0.17.1": "N-V-__8AAABKvgBv26Ifzh2duqyW3dpdsESNiQR-ifMkToVL"
+  "at_most": {
+    "ci": {
+      "jobs": 8,
+      "macos": 2
+    },
+    "release": {
+      "jobs": 14,
+      "macos": 3
+    },
+    "nightly": {
+      "jobs": 19,
+      "macos": 3
     }
   }
 }

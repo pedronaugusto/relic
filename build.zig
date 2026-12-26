@@ -366,9 +366,9 @@ pub fn dev(b: *std.Build, tools: type) void {
         "A git-lfs-transfer server program to prove the pure-ssh client against",
     ) orelse "");
     // The test of a blob past 4 GiB (designs/relic.md §10) takes minutes
-    // and gigabytes of disk, so one job of the release tier runs it, nothing
-    // else. The tests' run is told, not their compile: a build option made a
-    // second binary of the whole suite, 5 of that job's 7 to 9 minutes.
+    // and gigabytes of disk, so one suite runs it, the ReleaseSafe one on
+    // Linux (`ci/workflow.json`'s `suite_args`). The tests' run is told, not
+    // their compile, so the binary is the one every other run of it has.
     const large_objects = b.option(
         bool,
         "large-objects",
@@ -451,9 +451,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     // The parts run one after another, each with the machine to itself, as the one binary has.
     var last_tests: ?*std.Build.Step = null;
     const suite_compiles = b.allocator.alloc(*std.Build.Step.Compile, filters.len) catch @panic("out of memory");
-    // The suite without the rest of `test`, for a run filtered to a few of its tests: the 4 GiB job
-    // compiled the examples and relic_net's contract for none of them.
-    const suite_step = b.step("test-suite", "Run the suite's own binaries alone, with test's options: no example, no relic_net contract, no tool's tests");
     // The tests ThreadSanitizer runs (`Config.hardened.tsan_step`): those of the files
     // src/concurrent_tests.zig names, where relic's code runs work at once, one binary after the
     // suite's parts, which the suite holds and `test` does not run again.
@@ -532,7 +529,6 @@ pub fn dev(b: *std.Build, tools: type) void {
         suite_compiles[part] = tests;
         if (last_tests) |before| run_tests.step.dependOn(before);
         last_tests = &run_tests.step;
-        suite_step.dependOn(&run_tests.step);
         test_step.dependOn(&run_tests.step);
     }
 
