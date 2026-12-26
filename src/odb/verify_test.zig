@@ -2,6 +2,7 @@
 //! reads faster, each held to what `git fsck` says of the same repository.
 const std = @import("std");
 const builtin = @import("builtin");
+const fs = @import("../fs/fs.zig");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const testgit = @import("../testing/git.zig");
@@ -402,7 +403,7 @@ test "an alternate's files are checked too, as git's fsck checks them" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try commitFile(&repo, 9);
-    const lent = try lender.dir.realPathFileAlloc(io, ".git/objects", gpa);
+    const lent = try fs.realPathAlloc(gpa, io, lender.dir, ".git/objects");
     defer gpa.free(lent);
     var db = try openDatabase(&repo, .{});
     defer db.deinit(io);
@@ -424,7 +425,7 @@ test "a split commit-graph on the layers of an alternate is sound, and a layer a
     try lender.exec(io, &.{ "commit-graph", "write", "--reachable", "--split" });
     const head = try lender.line(io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head);
-    const lent = try lender.dir.realPathFileAlloc(io, ".git/objects", gpa);
+    const lent = try fs.realPathAlloc(gpa, io, lender.dir, ".git/objects");
     defer gpa.free(lent);
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
@@ -555,7 +556,7 @@ test "each copy of a loose object is checked, an alternate's too" {
     var repo = try testgit.Repo.init(gpa, io, &.{});
     defer repo.deinit();
     try commitFile(&repo, 0);
-    const lent = try lender.dir.realPathFileAlloc(io, ".git/objects", gpa);
+    const lent = try fs.realPathAlloc(gpa, io, lender.dir, ".git/objects");
     defer gpa.free(lent);
     const blob = try looseObject(&lender, "HEAD:file0");
     defer gpa.free(blob.path);

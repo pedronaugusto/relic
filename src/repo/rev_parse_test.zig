@@ -181,12 +181,14 @@ test "a ref's log is the first there is among the refs of its name, HEAD's own f
             try r.exec(io, &.{ "symbolic-ref", "refs/heads/logged", "refs/heads/v1" });
             try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "symbolic-ref", "refs/heads/alias", "refs/heads/v1" });
             try r.exec(io, &.{ "-c", "core.logAllRefUpdates=false", "branch", "unlogged" });
+            // Two of the numbers are seconds. None is past an `int`, which git
+            // reads them into: what one comes to is the compiler's to say.
             const exprs = [_][]const u8{
                 "v1@{0}",       "v1@{1}",       "v1@{2}",        "tags/v1@{0}",   "heads/v1@{1}",
                 "logged@{0}",   "logged@{1}",   "alias@{0}",     "alias@{1}",     "alias@{2}",
                 "unlogged@{0}", "unlogged@{1}", "nowhere@{0}",   "@{0}",          "@{1}",
                 "@{3}",         "@{9}",         "HEAD@{0}",      "HEAD@{1}",      "main@{0}",
-                "main@{1}",     "@{u}",         "@{4000000000}", "@{1000000000}", "v1@{4000000000}",
+                "main@{1}",     "@{u}",         "@{2000000000}", "@{1000000000}", "v1@{2000000000}",
             };
             try expectEachAsGit(&r, &exprs);
             try r.exec(io, &.{ "checkout", "-q", "--detach" });
@@ -599,6 +601,8 @@ test "every range form gives rev-list's commits in rev-list's order" {
         defer argv.deinit(gpa);
         try argv.append(gpa, "rev-list");
         try argv.appendSlice(gpa, args);
+        // Nothing is a file's name: Windows takes `...` for the directory.
+        try argv.append(gpa, "--");
         const theirs = try r.run(io, argv.items);
         defer gpa.free(theirs);
         const ours = try listed(&repo, args);

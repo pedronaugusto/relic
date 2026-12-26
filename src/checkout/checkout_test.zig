@@ -1718,6 +1718,8 @@ test "a path that matches nothing refuses the add and is named, and one that nam
         .{ .prefix = ":(top)" },
     };
     for (cases) |case| {
+        // git's `lstat` on Windows takes the `/` off, and finds the file.
+        if (builtin.target.os.tag == .windows and std.mem.eql(u8, case.prefix, "a/")) continue;
         var each = case;
         each.base = &base;
         each.mine = &mine;
