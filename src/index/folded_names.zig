@@ -31,6 +31,9 @@ pub const FoldedNames = struct {
     index: *const Index,
     /// `core.ignoreCase`. Without it nothing is found here.
     fold: bool,
+    /// Entries passed over by their paths, as though they had left the index
+    /// already.
+    leaving: ?*const std.StringHashMapUnmanaged(void) = null,
     map: ?std.HashMapUnmanaged([]const u8, Name, sparse.Cone.DirContext, std.hash_map.default_max_load_percentage) = null,
 
     /// The names of `index`, which stays the caller's.
@@ -59,19 +62,25 @@ pub const FoldedNames = struct {
             names.map = null;
         }
         for (names.index.items()) |entry| {
+            if (names.leaving) |leaving| if (leaving.contains(entry.path)) continue;
             if (!entry.isSparseDirectory()) {
                 const name = try names.at(entry.path);
                 if (name.entry == null) name.entry = entry.path;
                 if (entry.mode == .gitlink) name.gitlink = true;
             }
-            var end = entry.path.len;
-            while (std.mem.findScalarLast(u8, entry.path[0..end], '/')) |slash| {
-                end = slash;
-                const above = try names.at(entry.path[0..end]);
-                // Those above it are there since it is.
-                if (above.directory != null) break;
-                above.directory = entry.path[0..end];
-            }
+            try names.putAbove(entry.path);
+        }
+    }
+
+    /// Put each directory above `path` that is not there yet.
+    fn putAbove(names: *FoldedNames, path: []const u8) Allocator.Error!void {
+        var end = path.len;
+        while (std.mem.findScalarLast(u8, path[0..end], '/')) |slash| {
+            end = slash;
+            const above = try names.at(path[0..end]);
+            // Those above it are there since it is.
+            if (above.directory != null) break;
+            above.directory = path[0..end];
         }
     }
 
@@ -93,6 +102,15 @@ pub const FoldedNames = struct {
             @memcpy(own[from..slash], there[from..slash]);
         }
         return own;
+    }
+
+    /// The name `path` joins the index under, as `spelled` gives it, its
+    /// directories then found by those that join after it. `arena` outlives
+    /// this.
+    pub fn joining(names: *FoldedNames, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        const name = try names.spelled(arena, path);
+        if (names.map != null) try names.putAbove(name);
+        return name;
     }
 };
 
@@ -116,6 +134,14 @@ test "a name is found whatever its case, and a directory is spelled as the index
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     try std.testing.expectEqualStrings("Src/Deep/New/B.c", try names.spelled(arena.allocator(), "src/deep/New/B.c"));
+
+    // An entry that leaves names nothing, and one that joins does.
+    var leaving: std.StringHashMapUnmanaged(void) = .empty;
+    try leaving.put(arena.allocator(), "Src/Deep/a.c", {});
+    var left: FoldedNames = .{ .gpa = gpa, .index = &index, .fold = true, .leaving = &leaving };
+    defer left.deinit();
+    try std.testing.expectEqualStrings("src/b.c", try left.joining(arena.allocator(), "src/b.c"));
+    try std.testing.expectEqualStrings("src/c.c", try left.joining(arena.allocator(), "SRC/c.c"));
 
     var exact: FoldedNames = .init(gpa, &index, false);
     defer exact.deinit();

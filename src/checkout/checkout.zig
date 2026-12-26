@@ -517,6 +517,8 @@ fn addFrom(
     if (scope == .named) if (options.paths) |paths| {
         try refuseUnmatched(arena_instance.allocator(), io, wt, .{ .index = index, .met = &seen, .fresh = fresh.items }, paths, options.refusal);
     };
+    const gone: []const []const u8 = if (options.stage_deletions) try walker.gone(arena_instance.allocator()) else &.{};
+    try walker.nameFresh(gone);
     if (filling) |open| {
         // Out of the errdefer's reach before it is closed, because closing
         // it releases it whether it succeeded or not.
@@ -531,8 +533,10 @@ fn addFrom(
     // The index names an object only once it is there to be read: until
     // here an error or a cancel leaves it as it was.
     for (fresh.items) |entry| try index.verifyPath(entry);
-    const replaced = try replacedBy(arena_instance.allocator(), index, fresh.items);
     for (restaged.items) |each| each.apply(index);
+    // What is gone leaves before anything joins, as in git.
+    try index.resolveMany(gone);
+    const replaced = try replacedBy(arena_instance.allocator(), index, fresh.items);
     // New entries go in once, sorted once. A walk produces paths in tree
     // order and the index is in path order, so inserting them one at a time
     // would move the tail of the list on almost every file. One that
@@ -540,20 +544,8 @@ fn addFrom(
     // as git's `add_index_entry` does.
     try index.addMany(fresh.items);
     index.removeMany(replaced);
-    outcome.removed += @intCast(replaced.len);
+    outcome.removed += @intCast(gone.len + replaced.len);
     for (fresh.items) |entry| _ = try index.resolveStages(entry.path);
-
-    if (options.stage_deletions) {
-        var gone: std.ArrayList([]const u8) = .empty;
-        defer gone.deinit(gpa);
-        for (index.entries.items) |entry| {
-            if (!scope.names(entry.path, entry.mode == .gitlink) or unwatched(entry) or entry.isSparseDirectory() or seen.contains(entry.path)) continue;
-            // The file is gone from the working tree: stage its removal.
-            try gone.append(gpa, entry.path);
-            outcome.removed += 1;
-        }
-        try index.resolveMany(gone.items);
-    }
     return outcome;
 }
 
@@ -954,9 +946,9 @@ const Walker = struct {
             if (w.options.refusal) |r| r.set(null, path);
             return error.NoCommitCheckedOut;
         };
-        const name = try w.joining(path);
+        try w.markSeen(path);
         var added: index_mod.Entry = .{
-            .path = name,
+            .path = try w.arena.allocator().dupe(u8, path),
             .oid = checked_out,
             .mode = .gitlink,
         };
@@ -974,14 +966,37 @@ const Walker = struct {
         try w.seen.put(w.gpa, owned, {});
     }
 
-    /// The name `path` joins the index under, in the directories the index
-    /// has as it spells them, remembered as `markSeen` does.
-    fn joining(w: *Walker, path: []const u8) Error![]const u8 {
+    /// The paths of the entries, at any stage, whose file the walk was to
+    /// meet and did not: their removal is to be staged.
+    fn gone(w: *const Walker, arena: Allocator) Allocator.Error![]const []const u8 {
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (w.index.items()) |entry| {
+            if (!w.scope.names(entry.path, entry.mode == .gitlink) or unwatched(entry) or entry.isSparseDirectory() or w.seen.contains(entry.path)) continue;
+            try paths.append(arena, try arena.dupe(u8, entry.path));
+        }
+        return paths.items;
+    }
+
+    /// Give each new entry the name it joins the index under: in the
+    /// directories the index spells in another case, once those `leaving`
+    /// have left it and those before it have joined, as git adds one file
+    /// after the other.
+    fn nameFresh(w: *Walker, leaving: []const []const u8) Allocator.Error!void {
+        if (!w.options.rules.ignore_case or w.fresh.items.len == 0) return;
         const arena = w.arena.allocator();
-        // A conflict is resolved under the name its stages have.
-        const name = if (unmergedEntry(w.index, path) != null) try arena.dupe(u8, path) else try w.folded.spelled(arena, path);
-        try w.seen.put(w.gpa, name, {});
-        return name;
+        var left: std.StringHashMapUnmanaged(void) = .empty;
+        for (leaving) |path| try left.put(arena, path, {});
+        var names: FoldedNames = .{ .gpa = w.gpa, .index = w.index, .fold = true, .leaving = &left };
+        defer names.deinit();
+        std.mem.sortUnstable(index_mod.Entry, w.fresh.items, {}, struct {
+            fn before(_: void, a: index_mod.Entry, b: index_mod.Entry) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.before);
+        for (w.fresh.items) |*entry| {
+            // A conflict is resolved under the name its stages have.
+            if (unmergedEntry(w.index, entry.path) == null) entry.path = try names.joining(arena, entry.path);
+        }
     }
 
     fn restage(w: *Walker, entry: *index_mod.Entry, oid: Oid, mode: object.Mode, stat: fs.Stat) Error!void {
@@ -1058,7 +1073,7 @@ const Walker = struct {
             w.outcome.modified += 1;
         } else {
             var added: index_mod.Entry = .{
-                .path = try w.joining(path),
+                .path = try w.arena.allocator().dupe(u8, path),
                 .oid = blob,
                 .mode = mode,
             };
