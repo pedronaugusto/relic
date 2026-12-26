@@ -24,7 +24,7 @@
         {
           "name": "options",
           "os": "ubuntu-latest",
-          "work": "40f9a0ffab14e7d4d17778074b2957ed30dcfaf5b61b1ab4f4a321fcbe36349a"
+          "work": "fb8731df4233459276d2837984dc4ba386fdac5d0dfb0fa9285dfde8a14092a0"
         },
         {
           "name": "compile (ubuntu-latest, Debug)",
@@ -67,7 +67,7 @@
       "name": "release",
       "dispatch": true,
       "at_once": {
-        "jobs": 13,
+        "jobs": 14,
         "macos": 1
       },
       "jobs": [
@@ -79,12 +79,12 @@
         {
           "name": "documented snippets",
           "os": "ubuntu-latest",
-          "work": "4f3a2d96790bb9e5281d1e645de71ad6508bb8dd39258f197e8c5759030fe2c3"
+          "work": "de0062a1399e9e4925fac6adc39510db4d4e4f912a4f41f1760e6ff88e4d0085"
         },
         {
           "name": "options",
           "os": "ubuntu-latest",
-          "work": "fb8731df4233459276d2837984dc4ba386fdac5d0dfb0fa9285dfde8a14092a0"
+          "work": "efa4823cfa5e64ded9afac10512837470038e4cace983d2984114c427f700f6d"
         },
         {
           "name": "compile (ubuntu-latest, Debug)",
@@ -112,24 +112,24 @@
           "work": "c0434ac7dd7dc91ed109379cc94b230fd9d5801660d8c7d487ff8e22856d5b82"
         },
         {
-          "name": "compile Linux release legs (ReleaseSafe, ReleaseFast, hardened) 1/4 (ci-test -Doptimize=safe -Dci-lint=false -Dlarge-objects=true -Dcpu=x86_64_v3)",
+          "name": "compile Linux release legs (ReleaseSafe, ReleaseFast) 1/3 (ci-test -Doptimize=safe -Dci-lint=false -Dlarge-objects=true -Dcpu=x86_64_v3)",
           "os": "ubuntu-latest",
-          "work": "8fdaad6c9499b015102fa5cb9e6ec55c6bdd4aa5a74f9af735e64387fec39518"
+          "work": "a327f6e78566c0a7edf65806a362718e11f7d7a2d05a187739cac06953304ce7"
         },
         {
-          "name": "compile Linux release legs (ReleaseSafe, ReleaseFast, hardened) 2/4 (ci-test -Doptimize=fast -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3 -Dci-compile-part=1/2)",
+          "name": "compile Linux release legs (ReleaseSafe, ReleaseFast) 2/3 (ci-test -Doptimize=fast -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3 -Dci-compile-part=1/2)",
           "os": "ubuntu-latest",
-          "work": "13d55e28c4ea7dc3f6139b3692cf0c1b20310affaac193be4e86f342455db333"
+          "work": "fa3b49c14f8689c05747654a0ab51bd32a78111b235047b2e533a2f6b0d64c6e"
         },
         {
-          "name": "compile Linux release legs (ReleaseSafe, ReleaseFast, hardened) 3/4 (ci-test -Doptimize=fast -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3 -Dci-compile-part=2/2)",
+          "name": "compile Linux release legs (ReleaseSafe, ReleaseFast) 3/3 (ci-test -Doptimize=fast -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3 -Dci-compile-part=2/2)",
           "os": "ubuntu-latest",
-          "work": "a9172694cdfe884917113dc661ee7cc0be136748a6371a32294a6d5d09d5b8ef"
+          "work": "69363c9d89e938d58e8bb5b633e8d28157048c529d4a0fd911c9419aed9cecc1"
         },
         {
-          "name": "compile Linux release legs (ReleaseSafe, ReleaseFast, hardened) 4/4 (hardened -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3)",
+          "name": "compile hardened",
           "os": "ubuntu-latest",
-          "work": "087a7caf6c01c3cf2e7cc6bda200b79ecad881c6e400026e4638db7f739aec83"
+          "work": "8a14166d1296d6de5e227654256dfdfe940ef0b248a8fb3eadf93ac745cacbfe"
         },
         {
           "name": "test (ubuntu-latest, Debug)",
@@ -162,9 +162,9 @@
           "work": "8a5bbe2c3b5c7600506e4cb58cb6f053924a59f153dfa079ecc75a89c4adf0b8"
         },
         {
-          "name": "Linux release legs (ReleaseSafe, ReleaseFast, hardened)",
+          "name": "Linux release legs (ReleaseSafe, ReleaseFast)",
           "os": "ubuntu-latest",
-          "work": "1f91d511ff18a9139ff1612df515c4166cc949b2c9482911806e78067406f5eb"
+          "work": "634231516fb9f76944d3a5d44e67babf90e0d3f5f7d49ab3dc6564117e22041e"
         },
         {
           "name": "SDK link (Windows) x86_64-windows-gnu",
@@ -180,6 +180,11 @@
           "name": "link (macOS)",
           "os": "ubuntu-latest",
           "work": "ae234811cf74d75af5b15ead49615f15c9981bbd836998de1bff06fcbfb7f455"
+        },
+        {
+          "name": "hardened",
+          "os": "ubuntu-latest",
+          "work": "10c16a74a872f9ff6478d5333497826fb50fcc535cc62d00fe86d31f563b8e67"
         }
       ]
     },
