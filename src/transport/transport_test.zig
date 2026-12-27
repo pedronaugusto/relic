@@ -2612,7 +2612,10 @@ const SubmoduleWorld = struct {
     root_path: []u8,
 
     fn init(gpa: Allocator, io: Io) !SubmoduleWorld {
-        const built = try builtWorld(io);
+        return copyOf(gpa, io, try builtWorld(io));
+    }
+
+    fn copyOf(gpa: Allocator, io: Io, built: *const BuiltWorld) !SubmoduleWorld {
         var root = testing.tmpDir(.{ .iterate = true });
         errdefer root.cleanup();
         try testgit.copyTree(gpa, io, built.root.dir, root.dir);
@@ -2688,11 +2691,10 @@ const SubmoduleWorld = struct {
         try gitIn(gpa, io, w.work.dir, at, args);
     }
 
-    /// A clone of `super` with every submodule checked out, by git.
+    /// A clone of `super` as the world began, with every submodule checked
+    /// out: a copy of the one git made in the built world.
     fn twin(w: *SubmoduleWorld, gpa: Allocator, io: Io, name: []const u8) !void {
-        const super_url = try w.url(gpa, "super");
-        defer gpa.free(super_url);
-        try w.git(gpa, io, ".", &.{ "clone", "-q", "--recurse-submodules", super_url, name });
+        try w.copy(gpa, io, cloned_super, name);
     }
 
     /// The tree at `from` copied to `to`: a second twin, the same to the
@@ -2742,7 +2744,7 @@ fn gitIn(gpa: Allocator, io: Io, work: Io.Dir, at: []const u8, args: []const []c
 /// server's URL and the directory's path it was built at.
 const BuiltWorld = struct {
     root: testing.TmpDir,
-    work: testgit.Repo,
+    work: testing.TmpDir,
     /// `http://127.0.0.1:<port>/`.
     url: []u8,
     /// `127.0.0.1:<port>/`, `url` but its scheme, which another port's
@@ -2799,9 +2801,32 @@ fn builtWorld(io: Io) !*const BuiltWorld {
         try gitIn(gpa, io, work.dir, name, &.{ "commit", "-q", "-m", name });
         try gitIn(gpa, io, work.dir, name, &.{ "push", "-q", "origin", "main" });
     }
+    const super_url = try server.url(gpa, "super.git");
+    defer gpa.free(super_url);
+    try gitIn(gpa, io, work.dir, ".", &.{ "clone", "-q", "--recurse-submodules", super_url, cloned_super });
     const host = served["http://".len..];
-    built_world = .{ .root = root, .work = work, .url = served, .host = host, .root_path = root_path, .root_escaped = root_escaped };
+    built_world = .{ .root = root, .work = work.tmp, .url = served, .host = host, .root_path = root_path, .root_escaped = root_escaped };
     return &built_world.?;
+}
+
+/// Where in `work` the built world's recursive clone of `super` is.
+const cloned_super = "cloned";
+
+var changed_world: ?BuiltWorld = null;
+
+/// A world with `changeUnderTwin`'s changes, made by git the first time a
+/// test asks for one and kept as `builtWorld`'s is.
+fn changedWorld(io: Io) !*const BuiltWorld {
+    if (changed_world) |*built| return built;
+    const gpa = std.heap.page_allocator;
+    var world = try SubmoduleWorld.init(gpa, io);
+    defer world.server.stop();
+    try changeUnderTwin(gpa, io, &world);
+    const served = try world.server.url(gpa, "");
+    errdefer gpa.free(served);
+    const root_escaped = try std.mem.replaceOwned(u8, gpa, world.root_path, "\\", "\\\\");
+    changed_world = .{ .root = world.root, .work = world.work, .url = served, .host = served["http://".len..], .root_path = world.root_path, .root_escaped = root_escaped };
+    return &changed_world.?;
 }
 
 /// Each git directory of two clones the same: refs and `FETCH_HEAD`.
@@ -2840,10 +2865,10 @@ const SubmoduleFetch = struct {
     went: []const []const u8,
 };
 
-/// Each of `cases` against git's, in one world, each cloned afresh from
-/// where the last left it: what a case fetches is only its own advance. A
-/// case is a recursive clone and fetches by git and by relic, several
-/// processes of git's each, slow to start on macOS, so a test holds a few.
+/// Each of `cases` against git's, each in twins of its own, cloned before the
+/// one advance it fetches. Cases that fetch the same advance share the world
+/// it was made in. A case is fetches by git and by relic, several processes
+/// of git's each, slow to start on macOS, so a test holds a few.
 fn expectSubmoduleFetches(cases: []const SubmoduleFetch) !void {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2851,12 +2876,20 @@ fn expectSubmoduleFetches(cases: []const SubmoduleFetch) !void {
     defer env.deinit();
     var world = try SubmoduleWorld.init(gpa, io);
     defer world.deinit(gpa);
-    for (cases) |case| {
-        for ([_][]const u8{ "by-git", "by-relic" }) |name| try world.work.dir.deleteTree(io, name);
-        try world.twin(gpa, io, "by-git");
-        try world.copy(gpa, io, "by-git", "by-relic");
-        for (case.config) |pair| for ([_][]const u8{ "by-git", "by-relic" }) |name| try world.git(gpa, io, name, &.{ "config", pair[0], pair[1] });
-        try world.advance(gpa, io, case.ref, case.record);
+    for (cases, 0..) |case, n| {
+        const twins = [_][]const u8{ "by-git", "by-relic" };
+        for (twins) |name| try world.work.dir.deleteTree(io, name);
+        const advanced = n != 0 and cases[n - 1].record == case.record and std.mem.eql(u8, cases[n - 1].ref, case.ref);
+        if (n != 0 and !advanced) {
+            const next = try SubmoduleWorld.init(gpa, io);
+            world.deinit(gpa);
+            world = next;
+        }
+        for (twins) |name| {
+            try world.twin(gpa, io, name);
+            for (case.config) |pair| try world.git(gpa, io, name, &.{ "config", pair[0], pair[1] });
+        }
+        if (!advanced) try world.advance(gpa, io, case.ref, case.record);
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
@@ -2954,27 +2987,34 @@ const RecursiveClone = struct {
     advanced: bool = false,
 };
 
-/// Each of `cases` against git's, each in a world of its own. A clone with its
-/// submodules is several processes of git's and a comparison of every
-/// repository, slow to start on macOS and Windows, so a test holds a few.
+/// Each of `cases` against git's, in one world while the cases want `inner`
+/// alike. A clone with its submodules is several processes of git's and a
+/// comparison of every repository, slow to start on macOS and Windows, so a
+/// test holds a few.
 fn expectRecursiveClones(cases: []const RecursiveClone) !void {
     const gpa = testing.allocator;
     const io = testing.io;
     var env = try testremote.environ(gpa);
     defer env.deinit();
-    for (cases) |case| {
-        var world = try SubmoduleWorld.init(gpa, io);
-        defer world.deinit(gpa);
-        if (case.advanced) try world.advance(gpa, io, "refs/heads/main", false);
+    var world = try SubmoduleWorld.init(gpa, io);
+    defer world.deinit(gpa);
+    for (cases, 0..) |case, n| {
+        const alike = n != 0 and cases[n - 1].advanced == case.advanced and !cases[n - 1].lender and !case.lender;
+        for ([_][]const u8{ "by-git", "by-relic" }) |name| try world.work.dir.deleteTree(io, name);
+        if (n != 0 and !alike) {
+            const next = try SubmoduleWorld.init(gpa, io);
+            world.deinit(gpa);
+            world = next;
+        }
+        if (case.advanced and !alike) try world.advance(gpa, io, "refs/heads/main", false);
         const super_url = try world.url(gpa, "super");
         defer gpa.free(super_url);
-        const lender = try gpa.print("{s}/lender", .{world.root_path});
+        const work_path = try testremote.absolutePath(gpa, io, world.work.dir);
+        defer gpa.free(work_path);
+        const lender = try gpa.print("{s}/lender", .{work_path});
         defer gpa.free(lender);
         if (case.lender) {
-            var root = try world.work.dir.openDir(io, ".", .{});
-            defer root.close(io);
-            const out = try testremote.gitInput(gpa, io, root, &.{ "clone", "-q", "--recurse-submodules", super_url, lender }, "");
-            gpa.free(out);
+            try world.twin(gpa, io, "lender");
             try world.advance(gpa, io, "refs/heads/main", true);
         }
         var argv: std.ArrayList([]const u8) = .empty;
@@ -3458,14 +3498,17 @@ test "a submodule whose clone fails is cloned again after the others, as git's u
     const io = testing.io;
     var env = try testremote.environ(gpa);
     defer env.deinit();
+    var world = try SubmoduleWorld.init(gpa, io);
+    defer world.deinit(gpa);
+    const super_url = try world.url(gpa, "super");
+    defer gpa.free(super_url);
+    try world.git(gpa, io, ".", &.{ "clone", "-q", super_url, "initialized" });
+    try world.git(gpa, io, "initialized", &.{ "submodule", "init" });
     for ([_]u32{ 1, 2 }) |jobs| for ([_]u32{ 1, 2 }) |failures| {
-        var world = try SubmoduleWorld.init(gpa, io);
-        defer world.deinit(gpa);
-        const super_url = try world.url(gpa, "super");
-        defer gpa.free(super_url);
-        try world.git(gpa, io, ".", &.{ "clone", "-q", super_url, "by-git" });
-        try world.git(gpa, io, "by-git", &.{ "submodule", "init" });
-        try world.copy(gpa, io, "by-git", "by-relic");
+        for ([_][]const u8{ "by-git", "by-relic" }) |name| {
+            try world.work.dir.deleteTree(io, name);
+            try world.copy(gpa, io, "initialized", name);
+        }
         var by_git_dir = try world.work.dir.openDir(io, "by-git", .{});
         defer by_git_dir.close(io);
         var dir = try world.work.dir.openDir(io, "by-relic", .{});
@@ -3598,6 +3641,8 @@ fn expectSubmodulePulls(cases: []const SubmodulePull) !void {
     const twins = [_][]const u8{ "by-git", "by-relic" };
     var world = try SubmoduleWorld.init(gpa, io);
     defer world.deinit(gpa);
+    // The twins are clones from before it.
+    try world.advance(gpa, io, "refs/heads/main", true);
     for (cases, 0..) |case, n| {
         for (twins) |name| try world.work.dir.deleteTree(io, name);
         try world.twin(gpa, io, "by-git");
@@ -3609,7 +3654,6 @@ fn expectSubmodulePulls(cases: []const SubmodulePull) !void {
             try world.git(gpa, io, "by-git", &.{ "commit", "-q", "-am", "record inner" });
         }
         try world.copy(gpa, io, "by-git", "by-relic");
-        try world.advance(gpa, io, "refs/heads/main", true);
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
@@ -3713,7 +3757,7 @@ const SubmodulePush = struct {
     refused: ?anyerror = null,
 };
 
-/// Each of `cases` against git's, each in two worlds of its own. A push into the
+/// Each of `cases` against git's, each in two copies of `changedWorld`. A push into the
 /// submodules is several processes of git's and a listing of every upstream, slow
 /// to start on macOS and Windows, so a test holds a few.
 fn expectSubmodulePushes(cases: []const SubmodulePush) !void {
@@ -3722,10 +3766,10 @@ fn expectSubmodulePushes(cases: []const SubmodulePush) !void {
     var env = try testremote.environ(gpa);
     defer env.deinit();
     for (cases) |case| {
-        var worlds: [2]SubmoduleWorld = .{ try SubmoduleWorld.init(gpa, io), try SubmoduleWorld.init(gpa, io) };
+        const changed = try changedWorld(io);
+        var worlds: [2]SubmoduleWorld = .{ try .copyOf(gpa, io, changed), try .copyOf(gpa, io, changed) };
         defer for (&worlds) |*w| w.deinit(gpa);
         for (&worlds) |*world| {
-            try changeUnderTwin(gpa, io, world);
             for (case.config) |pair| try world.git(gpa, io, "twin", &.{ "config", pair[0], pair[1] });
             for (case.lib_config) |pair| try world.git(gpa, io, "twin/lib", &.{ "config", pair[0], pair[1] });
         }

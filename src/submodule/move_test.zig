@@ -22,9 +22,14 @@ const gpa = std.testing.allocator;
 /// A superproject on `one` with the submodule `sub` (which, `nested`, has
 /// `inner` of its own) at its first commit; `two` with `sub` (and `inner`)
 /// moved on; `none` before `sub` was added. The repositories it was cloned
-/// from are in `upstream`, which the superproject ignores.
+/// from are in `upstream`, which the superproject ignores. Each is built once
+/// by git for the test process, and every caller's is a copy of it.
 pub fn fixture(nested: bool) !testgit.Repo {
-    var repo = try testgit.Repo.init(gpa, io, &.{});
+    return if (nested) testgit.Repo.copyOfKept(gpa, io, buildFixture, .{true}) else testgit.Repo.copyOfKept(gpa, io, buildFixture, .{false});
+}
+
+fn buildFixture(kept: std.mem.Allocator, nested: bool) !testgit.Repo {
+    var repo = try testgit.Repo.init(kept, io, &.{});
     errdefer repo.deinit();
     try testgit.setDate(&repo.isolated.?, 1_700_000_000);
     try repo.writeFile(io, ".git/info/exclude", "upstream/\n");
@@ -132,7 +137,8 @@ fn state(repo: *testgit.Repo) ![]u8 {
         repo.dir.access(io, dot_git, .{}) catch continue;
         repo.report_failures = false;
         defer repo.report_failures = true;
-        for ([_][]const []const u8{ &.{ "rev-parse", "HEAD" }, &.{ "ls-files", "-s", "-t" }, &.{ "status", "--porcelain", "--ignore-submodules=none" } }) |args| {
+        // `--branch` says `HEAD`'s commit and what `HEAD` names.
+        for ([_][]const []const u8{ &.{ "ls-files", "-s", "-t" }, &.{ "status", "--porcelain=v2", "--branch", "--ignore-submodules=none" } }) |args| {
             var argv: std.ArrayList([]const u8) = .empty;
             defer argv.deinit(gpa);
             try argv.appendSlice(gpa, &.{ "-C", path });
@@ -145,11 +151,10 @@ fn state(repo: *testgit.Repo) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-fn compare(n: usize, case: Case, built: *const [2]testgit.Repo) !void {
-    const source = &built[@intFromBool(case.nested)];
-    var theirs = try testgit.Repo.copyOf(gpa, io, source);
+fn compare(n: usize, case: Case) !void {
+    var theirs = try fixture(case.nested);
     defer theirs.deinit();
-    var ours = try testgit.Repo.copyOf(gpa, io, source);
+    var ours = try fixture(case.nested);
     defer ours.deinit();
     if (!std.mem.eql(u8, case.from, "one")) {
         try theirs.exec(io, &.{ "checkout", "-q", "--recurse-submodules", case.from });
@@ -260,14 +265,9 @@ const cases = [_]Case{
     .{ .to = "two", .nested = true, .command = .reset_hard },
 };
 
-/// The cases `command` moves by. Each fixture is built once by git, and each
-/// case moves two copies of it.
+/// The cases `command` moves by, each in two copies of its fixture.
 fn compareAll(command: Command) !void {
-    var built: [2]testgit.Repo = .{ try fixture(false), undefined };
-    defer built[0].deinit();
-    built[1] = try fixture(true);
-    defer built[1].deinit();
-    for (cases, 0..) |case, n| if (case.command == command) try compare(n, case, &built);
+    for (cases, 0..) |case, n| if (case.command == command) try compare(n, case);
 }
 
 test "checkout --recurse-submodules moves submodules as git's does" {

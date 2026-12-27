@@ -29,6 +29,32 @@ const Server = struct {
     tmp: testing.TmpDir,
     url: []u8,
     env: std.process.Environ.Map,
+    /// The case whose clone is in `clone` beside the repository served.
+    last: ?struct { format: testgit.RefFormat, clone: []const []const u8, setup: []const []const []const u8 } = null,
+
+    /// The server cloned in `format` and set up by git as `case` says: the
+    /// last case's clone where that was made alike.
+    fn cloned(s: *Server, gpa: Allocator, io: Io, format: testgit.RefFormat, case: Case) !Io.Dir {
+        const kept = if (s.last) |last| last.format == format and sameWords(last.clone, case.clone) and last.setup.len == case.setup.len and for (last.setup, case.setup) |a, b| {
+            if (!sameWords(a, b)) break false;
+        } else true else false;
+        if (!kept) {
+            s.last = null;
+            try s.tmp.dir.deleteTree(io, "clone");
+            var argv: std.ArrayList([]const u8) = .empty;
+            defer argv.deinit(gpa);
+            try argv.appendSlice(gpa, &.{ "clone", "-q", "--filter=blob:none" });
+            try argv.appendSlice(gpa, format.initArgs());
+            try argv.appendSlice(gpa, case.clone);
+            try argv.appendSlice(gpa, &.{ s.url, "clone" });
+            gpa.free(try testremote.gitInputEnv(gpa, io, s.tmp.dir, &s.env, argv.items, "", true));
+        }
+        var clone = try s.tmp.dir.openDir(io, "clone", .{ .iterate = true });
+        errdefer clone.close(io);
+        if (!kept) for (case.setup) |args| gpa.free(try testremote.gitInputEnv(gpa, io, clone, &s.env, args, "", true));
+        s.last = .{ .format = format, .clone = case.clone, .setup = case.setup };
+        return clone;
+    }
 
     fn deinit(s: *Server, gpa: Allocator) void {
         gpa.free(s.url);
@@ -37,6 +63,12 @@ const Server = struct {
         s.* = undefined;
     }
 };
+
+fn sameWords(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
 
 /// When the fixture's first commit is made; each one after is a minute on.
 const dated_from: i64 = 1_700_000_000;
@@ -160,34 +192,31 @@ const Twins = struct {
     by_git: Io.Dir,
     by_relic: Io.Dir,
 
-    /// `by-git` cloned and set up by git, and `by-relic` a copy of it, the
-    /// same to the byte: a clone names no directory of its own, and a second
-    /// clone and setup is several processes of git's more. The copy's index,
-    /// where there is one, is refreshed, as clean as git left `by-git`'s.
+    /// `by-git` and `by-relic` copies of a clone made and set up by git, the
+    /// same to the byte: a clone names no directory of its own, and another
+    /// clone and setup is several processes of git's more. The clone is kept
+    /// at `server` for the next case that clones and sets up alike. A copy's
+    /// index, where there is one, is refreshed, as clean as git left the
+    /// clone's.
     fn init(gpa: Allocator, io: Io, server: *Server, format: testgit.RefFormat, case: Case) !Twins {
+        var clone = try server.cloned(gpa, io, format, case);
+        defer clone.close(io);
         var tmp = testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
-        var argv: std.ArrayList([]const u8) = .empty;
-        defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ "clone", "-q", "--filter=blob:none" });
-        try argv.appendSlice(gpa, format.initArgs());
-        try argv.appendSlice(gpa, case.clone);
-        try argv.appendSlice(gpa, &.{ server.url, "by-git" });
-        gpa.free(try testremote.gitInputEnv(gpa, io, tmp.dir, &server.env, argv.items, "", true));
-        var by_git = try tmp.dir.openDir(io, "by-git", .{ .iterate = true });
-        errdefer by_git.close(io);
-        for (case.setup) |args| gpa.free(try testremote.gitInputEnv(gpa, io, by_git, &server.env, args, "", true));
-        try tmp.dir.createDirPath(io, "by-relic");
-        var by_relic = try tmp.dir.openDir(io, "by-relic", .{ .iterate = true });
-        errdefer by_relic.close(io);
-        try testgit.copyTree(gpa, io, by_git, by_relic);
-        if (by_relic.access(io, ".git/index", .{})) |_| {
-            gpa.free(try testremote.gitInputEnv(gpa, io, by_relic, &server.env, &.{ "update-index", "-q", "--refresh" }, "", true));
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
+        var sides: [2]Io.Dir = undefined;
+        for ([_][]const u8{ "by-git", "by-relic" }, &sides) |name, *side| {
+            try tmp.dir.createDirPath(io, name);
+            side.* = try tmp.dir.openDir(io, name, .{ .iterate = true });
+            errdefer side.close(io);
+            try testgit.copyTree(gpa, io, clone, side.*);
+            if (side.access(io, ".git/index", .{})) |_| {
+                gpa.free(try testremote.gitInputEnv(gpa, io, side.*, &server.env, &.{ "update-index", "-q", "--refresh" }, "", true));
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
         }
-        return .{ .tmp = tmp, .by_git = by_git, .by_relic = by_relic };
+        return .{ .tmp = tmp, .by_git = sides[0], .by_relic = sides[1] };
     }
 
     fn deinit(t: *Twins, io: Io) void {
@@ -294,8 +323,8 @@ fn run(gpa: Allocator, io: Io, server: *Server, format: testgit.RefFormat, case:
 
 /// `cases` against git in each ref format git writes, each format from a
 /// server of its own. A test is a few comparisons: each one runs git's
-/// backfill, two clones and a listing of every pack, and those processes
-/// are slow to start on macOS and Windows.
+/// backfill and a listing of every pack in two copies of a clone, and those
+/// processes are slow to start on macOS and Windows.
 fn eachFormat(comptime cases: []const Case) !void {
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {

@@ -517,7 +517,7 @@ fn expireCanceledInFormat(format: testgit.RefFormat) !void {
     const before = try logsState(&git, format);
     defer gpa.free(before);
     const after = after: {
-        var copy = try testgit.Repo.copyOf(gpa, io, &git);
+        var copy = try testgit.Repo.copyOfUnrefreshed(gpa, io, &git);
         defer copy.deinit();
         var native = try repo_mod.Repository.open(gpa, io, copy.dir, .{});
         defer native.deinit(io);
@@ -534,8 +534,9 @@ fn expireCanceledInFormat(format: testgit.RefFormat) !void {
         before: []const u8,
         after: []const u8,
         copy: ?testgit.Repo = null,
+        // Neither an expiry nor `logsState` reads the index.
         pub fn setUp(e: *@This(), _: *shakedown.FaultIo) !void {
-            e.copy = try testgit.Repo.copyOf(gpa, io, e.source);
+            e.copy = try testgit.Repo.copyOfUnrefreshed(gpa, io, e.source);
         }
         pub fn tearDown(e: *@This()) void {
             if (e.copy) |*c| c.deinit();

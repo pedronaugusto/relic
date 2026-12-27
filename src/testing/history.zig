@@ -223,14 +223,18 @@ pub fn expectSameState(
     try pair.ours.exec(io, &.{ "fsck", "--strict", "--no-progress", "--no-dangling" });
     // `--branch` says HEAD's commit (`branch.oid`) and what HEAD names
     // (`branch.head`), git's `rev-parse HEAD` and `symbolic-ref -q HEAD`, in
-    // the same process as the status.
-    try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "status", "--porcelain=v2", "--branch", "--untracked-files=all" });
+    // the same process as the status. Commits of one name are the same to
+    // the byte, their parents too, and `fsck` has read this package's: the
+    // log is asked for where the names differ, to say in what.
+    expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "status", "--porcelain=v2", "--branch", "--untracked-files=all" }) catch |err| {
+        if (err == error.TestExpectedEqual) expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "log", "--format=%H %P%n%an <%ae> %ad%n%cn <%ce> %cd%n%B", "--date=raw", "-5" }) catch {};
+        return err;
+    };
     // The stages and the resolve-undo records in one process, each record
     // tagged with what it is (`H`, `M` or `S` a stage's, `U` a resolve-undo
     // record's), so that neither list can stand for the other.
     const index = try sameOutput(gpa, io, &pair.git, &pair.ours, &.{ "ls-files", "-t", "--stage", "--resolve-undo", "-z" });
     defer gpa.free(index);
-    try expectSameOutput(gpa, io, &pair.git, &pair.ours, &.{ "log", "--format=%H %P%n%an <%ae> %ad%n%cn <%ce> %cd%n%B", "--date=raw", "-5" });
 
     // Each path the index names, from the stages both sides agree on: a
     // conflicted path once, though the index has a stage of it for each side.

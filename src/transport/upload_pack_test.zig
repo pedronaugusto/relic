@@ -85,7 +85,6 @@ fn expectSame(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, a: Io
     for ([_][]const []const u8{
         &.{ "for-each-ref", "--format=%(refname) %(objectname) %(symref)" },
         &.{ "rev-list", "--objects", "--missing=print", "--all" },
-        &.{ "rev-parse", "--is-shallow-repository" },
     }) |args| {
         const theirs = try git(gpa, io, a, env, args);
         defer gpa.free(theirs);
@@ -97,15 +96,15 @@ fn expectSame(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, a: Io
         defer gpa.free(sorted_ours);
         try testing.expectEqualStrings(sorted_theirs, sorted_ours);
     }
+    // Shallow or not is whether the file is there: neither side has it alone.
     for ([_][]const u8{ ".git/shallow", "shallow" }) |name| {
-        const theirs = a.readFileAlloc(io, name, gpa, .unlimited) catch |err| switch (err) {
-            error.FileNotFound => continue,
+        var sides: [2]?[]u8 = @splat(null);
+        defer for (sides) |side| if (side) |text| gpa.free(text);
+        for ([_]Io.Dir{ a, b }, &sides) |dir, *side| side.* = dir.readFileAlloc(io, name, gpa, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => null,
             else => |e| return e,
         };
-        defer gpa.free(theirs);
-        const ours = try b.readFileAlloc(io, name, gpa, .unlimited);
-        defer gpa.free(ours);
-        try testing.expectEqualStrings(theirs, ours);
+        try testing.expectEqualStrings(sides[0] orelse "(not shallow)", sides[1] orelse "(not shallow)");
     }
     const checked = try git(gpa, io, b, env, &.{ "fsck", "--no-dangling" });
     gpa.free(checked);

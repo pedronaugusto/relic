@@ -1624,12 +1624,12 @@ const Twin = struct {
         }
         // `status --branch` says HEAD's commit (`branch.oid`, `rev-parse
         // HEAD`) and what HEAD names (`branch.head`, `symbolic-ref -q
-        // HEAD`) in the status's own process.
+        // HEAD`) in the status's own process, and the mode and object of
+        // every index entry that is not that commit's.
         for ([_][]const []const u8{
             refs_args.items,
             &.{ "status", "--porcelain=v2", "--branch" },
             &.{ "reflog", "show", "--format=%H %gs", "HEAD" },
-            &.{ "ls-files", "-s" },
         }) |args| {
             const a = try gitOrFailed(io, &t.git, args);
             defer gpa.free(a);

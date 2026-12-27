@@ -143,17 +143,47 @@ pub const Repo = struct {
     /// conflict stages kept: a refresh that meets one goes on past it.
     ///
     /// The submodules' only where the copy has one checked out, a `.git`
-    /// below its top: `git submodule` is still a shell script, which costs
-    /// fifteen times another git command on macOS and starts MSYS's bash on
-    /// Windows, and the sweeps that copy a repository with none for each of
-    /// their runs ran past the 120 s bound there (push run 44642088256).
+    /// below its top, and by a git of its own each: `git submodule` is still
+    /// a shell script, which costs fifteen times another git command on macOS
+    /// and starts MSYS's bash on Windows.
     pub fn copyOf(gpa: Allocator, io: Io, source: *const Repo) !Repo {
         var nested: usize = 0;
         var repo = try copied(gpa, io, source, &nested);
         errdefer repo.deinit();
-        try repo.exec(io, &.{ "update-index", "-q", "--unmerged", "--refresh" });
-        if (nested != 0) try repo.exec(io, &.{ "submodule", "foreach", "--quiet", "--recursive", "git update-index -q --unmerged --refresh" });
+        try repo.refresh(io, nested != 0);
         return repo;
+    }
+
+    /// The index refreshed, and under `submodules` that of each submodule
+    /// checked out below, for a copy whose files are new to the file system.
+    pub fn refresh(r: *Repo, io: Io, submodules: bool) !void {
+        try r.exec(io, &.{ "update-index", "-q", "--unmerged", "--refresh" });
+        if (submodules) try r.refreshSubmodules(io, ".");
+    }
+
+    /// The index of every submodule checked out below `above` refreshed, as
+    /// `git submodule foreach --recursive` would have it done, for one git
+    /// each and no shell.
+    fn refreshSubmodules(r: *Repo, io: Io, above: []const u8) anyerror!void {
+        const dir = try r.dir.openDir(io, above, .{});
+        defer dir.close(io);
+        var opened = try repo_mod.Repository.open(r.gpa, io, dir, .{ .discover = false });
+        defer opened.deinit(io);
+        var index = try opened.openIndex(io);
+        defer index.deinit();
+        for (index.items()) |entry| {
+            if (entry.mode != .gitlink or entry.stage != 0) continue;
+            const path = try r.gpa.print("{s}/{s}", .{ above, entry.path });
+            defer r.gpa.free(path);
+            const git_dir = try r.gpa.print("{s}/.git", .{path});
+            defer r.gpa.free(git_dir);
+            r.dir.access(io, git_dir, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => |e| return e,
+            };
+            try r.exec(io, &.{ "-C", path, "update-index", "-q", "--unmerged", "--refresh" });
+            try r.refreshSubmodules(io, path);
+        }
     }
 
     /// `copyOf` without the refresh: every index's stat data still
@@ -200,10 +230,74 @@ pub const Repo = struct {
             const stat = try from.statFile(io, entry.path, .{});
             try fs.setTimestamps(io, to, entry.path, .{ .modify_timestamp = .{ .new = stat.mtime } });
         }
-        if (source.isolated) |map| for ([_][]const u8{ "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE" }) |name| {
-            if (map.get(name)) |value| try repo.isolated.?.put(name, value);
-        };
+        try repo.takeDates(source);
         return repo;
+    }
+
+    /// `copyOf` the repository `build` makes for `args`, which it makes the
+    /// first time a test process asks for that one and which is kept to the
+    /// process's end: a fixture several tests start from, or several cases of
+    /// one, is some dozen processes of git's, and a copy is one for each index.
+    /// `build` takes the allocator the kept repository is made with, past
+    /// every test's leak check, and then `args`. The dates its environment
+    /// fixes are the copy's as well, and what names the kept repository's
+    /// directory names the copy's (`moveNames`), so no test meets another's.
+    pub fn copyOfKept(gpa: Allocator, io: Io, comptime build: anytype, comptime args: anytype) !Repo {
+        const Kept = struct {
+            var repo: ?Repo = null;
+
+            fn get() !*const Repo {
+                if (repo == null) repo = try @call(.auto, build, .{std.heap.page_allocator} ++ args);
+                return &repo.?;
+            }
+        };
+        const source = try Kept.get();
+        var nested: usize = 0;
+        var repo = try copied(gpa, io, source, &nested);
+        errdefer repo.deinit();
+        try repo.moveNames(io, source, &repo);
+        try repo.refresh(io, nested != 0);
+        try repo.takeDates(source);
+        return repo;
+    }
+
+    /// Every file of this copy outside an object database that names `from`'s
+    /// directory by its path (a submodule's or a remote's url, a linked
+    /// worktree's `gitdir`, an alternate, a reflog's words) made to name
+    /// `to`'s; the two names are as long. An index that names it is refused:
+    /// its checksum would be another's.
+    pub fn moveNames(r: *Repo, io: Io, from: *const Repo, to: *const Repo) !void {
+        var walker = try r.dir.walk(r.gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or inObjectFile(entry.path)) continue;
+            const text = try r.readFile(io, entry.path);
+            defer r.gpa.free(text);
+            if (std.mem.find(u8, text, &from.tmp.sub_path) == null) continue;
+            if (std.mem.eql(u8, entry.basename, "index")) return error.IndexNamesDirectory;
+            const own = try std.mem.replaceOwned(u8, r.gpa, text, &from.tmp.sub_path, &to.tmp.sub_path);
+            defer r.gpa.free(own);
+            try r.dir.writeFile(io, .{ .sub_path = entry.path, .data = own });
+        }
+    }
+
+    /// Whether `path` is a loose object's or a pack's, which hold no names of
+    /// places, unlike `objects/info/alternates`.
+    fn inObjectFile(path: []const u8) bool {
+        var parts = std.mem.tokenizeAny(u8, path, "/\\");
+        while (parts.next()) |part| if (std.mem.eql(u8, part, "objects")) {
+            const below = parts.next() orelse return false;
+            return !std.mem.eql(u8, below, "info");
+        };
+        return false;
+    }
+
+    /// The commit dates `source`'s environment fixes, fixed in this one's.
+    fn takeDates(r: *Repo, source: *const Repo) !void {
+        const map = source.isolated orelse return;
+        for ([_][]const u8{ "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE" }) |name| {
+            if (map.get(name)) |value| try r.isolated.?.put(name, value);
+        }
     }
 
     /// Remove the directory and release everything.
@@ -1083,7 +1177,8 @@ pub fn corpusCases(full: usize) usize {
 /// path under `to`, the same to the byte: a twin of a tree git built, for
 /// less than building it again takes. A link is copied as the link, its
 /// target as it is written and not followed. A tree with anything else in
-/// it is refused.
+/// it is refused. The sample hooks `git init` writes, fourteen files that
+/// nothing runs, are left out.
 pub fn copyTree(gpa: Allocator, io: Io, from: Io.Dir, to: Io.Dir) !void {
     _ = try copyTreeCounting(gpa, io, from, to);
 }
@@ -1116,6 +1211,7 @@ fn copyTreeCounting(gpa: Allocator, io: Io, from: Io.Dir, to: Io.Dir) !usize {
     var walker = try from.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.basename, ".sample") and std.mem.eql(u8, Io.Dir.path.basename(Io.Dir.path.dirname(entry.path) orelse ""), "hooks")) continue;
         if (std.mem.eql(u8, entry.basename, ".git") and entry.path.len != ".git".len) nested += 1;
         switch (entry.kind) {
             .directory => try to.createDirPath(io, entry.path),

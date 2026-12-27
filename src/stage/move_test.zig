@@ -19,7 +19,11 @@ const gpa = std.testing.allocator;
 /// Files and directories `mv` sorts: clean ones, one changed in the working
 /// tree, one staged and never committed, one untracked, two directories.
 fn fixture() !testgit.Repo {
-    var repo = try testgit.Repo.init(gpa, io, &.{});
+    return testgit.Repo.copyOfKept(gpa, io, buildFixture, .{});
+}
+
+fn buildFixture(kept: std.mem.Allocator) !testgit.Repo {
+    var repo = try testgit.Repo.init(kept, io, &.{});
     errdefer repo.deinit();
     for ([_][]const u8{ "a.txt", "m.txt", "dir/b.txt", "dir/sub/c.txt", "other/o.txt" }) |path| try repo.writeFile(io, path, "first\n");
     try repo.exec(io, &.{ "add", "." });
@@ -274,7 +278,11 @@ test "a .gitmodules only touched is staged as its filter reads it, and one edite
 /// `remove_test`'s two submodules, a tracked directory `deps`, and with
 /// `absorbed` their `.git` directories moved into the superproject's.
 fn withSubmodules(absorbed: bool) !testgit.Repo {
-    var repo = try remove_test.submodules(.none);
+    return if (absorbed) testgit.Repo.copyOfKept(gpa, io, buildWithSubmodules, .{true}) else testgit.Repo.copyOfKept(gpa, io, buildWithSubmodules, .{false});
+}
+
+fn buildWithSubmodules(kept: std.mem.Allocator, absorbed: bool) !testgit.Repo {
+    var repo = try remove_test.submodulesFor(kept, .none);
     errdefer repo.deinit();
     try repo.writeFile(io, "deps/keep", "keep\n");
     try repo.exec(io, &.{ "add", "deps" });

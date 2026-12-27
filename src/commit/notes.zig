@@ -1903,6 +1903,55 @@ const Twin = struct {
         }
     }
 
+    /// Two copies of the repository git makes once for a test process, whose
+    /// `refs/notes/commits` and `refs/notes/other` went apart over the blobs
+    /// of `o0` to `o7`.
+    fn initDiverged(gpa: Allocator, io: Io, t: *Twin, format: testgit.RefFormat) !void {
+        t.env = try testgit.datedEnv(gpa, fixture_when);
+        errdefer t.env.deinit();
+        t.git = try diverged(gpa, io, format);
+        errdefer t.git.deinit();
+        t.ours = try diverged(gpa, io, format);
+        t.git.environ = &t.env;
+        t.ours.environ = &t.env;
+    }
+
+    fn diverged(gpa: Allocator, io: Io, format: testgit.RefFormat) !testgit.Repo {
+        return switch (format) {
+            inline else => |f| testgit.Repo.copyOfKept(gpa, io, buildDiverged, .{f}),
+        };
+    }
+
+    fn buildDiverged(kept: Allocator, format: testgit.RefFormat) !testgit.Repo {
+        const io = std.testing.io;
+        var t: Twin = undefined;
+        try Twin.init(kept, io, &t, format, 8);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        var objects: [8]Oid = undefined;
+        try t.blobs(io, &objects);
+        // The same base, then each side changes, adds and deletes notes.
+        const r = &t.git;
+        for (objects[0..5], 0..) |o, i| {
+            const msg = try kept.print("base {d}\nshared", .{i});
+            defer kept.free(msg);
+            try r.exec(io, &.{ "notes", "add", "-m", msg, hexOf(o, &hex) });
+        }
+        try r.exec(io, &.{ "update-ref", "refs/notes/other", "refs/notes/commits" });
+        try r.exec(io, &.{ "notes", "add", "-f", "-m", "local 0\nshared", hexOf(objects[0], &hex) });
+        try r.exec(io, &.{ "notes", "remove", hexOf(objects[1], &hex) });
+        try r.exec(io, &.{ "notes", "add", "-m", "local new", hexOf(objects[5], &hex) });
+        try r.exec(io, &.{ "notes", "add", "-f", "-m", "same both", hexOf(objects[3], &hex) });
+        try r.exec(io, &.{ "notes", "--ref=other", "add", "-f", "-m", "remote 0\nshared", hexOf(objects[0], &hex) });
+        try r.exec(io, &.{ "notes", "--ref=other", "add", "-f", "-m", "remote 1", hexOf(objects[1], &hex) });
+        try r.exec(io, &.{ "notes", "--ref=other", "remove", hexOf(objects[2], &hex) });
+        try r.exec(io, &.{ "notes", "--ref=other", "add", "-f", "-m", "same both", hexOf(objects[3], &hex) });
+        try r.exec(io, &.{ "notes", "--ref=other", "add", "-m", "remote new", hexOf(objects[6], &hex) });
+        try r.exec(io, &.{ "notes", "--ref=other", "add", "-m", "remote add", hexOf(objects[5], &hex) });
+        t.ours.deinit();
+        t.git.environ = null;
+        return t.git;
+    }
+
     fn deinit(t: *Twin) void {
         t.ours.deinit();
         t.git.deinit();
@@ -2185,30 +2234,9 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
             const strategies = [_]?Strategy{ .ours, .theirs, .@"union", .cat_sort_uniq, .manual, null };
             for (strategies) |strategy| {
                 var t: Twin = undefined;
-                try Twin.init(gpa, io, &t, format, 8);
+                try Twin.initDiverged(gpa, io, &t, format);
                 defer t.deinit();
                 var hex: [hash.max_hex_len]u8 = undefined;
-                var objects: [8]Oid = undefined;
-                try t.blobs(io, &objects);
-                // The same base, then each side changes, adds and deletes notes.
-                for ([_]*testgit.Repo{ &t.git, &t.ours }) |r| {
-                    for (objects[0..5], 0..) |o, i| {
-                        const msg = try gpa.print("base {d}\nshared", .{i});
-                        defer gpa.free(msg);
-                        try r.exec(io, &.{ "notes", "add", "-m", msg, hexOf(o, &hex) });
-                    }
-                    try r.exec(io, &.{ "update-ref", "refs/notes/other", "refs/notes/commits" });
-                    try r.exec(io, &.{ "notes", "add", "-f", "-m", "local 0\nshared", hexOf(objects[0], &hex) });
-                    try r.exec(io, &.{ "notes", "remove", hexOf(objects[1], &hex) });
-                    try r.exec(io, &.{ "notes", "add", "-m", "local new", hexOf(objects[5], &hex) });
-                    try r.exec(io, &.{ "notes", "add", "-f", "-m", "same both", hexOf(objects[3], &hex) });
-                    try r.exec(io, &.{ "notes", "--ref=other", "add", "-f", "-m", "remote 0\nshared", hexOf(objects[0], &hex) });
-                    try r.exec(io, &.{ "notes", "--ref=other", "add", "-f", "-m", "remote 1", hexOf(objects[1], &hex) });
-                    try r.exec(io, &.{ "notes", "--ref=other", "remove", hexOf(objects[2], &hex) });
-                    try r.exec(io, &.{ "notes", "--ref=other", "add", "-f", "-m", "same both", hexOf(objects[3], &hex) });
-                    try r.exec(io, &.{ "notes", "--ref=other", "add", "-m", "remote new", hexOf(objects[6], &hex) });
-                    try r.exec(io, &.{ "notes", "--ref=other", "add", "-m", "remote add", hexOf(objects[5], &hex) });
-                }
                 var repo = try Repository.open(gpa, io, t.ours.dir, .{});
                 defer repo.deinit(io);
                 var args: std.ArrayList([]const u8) = .empty;

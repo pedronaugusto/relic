@@ -43,12 +43,6 @@ const who: object.Signature = .{
     .offset_minutes = 0,
 };
 
-/// The name of a temporary repository's directory, which is a sibling of
-/// every other one, so `../<name>` is a url from one to another.
-fn dirName(r: *const testgit.Repo) []const u8 {
-    return &r.tmp.sub_path;
-}
-
 fn absolute(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
     var buf: [4096]u8 = undefined;
     const len = try dir.realPath(io, &buf);
@@ -58,48 +52,110 @@ fn absolute(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
 }
 
 /// `inner`, `lib` holding it at `deep/inner`, and `super` holding `lib` at
-/// `vendor/lib`, populated all the way down.
+/// `vendor/lib`, populated all the way down: three repositories beside each
+/// other in one directory, so `../inner` is a url from one to another.
+///
+/// git builds them once for the test process (`builtFixture`), and each
+/// fixture is a copy: building them is three clones of submodules, by a shell
+/// script, and some thirty other processes of git's.
 const Fixture = struct {
+    /// The directory they are in, and their environment.
+    owner: testgit.Repo,
     inner: testgit.Repo,
     lib: testgit.Repo,
     super: testgit.Repo,
 
     fn init(gpa: Allocator, io: Io) !Fixture {
-        var inner = try testgit.Repo.init(gpa, io, &.{});
-        errdefer inner.deinit();
-        try inner.writeFile(io, "i.txt", "inner\n");
-        try inner.exec(io, &.{ "add", "-A" });
-        try inner.exec(io, &.{ "commit", "-q", "-m", "inner" });
+        const built = try builtFixture(io);
+        var owner = try testgit.Repo.copyOfUnrefreshed(gpa, io, &built.fixture.owner);
+        errdefer owner.deinit();
+        try owner.moveNames(io, &built.fixture.owner, &owner);
+        var f = try open(owner, io);
+        errdefer for (f.repositories()) |repo| repo.dir.close(io);
+        for (f.repositories()) |repo| try repo.refresh(io, true);
+        return f;
+    }
 
-        var lib = try testgit.Repo.init(gpa, io, &.{});
-        errdefer lib.deinit();
-        try lib.writeFile(io, "l.txt", "lib\n");
-        try lib.exec(io, &.{ "add", "-A" });
-        const inner_url = try gpa.print("../{s}", .{dirName(&inner)});
-        defer gpa.free(inner_url);
-        try lib.exec(io, &.{ "submodule", "add", "-q", inner_url, "deep/inner" });
-        try lib.exec(io, &.{ "commit", "-q", "-m", "lib" });
+    fn open(owner: testgit.Repo, io: Io) !Fixture {
+        var dirs: [3]Io.Dir = undefined;
+        for ([_][]const u8{ "inner", "lib", "super" }, &dirs, 0..) |name, *dir, n| {
+            errdefer for (dirs[0..n]) |made| made.close(io);
+            dir.* = try owner.dir.openDir(io, name, .{ .iterate = true });
+        }
+        var f: Fixture = .{ .owner = owner, .inner = owner, .lib = owner, .super = owner };
+        for (f.repositories(), dirs) |repo, dir| repo.dir = dir;
+        return f;
+    }
 
-        var super = try testgit.Repo.init(gpa, io, &.{});
-        errdefer super.deinit();
-        try super.writeFile(io, "s.txt", "super\n");
-        try super.exec(io, &.{ "add", "-A" });
-        try super.exec(io, &.{ "commit", "-q", "-m", "super" });
-        const lib_url = try gpa.print("../{s}", .{dirName(&lib)});
-        defer gpa.free(lib_url);
-        try super.exec(io, &.{ "submodule", "add", "-q", lib_url, "vendor/lib" });
-        try super.exec(io, &.{ "commit", "-q", "-m", "add lib" });
-        try super.exec(io, &.{ "submodule", "update", "-q", "--init", "--recursive" });
-        return .{ .inner = inner, .lib = lib, .super = super };
+    fn repositories(f: *Fixture) [3]*testgit.Repo {
+        return .{ &f.inner, &f.lib, &f.super };
+    }
+
+    /// The fixture as git builds it, in `owner`'s directory.
+    fn build(owner: *testgit.Repo, io: Io) !Fixture {
+        for ([_][]const u8{ "inner", "lib", "super" }) |name| try owner.exec(io, &.{ "init", "-q", "-b", "main", name });
+        var f = try open(owner.*, io);
+        errdefer for (f.repositories()) |repo| repo.dir.close(io);
+        try f.inner.writeFile(io, "i.txt", "inner\n");
+        try f.inner.exec(io, &.{ "add", "-A" });
+        try f.inner.exec(io, &.{ "commit", "-q", "-m", "inner" });
+
+        try f.lib.writeFile(io, "l.txt", "lib\n");
+        try f.lib.exec(io, &.{ "add", "-A" });
+        try f.lib.exec(io, &.{ "submodule", "add", "-q", "../inner", "deep/inner" });
+        try f.lib.exec(io, &.{ "commit", "-q", "-m", "lib" });
+
+        try f.super.writeFile(io, "s.txt", "super\n");
+        try f.super.exec(io, &.{ "add", "-A" });
+        try f.super.exec(io, &.{ "commit", "-q", "-m", "super" });
+        try f.super.exec(io, &.{ "submodule", "add", "-q", "../lib", "vendor/lib" });
+        try f.super.exec(io, &.{ "commit", "-q", "-m", "add lib" });
+        try f.super.exec(io, &.{ "submodule", "update", "-q", "--init", "--recursive" });
+        return f;
+    }
+
+    /// Whether each repository's branch is at the commit git built it with.
+    fn asBuilt(f: *Fixture, io: Io, built: *BuiltFixture) !bool {
+        for (f.repositories(), built.fixture.repositories()) |repo, as| for ([_][]const u8{ ".git/HEAD", ".git/refs/heads/main" }) |path| {
+            const now = try repo.readFile(io, path);
+            defer repo.gpa.free(now);
+            const then = try as.readFile(io, path);
+            defer as.gpa.free(then);
+            if (!std.mem.eql(u8, now, then)) return false;
+        };
+        return true;
     }
 
     fn deinit(f: *Fixture) void {
-        f.super.deinit();
-        f.lib.deinit();
-        f.inner.deinit();
+        for (f.repositories()) |repo| repo.dir.close(testing.io);
+        f.owner.deinit();
         f.* = undefined;
     }
 };
+
+/// The fixture git built and its two clones of `super`, kept for the copies.
+const BuiltFixture = struct {
+    fixture: Fixture,
+    /// Without its submodules, and with every one.
+    clones: [2]Clone,
+};
+
+var built_fixture: ?BuiltFixture = null;
+
+fn builtFixture(io: Io) !*BuiltFixture {
+    if (built_fixture) |*built| return built;
+    // Kept to the run's end, past every test's leak check.
+    const gpa = std.heap.page_allocator;
+    var owner = try testgit.Repo.init(gpa, io, &.{});
+    errdefer owner.deinit();
+    // The directory is no repository, only what holds three.
+    try owner.dir.deleteTree(io, ".git");
+    var fixture = try Fixture.build(&owner, io);
+    var alone = try Clone.init(gpa, io, &fixture.super, false);
+    errdefer alone.deinit(io);
+    built_fixture = .{ .fixture = fixture, .clones = .{ alone, try Clone.init(gpa, io, &fixture.super, true) } };
+    return &built_fixture.?;
+}
 
 /// A clone of a repository, in a directory of its own beside the others.
 const Clone = struct {
@@ -118,6 +174,21 @@ const Clone = struct {
         }
         var git = owner;
         git.dir = try owner.dir.openDir(io, "c", .{ .iterate = true });
+        return .{ .owner = owner, .git = git };
+    }
+
+    /// A clone of `f`'s `super`: a copy of the one git made where `f` is still
+    /// as built, and git's own where a test has committed to it.
+    fn of(gpa: Allocator, io: Io, f: *Fixture, recursive: bool) !Clone {
+        const built = try builtFixture(io);
+        if (!try f.asBuilt(io, built)) return init(gpa, io, &f.super, recursive);
+        var owner = try testgit.Repo.copyOfUnrefreshed(gpa, io, &built.clones[@intFromBool(recursive)].owner);
+        errdefer owner.deinit();
+        try owner.moveNames(io, &built.fixture.owner, &f.owner);
+        var git = owner;
+        git.dir = try owner.dir.openDir(io, "c", .{ .iterate = true });
+        errdefer git.dir.close(io);
+        try git.refresh(io, true);
         return .{ .owner = owner, .git = git };
     }
 
@@ -423,7 +494,7 @@ test "an unpopulated submodule stays recorded, and a removed one is staged as re
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var c = try Clone.init(gpa, io, &f.super, false);
+    var c = try Clone.of(gpa, io, &f, false);
     defer c.deinit(io);
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
@@ -474,7 +545,7 @@ test "checkout makes an empty directory for a gitlink and takes an empty one awa
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var c = try Clone.init(gpa, io, &f.super, false);
+    var c = try Clone.of(gpa, io, &f, false);
     defer c.deinit(io);
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
@@ -576,7 +647,7 @@ test "git submodule status and this agree in every state" {
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
 
-    var c = try Clone.init(gpa, io, &f.super, false);
+    var c = try Clone.of(gpa, io, &f, false);
     defer c.deinit(io);
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
@@ -639,9 +710,9 @@ test "init writes .git/config byte for byte as git submodule init writes it" {
     try f.super.exec(io, &.{ "config", "-f", ".gitmodules", "submodule.vendor/lib.update", "rebase" });
     try f.super.exec(io, &.{ "commit", "-q", "-am", "rebase it" });
 
-    var ours = try Clone.init(gpa, io, &f.super, false);
+    var ours = try Clone.of(gpa, io, &f, false);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, false);
+    var theirs = try Clone.of(gpa, io, &f, false);
     defer theirs.deinit(io);
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
@@ -669,9 +740,9 @@ test "a name holding a quote and a backslash is registered, synced and removed a
     try f.super.exec(io, &.{ "config", "-f", ".gitmodules", "--rename-section", "submodule.vendor/lib", "submodule.we\"ird\\name" });
     try f.super.exec(io, &.{ "commit", "-q", "-am", "rename it" });
 
-    var ours = try Clone.init(gpa, io, &f.super, false);
+    var ours = try Clone.of(gpa, io, &f, false);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, false);
+    var theirs = try Clone.of(gpa, io, &f, false);
     defer theirs.deinit(io);
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
@@ -747,9 +818,9 @@ test "git 2.56, sync sets the url of the submodule's remote whose url is the .gi
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
 
     // `.gitmodules` names `alias:lib`, which the submodule rewrites to the
@@ -777,9 +848,9 @@ test "sync rewrites both urls as git submodule sync --recursive does" {
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
 
     // The superproject's .gitmodules points somewhere else now, and the
@@ -805,9 +876,9 @@ test "deinit leaves what git submodule deinit leaves, and refuses local changes 
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
@@ -863,9 +934,9 @@ test "deinit refuses a submodule's directory that holds files and no repository,
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, false);
+    var ours = try Clone.of(gpa, io, &f, false);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, false);
+    var theirs = try Clone.of(gpa, io, &f, false);
     defer theirs.deinit(io);
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
@@ -895,9 +966,9 @@ test "deinit refuses a submodule whose own submodule has changes, whatever its s
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
     var repo = try ours.open(gpa, io);
     defer repo.deinit(io);
@@ -917,7 +988,7 @@ test "deinit refuses a submodule whose own unpopulated submodule holds files" {
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, false);
+    var ours = try Clone.of(gpa, io, &f, false);
     defer ours.deinit(io);
     try ours.git.exec(io, &.{ "submodule", "update", "-q", "--init" });
     try ours.git.writeFile(io, "vendor/lib/deep/inner/notes", "mine\n");
@@ -932,9 +1003,9 @@ test "deinit of a submodule with its .git directory in place finds the changes i
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, false);
+    var ours = try Clone.of(gpa, io, &f, false);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, false);
+    var theirs = try Clone.of(gpa, io, &f, false);
     defer theirs.deinit(io);
     const lib_url = try absolute(gpa, io, f.lib.dir);
     defer gpa.free(lib_url);
@@ -974,9 +1045,9 @@ test "absorbgitdirs moves nested .git directories where git moves them" {
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, false);
+    var ours = try Clone.of(gpa, io, &f, false);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, false);
+    var theirs = try Clone.of(gpa, io, &f, false);
     defer theirs.deinit(io);
 
     // The layout from before absorbing existed: each submodule a clone
@@ -1026,9 +1097,9 @@ test "update brings a deinitialised submodule back without a fetch, as git does"
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
     for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
         try g.exec(io, &.{ "submodule", "deinit", "-q", "--all" });
@@ -1072,7 +1143,7 @@ test "update checks out the recorded commit, and refuses what it will not do by 
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var c = try Clone.init(gpa, io, &f.super, true);
+    var c = try Clone.of(gpa, io, &f, true);
     defer c.deinit(io);
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
@@ -1139,9 +1210,9 @@ test "update and a status run a submodule's own filters, required and not, as gi
     try f.lib.exec(io, &.{ "commit", "-q", "-m", "filtered" });
     try f.super.exec(io, &.{ "submodule", "update", "-q", "--remote", "vendor/lib" });
     try f.super.exec(io, &.{ "commit", "-q", "-am", "lib filtered" });
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
 
     const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
@@ -1187,7 +1258,7 @@ test "update with no filters writes a submodule's files as they are stored, and 
     const smudge = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "lower");
     defer gpa.free(smudge);
     for ([_][]const u8{ "true", "false" }) |required| {
-        var ours = try Clone.init(gpa, io, &f.super, true);
+        var ours = try Clone.of(gpa, io, &f, true);
         defer ours.deinit(io);
         const g = &ours.git;
         // The filter comes once git has left the filtered file behind: a file
@@ -1263,7 +1334,7 @@ test "a !command update runs only with the permission to run programs" {
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var c = try Clone.init(gpa, io, &f.super, true);
+    var c = try Clone.of(gpa, io, &f, true);
     defer c.deinit(io);
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
@@ -1316,9 +1387,9 @@ test "git 2.56, update --merge and --rebase merge the recorded commit into the s
         var env = try testgit.datedEnv(gpa, who.when_secs);
         defer env.deinit();
         var twins: [2]Clone = undefined;
-        twins[0] = try Clone.init(gpa, io, &f.super, true);
+        twins[0] = try Clone.of(gpa, io, &f, true);
         defer twins[0].deinit(io);
-        twins[1] = try Clone.init(gpa, io, &f.super, true);
+        twins[1] = try Clone.of(gpa, io, &f, true);
         defer twins[1].deinit(io);
 
         // Upstream, lib moves on and the superproject records it.
@@ -1437,7 +1508,7 @@ test "a merge and a rebase inside a submodule run the update's hooks when their 
         defer f.deinit();
         var env = try testgit.datedEnv(gpa, who.when_secs);
         defer env.deinit();
-        var c = try Clone.init(gpa, io, &f.super, true);
+        var c = try Clone.of(gpa, io, &f, true);
         defer c.deinit(io);
         try recordUpstream(&f, io, "u.txt", "upstream\n");
         {
@@ -1492,7 +1563,7 @@ test "a hook that refuses a merge or a rebase inside a submodule is named with t
         defer f.deinit();
         var env = try testgit.datedEnv(gpa, who.when_secs);
         defer env.deinit();
-        var c = try Clone.init(gpa, io, &f.super, true);
+        var c = try Clone.of(gpa, io, &f, true);
         defer c.deinit(io);
         try recordUpstream(&f, io, "u.txt", "upstream\n");
         {
@@ -1604,7 +1675,7 @@ test "a merge inside a submodule that fails before its index is written names th
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var c = try Clone.init(gpa, io, &f.super, true);
+    var c = try Clone.of(gpa, io, &f, true);
     defer c.deinit(io);
     try recordUpstream(&f, io, "kept", "upstream\n");
     {
@@ -1663,7 +1734,7 @@ test "a pull checks its submodules out with the hooks and the filters its merge 
         defer f.deinit();
         var env = try testgit.datedEnv(gpa, who.when_secs);
         defer env.deinit();
-        var c = try Clone.init(gpa, io, &f.super, true);
+        var c = try Clone.of(gpa, io, &f, true);
         defer c.deinit(io);
         try f.lib.writeFile(io, ".gitattributes", "u.txt filter=up\n");
         try recordUpstream(&f, io, "u.txt", "upstream\n");
@@ -1723,9 +1794,9 @@ test "git 2.56, an update runs each submodule's own post-checkout after its chec
         var env = try testgit.datedEnv(gpa, who.when_secs);
         defer env.deinit();
         var twins: [2]Clone = undefined;
-        twins[0] = try Clone.init(gpa, io, &f.super, true);
+        twins[0] = try Clone.of(gpa, io, &f, true);
         defer twins[0].deinit(io);
-        twins[1] = try Clone.init(gpa, io, &f.super, true);
+        twins[1] = try Clone.of(gpa, io, &f, true);
         defer twins[1].deinit(io);
 
         // Upstream, lib moves on and the superproject records it.
@@ -1850,7 +1921,7 @@ test "a submodule with no repository needs a clone, and a transport is where one
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var c = try Clone.init(gpa, io, &f.super, false);
+    var c = try Clone.of(gpa, io, &f, false);
     defer c.deinit(io);
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
@@ -1875,9 +1946,9 @@ test "update --init does not clone into a submodule path that already holds some
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, false);
+    var ours = try Clone.of(gpa, io, &f, false);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, false);
+    var theirs = try Clone.of(gpa, io, &f, false);
     defer theirs.deinit(io);
     for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| try g.writeFile(io, "vendor/lib/planted", "not the submodule's\n");
 
@@ -1898,9 +1969,9 @@ test "a linked worktree of the superproject clones its submodules into its own g
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
     for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
         try g.exec(io, &.{ "worktree", "add", "-q", "--detach", "../linked" });
@@ -2092,11 +2163,9 @@ test "a cancel that one submodule's clone meets is returned, and the next submod
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
     // A second submodule beside `vendor/lib`, so that two need a clone.
-    const inner_url = try gpa.print("../{s}", .{dirName(&f.inner)});
-    defer gpa.free(inner_url);
-    try f.super.exec(io, &.{ "submodule", "add", "-q", inner_url, "vendor/other" });
+    try f.super.exec(io, &.{ "submodule", "add", "-q", "../inner", "vendor/other" });
     try f.super.exec(io, &.{ "commit", "-q", "-m", "add other" });
-    var c = try Clone.init(gpa, io, &f.super, false);
+    var c = try Clone.of(gpa, io, &f, false);
     defer c.deinit(io);
     var repo = try c.open(gpa, io);
     defer repo.deinit(io);
@@ -2149,7 +2218,7 @@ test "a clone that stops partway leaves nothing behind: it is tried again as a c
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
     for ([_]submodule.TransportError{ error.TransportFailed, error.Canceled }) |err| {
-        var c = try Clone.init(gpa, io, &f.super, false);
+        var c = try Clone.of(gpa, io, &f, false);
         defer c.deinit(io);
         var repo = try c.open(gpa, io);
         defer repo.deinit(io);
@@ -2173,7 +2242,7 @@ test "a failed clone leaves what was in the submodule's git directory before it"
     const io = testing.io;
     var f = try Fixture.init(gpa, io);
     defer f.deinit();
-    var c = try Clone.init(gpa, io, &f.super, false);
+    var c = try Clone.of(gpa, io, &f, false);
     defer c.deinit(io);
     try c.git.writeFile(io, ".git/modules/vendor/lib/kept", "mine\n");
     var repo = try c.open(gpa, io);
@@ -2191,13 +2260,11 @@ test "an update goes on past a submodule with an untracked file in the way and n
     try f.inner.writeFile(io, "gen.txt", "generated\n");
     try f.inner.exec(io, &.{ "add", "-A" });
     try f.inner.exec(io, &.{ "commit", "-q", "-m", "gen" });
-    const url = try gpa.print("../{s}", .{dirName(&f.inner)});
-    defer gpa.free(url);
-    for ([_][]const u8{ "one", "two" }) |path| try f.super.exec(io, &.{ "submodule", "add", "-q", url, path });
+    for ([_][]const u8{ "one", "two" }) |path| try f.super.exec(io, &.{ "submodule", "add", "-q", "../inner", path });
     try f.super.exec(io, &.{ "commit", "-q", "-m", "one and two" });
-    var ours = try Clone.init(gpa, io, &f.super, true);
+    var ours = try Clone.of(gpa, io, &f, true);
     defer ours.deinit(io);
-    var theirs = try Clone.init(gpa, io, &f.super, true);
+    var theirs = try Clone.of(gpa, io, &f, true);
     defer theirs.deinit(io);
     for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
         for ([_][]const u8{ "one", "two" }) |path| try g.exec(io, &.{ "-C", path, "checkout", "-q", "HEAD~1" });
@@ -2491,9 +2558,9 @@ test "update keeps out of a submodule's working tree what its sparse checkout le
     try f.super.exec(io, &.{ "submodule", "update", "-q", "--remote", "vendor/lib" });
     try f.super.exec(io, &.{ "commit", "-q", "-am", "lib moved" });
     for ([_]bool{ false, true }) |force| {
-        var ours = try Clone.init(gpa, io, &f.super, true);
+        var ours = try Clone.of(gpa, io, &f, true);
         defer ours.deinit(io);
-        var theirs = try Clone.init(gpa, io, &f.super, true);
+        var theirs = try Clone.of(gpa, io, &f, true);
         defer theirs.deinit(io);
         for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
             try g.exec(io, &.{ "checkout", "-q", "HEAD~1" });
@@ -2526,9 +2593,9 @@ test "a submodule's .git directory that no repository opens in is kept by deinit
     const lib_url = try absolute(gpa, io, f.lib.dir);
     defer gpa.free(lib_url);
     for ([_][]const u8{ "HEAD", "refs" }) |damaged| {
-        var ours = try Clone.init(gpa, io, &f.super, false);
+        var ours = try Clone.of(gpa, io, &f, false);
         defer ours.deinit(io);
-        var theirs = try Clone.init(gpa, io, &f.super, false);
+        var theirs = try Clone.of(gpa, io, &f, false);
         defer theirs.deinit(io);
         for ([_]*testgit.Repo{ &ours.git, &theirs.git }) |g| {
             try g.dir.deleteDir(io, "vendor/lib");

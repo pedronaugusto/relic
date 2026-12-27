@@ -4,8 +4,8 @@
 //! fixed date, so a stash commit made here and one made by `git stash` in
 //! the other can be compared by name: the same name is the same bytes. What
 //! git reads back — `stash list`, `stash show -p`, `stash apply` — is asked
-//! of git, and what is left behind — `status --porcelain`, `ls-files -s`,
-//! the files themselves — is compared with what git left in the other twin.
+//! of git, and what is left behind — `status --porcelain=v2`, the files
+//! themselves — is compared with what git left in the other twin.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -161,10 +161,11 @@ const Twin = struct {
         try testing.expectEqualStrings(a, b);
     }
 
-    /// The state both working trees and indexes are compared in.
+    /// The state both working trees and indexes are compared in: `HEAD`'s
+    /// commit, and the mode and object of every index entry, each side's of
+    /// a conflict, that is not that commit's.
     fn expectSameState(t: *Twin, io: Io, paths: []const []const u8) !void {
-        try t.expectSame(io, &.{ "status", "--porcelain", "--untracked-files=all" });
-        try t.expectSame(io, &.{ "ls-files", "-s" });
+        try t.expectSame(io, &.{ "status", "--porcelain=v2", "--branch", "--untracked-files=all" });
         for (paths) |f| try t.expectSameFile(io, f);
     }
 
@@ -172,10 +173,32 @@ const Twin = struct {
         return Repository.open(gpa, io, t.relic.dir, .{});
     }
 
-    /// The history and the changes every test starts from: a commit of
-    /// three files, then a staged change, an unstaged change, a deletion, a
-    /// new staged file and an untracked one.
+    /// The history and the changes every test starts from, in twins still
+    /// empty: both made copies of the one git builds for the test process.
     fn setUp(t: *Twin, io: Io) !void {
+        const gpa = t.git.gpa;
+        inline for (.{ &t.git, &t.relic }) |side| {
+            var copy = switch (t.format) {
+                inline else => |format| try testgit.Repo.copyOfKept(gpa, io, buildSetUp, .{format}),
+            };
+            copy.environ = &t.environ;
+            side.deinit();
+            side.* = copy;
+        }
+    }
+
+    fn buildSetUp(kept: Allocator, format: Format) !testgit.Repo {
+        const io = testing.io;
+        const t = try Twin.create(kept, io, format);
+        try t.build(io);
+        t.relic.deinit();
+        t.git.environ = null;
+        return t.git;
+    }
+
+    /// A commit of three files, then a staged change, an unstaged change, a
+    /// deletion, a new staged file and an untracked one.
+    fn build(t: *Twin, io: Io) !void {
         try t.write(io, "a.txt", ten);
         try t.write(io, "b.txt", "bee\n");
         try t.write(io, "dir/c.txt", "sea\n");

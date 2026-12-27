@@ -19,7 +19,11 @@ const gpa = std.testing.allocator;
 /// A history with what `rm` sorts: clean files, one changed in the
 /// working tree, one staged, one both, a directory of files.
 fn fixture() !testgit.Repo {
-    var repo = try testgit.Repo.init(gpa, io, &.{});
+    return testgit.Repo.copyOfKept(gpa, io, buildFixture, .{});
+}
+
+fn buildFixture(kept: std.mem.Allocator) !testgit.Repo {
+    var repo = try testgit.Repo.init(kept, io, &.{});
     errdefer repo.deinit();
     for ([_][]const u8{ "clean.txt", "local.txt", "staged.txt", "both.txt", "dir/a.txt", "dir/sub/b.txt" }) |path| try repo.writeFile(io, path, "first\n");
     try repo.exec(io, &.{ "add", "." });
@@ -259,7 +263,24 @@ test "rm compares a file through the attributes its path has, as git's does" {
 pub const Change = enum { none, untracked, modified, gitmodules, ignored_untracked, unpopulated, unpopulated_file };
 
 pub fn submodules(change: Change) !testgit.Repo {
-    var repo = try testgit.Repo.init(gpa, io, &.{});
+    return submodulesFor(gpa, change);
+}
+
+/// `submodules`, the copy's memory from `owner`.
+pub fn submodulesFor(owner: std.mem.Allocator, change: Change) !testgit.Repo {
+    var repo = try twinOf(owner, try builtSubmodules());
+    errdefer repo.deinit();
+    try make(change, &repo);
+    return repo;
+}
+
+var built_submodules: ?testgit.Repo = null;
+
+/// The repository of `submodules(.none)`, built by git the first time a test
+/// asks for one and kept to the run's end, past every test's leak check.
+fn builtSubmodules() !*const testgit.Repo {
+    if (built_submodules) |*built| return built;
+    var repo = try testgit.Repo.init(std.heap.page_allocator, io, &.{});
     errdefer repo.deinit();
     try repo.writeFile(io, "top", "top\n");
     try repo.exec(io, &.{ "add", "-A" });
@@ -276,8 +297,8 @@ pub fn submodules(change: Change) !testgit.Repo {
         try repo.exec(io, &.{ "submodule", "add", "-q", url, name });
     }
     try repo.exec(io, &.{ "commit", "-q", "-m", "add subs" });
-    try make(change, &repo);
-    return repo;
+    built_submodules = repo;
+    return &built_submodules.?;
 }
 
 /// `change` made in `repo`, which is as `submodules(.none)` leaves it.
@@ -302,30 +323,12 @@ fn make(change: Change, repo: *testgit.Repo) !void {
 
 /// A copy of `built`, which is as `submodules(.none)` leaves it, for a
 /// quarter of the git commands building it again takes. git writes a submodule's
-/// URL into `.git/config` by its absolute path: the copy's is its own, and
-/// no file of the copy names `built`.
-fn twinOf(built: *const testgit.Repo) !testgit.Repo {
-    var repo = try testgit.Repo.copyOfUnrefreshed(gpa, io, built);
+/// URL into `.git/config` by its absolute path: the copy's is its own.
+fn twinOf(owner: std.mem.Allocator, built: *const testgit.Repo) !testgit.Repo {
+    var repo = try testgit.Repo.copyOfUnrefreshed(owner, io, built);
     errdefer repo.deinit();
-    const config = try repo.readFile(io, ".git/config");
-    defer gpa.free(config);
-    const own = try std.mem.replaceOwned(u8, gpa, config, &built.tmp.sub_path, &repo.tmp.sub_path);
-    defer gpa.free(own);
-    try repo.writeFile(io, ".git/config", own);
-    // `copyOf` asks `git submodule foreach` for these, a shell script.
-    try repo.exec(io, &.{ "-C", "sub", "update-index", "-q", "--refresh" });
-    try repo.exec(io, &.{ "-C", "other", "update-index", "-q", "--refresh" });
-    try repo.exec(io, &.{ "update-index", "-q", "--refresh" });
-    var walker = try repo.dir.walk(gpa);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        const text = try repo.readFile(io, entry.path);
-        defer gpa.free(text);
-        if (std.mem.find(u8, text, &built.tmp.sub_path) == null) continue;
-        std.debug.print("{s} names the repository it is a copy of\n", .{entry.path});
-        return error.TestUnexpectedResult;
-    }
+    try repo.moveNames(io, built, &repo);
+    try repo.refresh(io, true);
     return repo;
 }
 
@@ -344,12 +347,10 @@ test "rm takes a submodule's working tree and .gitmodules section as git's does"
         .{ .change = .unpopulated_file, .case = .{ .args = &.{ "--cached", "sub" }, .options = .{ .pathspecs = &.{"sub"}, .cached = true, .grants = .none } } },
         .{ .change = .gitmodules, .case = .{ .args = &.{"other"}, .options = .{ .pathspecs = &.{"other"}, .grants = .none } } },
     };
-    var built = try submodules(.none);
-    defer built.deinit();
     for (cases, 0..) |c, n| {
-        var theirs = try twinOf(&built);
+        var theirs = try submodules(.none);
         defer theirs.deinit();
-        var ours = try twinOf(&built);
+        var ours = try submodules(.none);
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |repo| try make(c.change, repo);
         try compare(&theirs, &ours, n, c.case);
@@ -360,12 +361,10 @@ test "rm takes a submodule's working tree and .gitmodules section as git's does"
 const IgnoredBy = enum { modules, config, diff };
 
 test "rm looks for a submodule's changes whatever an ignore setting says, as git's does" {
-    var built = try submodules(.none);
-    defer built.deinit();
     for ([_][]const u8{ "all", "dirty", "untracked" }) |ignore| for ([_]Change{ .untracked, .modified }) |change| for ([_]IgnoredBy{ .modules, .config, .diff }, 0..) |where, n| {
-        var theirs = try twinOf(&built);
+        var theirs = try submodules(.none);
         defer theirs.deinit();
-        var ours = try twinOf(&built);
+        var ours = try submodules(.none);
         defer ours.deinit();
         for ([_]*testgit.Repo{ &theirs, &ours }) |repo| {
             switch (where) {
@@ -386,7 +385,11 @@ test "rm looks for a submodule's changes whatever an ignore setting says, as git
 /// `submodules(.none)` with a submodule `deep` in `sub`, which `sub`'s
 /// `.gitmodules` says to ignore, both `.git` directories in place.
 fn nestedSubmodule() !testgit.Repo {
-    var repo = try submodules(.none);
+    return testgit.Repo.copyOfKept(gpa, io, buildNestedSubmodule, .{});
+}
+
+fn buildNestedSubmodule(kept: std.mem.Allocator) !testgit.Repo {
+    var repo = try submodulesFor(kept, .none);
     errdefer repo.deinit();
     try repo.exec(io, &.{ "init", "-q", "-b", "main", "sub/deep" });
     try repo.writeFile(io, "sub/deep/d", "d\n");
@@ -454,7 +457,11 @@ test "rm leaves a submodule's directory that holds files and no repository, as g
 
 /// `submodules(.none)` stopped in a merge that conflicts on `sub`.
 fn conflictedSubmodule() !testgit.Repo {
-    var repo = try submodules(.none);
+    return testgit.Repo.copyOfKept(gpa, io, buildConflictedSubmodule, .{});
+}
+
+fn buildConflictedSubmodule(kept: std.mem.Allocator) !testgit.Repo {
+    var repo = try submodulesFor(kept, .none);
     errdefer repo.deinit();
     try repo.exec(io, &.{ "checkout", "-q", "-b", "other-side" });
     try repo.writeFile(io, "sub/theirs", "theirs\n");
@@ -469,7 +476,7 @@ fn conflictedSubmodule() !testgit.Repo {
     try repo.exec(io, &.{ "-C", "sub", "commit", "-q", "-m", "ours" });
     try repo.exec(io, &.{ "commit", "-q", "-a", "-m", "ours" });
     var merged = try repo.capture(io, &.{ "merge", "-q", "other-side" });
-    defer merged.deinit(gpa);
+    defer merged.deinit(kept);
     try std.testing.expect(merged.code != 0);
     return repo;
 }
@@ -561,7 +568,11 @@ test "rm refuses a submodule behind a symbolic link, as git's does" {
 /// `submodules(.none)` with an optional filter on `.gitmodules` that stores
 /// it in capitals.
 pub fn filteredGitmodules() !testgit.Repo {
-    var repo = try submodules(.none);
+    return testgit.Repo.copyOfKept(gpa, io, buildFilteredGitmodules, .{});
+}
+
+fn buildFilteredGitmodules(kept: std.mem.Allocator) !testgit.Repo {
+    var repo = try submodulesFor(kept, .none);
     errdefer repo.deinit();
     const clean = try testgit.fixtureCommand(gpa, suite.path(.process_fixture), "upper");
     defer gpa.free(clean);
@@ -574,7 +585,7 @@ pub fn filteredGitmodules() !testgit.Repo {
     try repo.exec(io, &.{ "add", "--renormalize", ".gitmodules" });
     try repo.exec(io, &.{ "commit", "-q", "-m", "filtered" });
     const stored = try repo.run(io, &.{ "show", ":.gitmodules" });
-    defer gpa.free(stored);
+    defer kept.free(stored);
     try std.testing.expect(std.mem.startsWith(u8, stored, "[SUBMODULE"));
     return repo;
 }
@@ -619,7 +630,11 @@ test "rm stages .gitmodules under the attributes it has, and refuses one with a 
 
 /// A cone-mode sparse checkout of `keep`: `out` is outside it.
 pub fn sparse() !testgit.Repo {
-    var repo = try testgit.Repo.init(gpa, io, &.{});
+    return testgit.Repo.copyOfKept(gpa, io, buildSparse, .{});
+}
+
+fn buildSparse(kept: std.mem.Allocator) !testgit.Repo {
+    var repo = try testgit.Repo.init(kept, io, &.{});
     errdefer repo.deinit();
     for ([_][]const u8{ "top.txt", "keep/k.txt", "out/o.txt" }) |path| try repo.writeFile(io, path, "first\n");
     try repo.exec(io, &.{ "add", "." });
