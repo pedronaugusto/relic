@@ -503,6 +503,42 @@ test "durable snapshots sync their closure and restored files before directories
     resetSyncs(h);
 }
 
+test "a store syncs what its durability says and nothing for its database's fsync, loose or packed" {
+    const gpa = testing.allocator;
+    const base = testing.io;
+    var folder = testing.tmpDir(.{ .iterate = true });
+    defer folder.cleanup();
+    // Past git's unpack limit: a hundred loose blobs, then packs.
+    for (0..120) |i| {
+        var name: [8]u8 = undefined;
+        const path = try std.mem.print(&name, "f{d}", .{i});
+        try folder.dir.writeFile(base, .{ .sub_path = path, .data = path });
+    }
+    const every: fs.Fsync = .{ .components = .full, .object_files = true };
+    for ([_]odb.Options{ .{}, .{ .fsync = every } }) |options| {
+        for ([_]fs.Durability{ .none, .durable }) |durability| {
+            errdefer std.debug.print("{t}, fsync {any}\n", .{ durability, options.fsync });
+            const h = try airlock_testing.Seam.create(gpa, base, .{});
+            defer h.destroy();
+            const io = h.io();
+            var private = testing.tmpDir(.{ .iterate = true });
+            defer private.cleanup();
+            var store = try snapshot.Store.open(gpa, io, private.dir, .{ .durability = durability, .odb = options });
+            defer store.deinit(io);
+            const saved = try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null });
+            try testing.expect(store.db.stats.loose_written > 0);
+            try testing.expect(store.db.stats.packed_written > 0);
+            const writing = h.syncs();
+            // The second writes no object: what it syncs is its batch.
+            h.reset();
+            const again = try store.capture(io, .{ .folder = .of(folder.dir) }, .{ .programs = null });
+            try testing.expect(again.snapshot.tree.eql(saved.snapshot.tree));
+            try expect.equal(h.syncs(), writing);
+            try expect.equal(durability == .durable, writing > 0);
+        }
+    }
+}
+
 test "selected object durability syncs a used pack and index once" {
     const gpa = testing.allocator;
     const base = testing.io;

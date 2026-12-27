@@ -19,6 +19,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.merging.Options.not_put_back`, and `submodule.MergeOptions.not_put_back` for a merge inside a submodule, lists the files a stopped merge could not put back, a `merge.three_way.NotPutBack`.
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
 
+### Changed
+
+- A `worktree.snapshot.Store` with `.durability = .none`, the default, syncs nothing: its packs are no longer synced. Set `.durability = .durable` to have them, and everything else a snapshot needs, synced. `OpenOptions.odb.fsync` is not read.
+
 ### Fixed
 
 - A merge stopped before it is in the index puts back the files it had changed, as git's does; they were left as the merge wrote them.
@@ -30,6 +34,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A loose object or a pack entry that states more than its bytes can inflate to is refused before it has memory.
 - On Windows relic's credential cache daemon serves a client that connects just as one of its waits runs out; it could lose it.
 - On Windows a loose object is synced unless `core.fsyncObjectFiles` is `false`, and a set `core.fsync` starts with loose objects, as git has both there. They were left unsynced.
+- The objects a merge is made again with for `log --remerge-diff` are not synced under `core.fsync`, as git passes over them: they are thrown away.
 
 ## [0.32.1] - 2026-12-27
 

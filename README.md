@@ -217,11 +217,11 @@ This holds under `core.fsyncMethod=fsync`, the default here, and `batch`.
 
 Checkout's `durability = .durable` syncs the selected file bytes, including
 files whose writes were skipped, then their directories before success.
-The default is `.none`. A snapshot store opened with `.durability = .durable`
-also makes its entire owned tree/blob closure durable before returning an ID
-and uses durable checkout for restore. `Odb.makeDurable(io, roots)` gives
-other callers the same barrier for selected objects, including commit history
-and tag targets. Record an intent only after that barrier succeeds, and record
+The default is `.none`. A snapshot store syncs nothing unless it is opened with
+`.durability = .durable`, whatever `odb.fsync` is: then it makes its entire owned
+tree/blob closure durable before returning an ID and uses durable checkout for
+restore. `Odb.makeDurable(io, roots)` gives other callers the same barrier for
+selected objects, including commit history and tag targets. Record an intent only after that barrier succeeds, and record
 restoration only after durable checkout succeeds. A barrier failure is returned.
 
 Durable completion reads the object closure and opens and syncs each loose

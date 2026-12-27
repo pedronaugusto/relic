@@ -79,7 +79,11 @@ pub const Quarantine = struct {
         errdefer fs.removeLeftoverTree(io, objects, dir_name);
         var dir = try objects.openDir(io, dir_name, .{ .iterate = true });
         defer dir.close(io);
-        q.db = try Odb.openAt(gpa, io, dir, main.objectFormat(), main.settings());
+        var settings = main.settings();
+        // Thrown away with their directory, and so synced by nobody: git's
+        // `close_loose_object` passes over a database it `will_destroy`.
+        if (purpose == .remerge_diff) settings.fsync = .off;
+        q.db = try Odb.openAt(gpa, io, dir, main.objectFormat(), settings);
         errdefer q.db.deinit(io);
         try q.db.borrow(io, objects);
         // Its history ends where the repository's does.
@@ -315,6 +319,25 @@ test "what a quarantine held is durable under the repository's own names once it
         try expect.equal(case.syncs, seam.count(.sync_dir));
         try std.testing.expect(try main.exists(io, loose));
         try std.testing.expect(try main.exists(io, packed_name));
+    }
+}
+
+test "what a quarantine holds is synced as its repository's objects are, and not at all where it is thrown away" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const seam = try airlock_testing.Seam.create(gpa, std.testing.io, .{});
+    defer seam.destroy();
+    const io = seam.io();
+    var main = try Odb.openAt(gpa, io, tmp.dir, .sha1, .{ .fsync = .{ .components = .full } });
+    defer main.deinit(io);
+    for ([_]Quarantine.Purpose{ .incoming, .remerge_diff }) |purpose| {
+        errdefer std.debug.print("{t}\n", .{purpose});
+        var q = try Quarantine.begin(gpa, io, &main, purpose);
+        defer q.deinit(io);
+        seam.reset();
+        _ = try q.db.write(io, .blob, "loose\n");
+        try expect.equal(purpose == .incoming, seam.syncs() > 0);
     }
 }
 

@@ -69,6 +69,9 @@ pub const GitDir = struct {
     /// format the repository's own configuration names: the hash its
     /// objects are named with, and loose files and `packed-refs` or a
     /// stack under `reftable/`. What is on the disk has no say.
+    ///
+    /// It is for reading, as `head` does: what is written through it is
+    /// synced by relic's default and not by that repository's `core.fsync`.
     pub fn refStore(g: *GitDir, gpa: Allocator, io: Io) repository_format.ReadError!refs_mod.Store {
         const format = try repository_format.read(gpa, io, g.commonDirectory(), null);
         return refs_mod.Store.init(gpa, format.kind, g.gitDirectory(), g.commonDirectory(), .{ .format = format.ref_storage });

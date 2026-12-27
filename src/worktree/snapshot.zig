@@ -47,9 +47,13 @@ pub const Source = union(enum) {
 pub const OpenOptions = struct {
     /// Durable capture syncs the owned closure before returning its ID;
     /// restore syncs file bytes and directories before success. Off by
-    /// default because each barrier waits on storage.
+    /// default because each barrier waits on storage: nothing is synced
+    /// then, on any system.
     durability: fs.Durability = .none,
     kind: hash.Kind = .sha1,
+    /// How the store's database behaves. Its `fsync` is not read:
+    /// `core.fsync` is a repository's setting, for what git shares, and
+    /// nothing but its caller's reads this store.
     odb: odb.Options = .{},
 };
 
@@ -101,7 +105,9 @@ pub const Store = struct {
         const own_dir = owned.borrow().*;
         try own_dir.createDirPath(io, "objects/pack");
         try own_dir.createDirPath(io, "objects/info");
-        var db = try opening.openOwn(odb.Odb, gpa, io, own_dir, options.kind, options.odb);
+        var own_options = options.odb;
+        own_options.fsync = .off;
+        var db = try opening.openOwn(odb.Odb, gpa, io, own_dir, options.kind, own_options);
         errdefer db.deinit(io);
         return .{ .gpa = gpa, .dir = owned.move(), .db = db, .durability = options.durability };
     }
