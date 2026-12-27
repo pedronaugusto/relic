@@ -68,7 +68,7 @@
       "dispatch": true,
       "at_once": {
         "jobs": 14,
-        "macos": 1
+        "macos": 2
       },
       "jobs": [
         {
@@ -137,24 +137,24 @@
           "work": "e6f0c498fe367c9423b67595a9959de267dd0bab45cfcbf73c51e38dc3a4512f"
         },
         {
-          "name": "test (macos-latest, ReleaseSafe)",
+          "name": "test (macos-latest, ReleaseSafe) shard 1/2",
           "os": "macos-latest",
-          "work": "c32dbd1b3cc3c0ca58398e830f64c91f5da599775be2d189c1a6c19f988b88b4"
+          "work": "f2a143e9fdb0f814a6c3b2f903a3cdac3ac522dfe81aa489bf8eba3a9fc1239b"
         },
         {
-          "name": "test (windows-latest, ReleaseSafe) shard 1/3",
-          "os": "windows-latest",
-          "work": "05f93c5265362c43f7a09a41a86dfbf8e73cf2c258ecaa9c8482241e7b744555"
+          "name": "test (macos-latest, ReleaseSafe) shard 2/2",
+          "os": "macos-latest",
+          "work": "9d0eeb1392c18575bb4c5cd7039e4c1d55f3c9b2dcf40eaa3d4a8cf1fc1b8541"
         },
         {
-          "name": "test (windows-latest, ReleaseSafe) shard 2/3",
+          "name": "test (windows-latest, ReleaseSafe) shard 1/2",
           "os": "windows-latest",
-          "work": "972a6b4db7037280dafb0b3acfd6bfd0ae3772e1f61ba692757b86337d1c8867"
+          "work": "6e096aea974e451d4ccf4d15474aa451f6c4e711a4be17c1498db64bfaedabc0"
         },
         {
-          "name": "test (windows-latest, ReleaseSafe) shard 3/3",
+          "name": "test (windows-latest, ReleaseSafe) shard 2/2",
           "os": "windows-latest",
-          "work": "ae4bff2033a82c7e60e1d2d650c51ba6d23e8a7bf51d7e1e645bc2afd62749cf"
+          "work": "84dc813ec73efc3176bcf24dad80cdbf768415a8deb7d2e0e31501ca89baa10e"
         },
         {
           "name": "Cross compile",
@@ -193,7 +193,7 @@
       "dispatch": true,
       "at_once": {
         "jobs": 19,
-        "macos": 1
+        "macos": 2
       },
       "jobs": [
         {
@@ -297,24 +297,24 @@
           "work": "1eab295a00e999e2f517ab5f1c21e52d315eff5dc27c37ac4db996875055eafd"
         },
         {
-          "name": "test (macos-latest, ReleaseSafe)",
+          "name": "test (macos-latest, ReleaseSafe) shard 1/2",
           "os": "macos-latest",
-          "work": "c32dbd1b3cc3c0ca58398e830f64c91f5da599775be2d189c1a6c19f988b88b4"
+          "work": "f2a143e9fdb0f814a6c3b2f903a3cdac3ac522dfe81aa489bf8eba3a9fc1239b"
         },
         {
-          "name": "test (windows-latest, ReleaseSafe) shard 1/3",
-          "os": "windows-latest",
-          "work": "05f93c5265362c43f7a09a41a86dfbf8e73cf2c258ecaa9c8482241e7b744555"
+          "name": "test (macos-latest, ReleaseSafe) shard 2/2",
+          "os": "macos-latest",
+          "work": "9d0eeb1392c18575bb4c5cd7039e4c1d55f3c9b2dcf40eaa3d4a8cf1fc1b8541"
         },
         {
-          "name": "test (windows-latest, ReleaseSafe) shard 2/3",
+          "name": "test (windows-latest, ReleaseSafe) shard 1/2",
           "os": "windows-latest",
-          "work": "972a6b4db7037280dafb0b3acfd6bfd0ae3772e1f61ba692757b86337d1c8867"
+          "work": "6e096aea974e451d4ccf4d15474aa451f6c4e711a4be17c1498db64bfaedabc0"
         },
         {
-          "name": "test (windows-latest, ReleaseSafe) shard 3/3",
+          "name": "test (windows-latest, ReleaseSafe) shard 2/2",
           "os": "windows-latest",
-          "work": "ae4bff2033a82c7e60e1d2d650c51ba6d23e8a7bf51d7e1e645bc2afd62749cf"
+          "work": "84dc813ec73efc3176bcf24dad80cdbf768415a8deb7d2e0e31501ca89baa10e"
         },
         {
           "name": "test (ubuntu-24.04-arm, Debug)",

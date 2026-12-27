@@ -24,10 +24,12 @@
   },
   "shards": {
     "linux": 1,
-    "macos": 1,
+    "macos": {
+      "ReleaseSafe": 2
+    },
     "windows": {
       "Debug": 2,
-      "ReleaseSafe": 3
+      "ReleaseSafe": 2
     },
     "linux_arm": 1,
     "windows_arm": 4,
