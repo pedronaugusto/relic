@@ -167,7 +167,7 @@ fn selectLfs(c: Context, root: []const u8, git: []const u8) !void {
 
 fn report(comptime format: []const u8, io: std.Io, args: anytype) !void {
     var buffer: [4096]u8 = undefined;
-    var writer = std.Io.File.stderr().writer(io, &buffer);
+    var writer = std.Io.File.stderr().writerStreaming(io, &buffer);
     try writer.interface.print(format, args);
     try writer.interface.flush();
 }

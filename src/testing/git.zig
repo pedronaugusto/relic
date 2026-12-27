@@ -945,16 +945,20 @@ pub const SpawnOptions = struct {
 
     pub const Cwd = union(enum) { inherit, dir: Io.Dir, path: []const u8 };
 
-    pub const Stream = enum {
+    pub const Stream = union(enum) {
         inherit,
         ignore,
         pipe,
+        /// The test's own file, where it stands: child and test write it on
+        /// from one place.
+        file: Io.File,
 
         fn stream(s: Stream) conduit.Child.Stream {
             return switch (s) {
                 .inherit => .inherit,
                 .ignore => .ignore,
                 .pipe => .pipe,
+                .file => |file| .{ .file = .of(file) },
             };
         }
     };

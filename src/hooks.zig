@@ -587,7 +587,7 @@ pub const Runner = struct {
             error.Canceled => return error.Canceled,
         };
         var stderr_buf: [4096]u8 = undefined;
-        var stderr = Io.File.stderr().writer(io, &stderr_buf);
+        var stderr = Io.File.stderr().writerStreaming(io, &stderr_buf);
         const said: aegis.io.WriteEnd = .fromFile(&stderr);
         for (results) |*r| {
             if (r.err) |err| {
@@ -1208,6 +1208,7 @@ fn runsOnWindows(io: Io, path: []const u8) Io.Cancelable!bool {
 
 const testing = std.testing;
 const testgit = @import("testing/git.zig");
+const helpers = @import("testing/helpers.zig");
 
 /// An environment for a hook: the machine's `PATH`, and a `GIT_DIR` and
 /// `GIT_INDEX_FILE` planted to prove the runner takes them away.
@@ -1618,6 +1619,39 @@ test "an event's hooks run hook.jobs at once when each may, their output whole i
             return err;
         };
     }
+}
+
+test "what hooks run at once say goes after what the host's log has, not over it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    try repo.writeFile(io, ".git/config-hooks", "[hook]\n\tjobs = 2\n" ++
+        "[hook \"first\"]\n\tevent = pre-commit\n\tparallel = true\n\tcommand = \"echo first\"\n" ++
+        "[hook \"second\"]\n\tevent = pre-commit\n\tparallel = true\n\tcommand = \"echo second\"\n");
+    try repo.exec(io, &.{ "config", "include.path", "config-hooks" });
+    var environ = try testEnviron(gpa);
+    defer environ.deinit();
+    {
+        const log = try repo.dir.createFile(io, "log", .{});
+        defer log.close(io);
+        try log.writeStreamingAll(io, "the host began\n");
+        var host = try testgit.spawn(gpa, io, .{
+            .argv = &.{ helpers.path(.hooks_host), "pre-commit" },
+            .cwd = .{ .dir = repo.dir },
+            .environ_map = &environ,
+            .stderr = .{ .file = log },
+        });
+        defer host.deinit(io);
+        switch (try host.wait(io)) {
+            .exited => |code| try expect.equal(0, code),
+            else => return error.TestUnexpectedResult,
+        }
+        try log.writeStreamingAll(io, "the host ended\n");
+    }
+    const said = try repo.readFile(io, "log");
+    defer gpa.free(said);
+    try testing.expectEqualStrings("the host began\nfirst\nsecond\nthe host ended\n", said);
 }
 
 test "commit-msg and post-checkout hooks run one at a time whatever hook.jobs says, as under git commit and git checkout" {

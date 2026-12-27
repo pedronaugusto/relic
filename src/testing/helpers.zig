@@ -18,6 +18,7 @@ pub const Program = enum {
     upload_pack_helper,
     receive_pack_helper,
     upload_archive_helper,
+    hooks_host,
     hook_fixture,
     fake_ssh_helper,
     lfs_test_tool,
@@ -84,7 +85,7 @@ test "the tests' compile names no helper's path, so it waits on none of them: ea
     }
 }
 
-test "relic's four servers are one program, copied to each server's name: each compiled the relic module again" {
+test "relic's four servers and its host of hooks are one program, copied to each one's name: each compiled the relic module again" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const servers = [_]struct { Program, []const u8 }{
@@ -92,6 +93,7 @@ test "relic's four servers are one program, copied to each server's name: each c
         .{ .receive_pack_helper, "relic-receive-pack" },
         .{ .upload_archive_helper, "relic-upload-archive" },
         .{ .lfs_transfer_helper, "relic-lfs-transfer-helper" },
+        .{ .hooks_host, "relic-hooks-host" },
     };
     const first = try std.Io.Dir.cwd().readFileAlloc(io, path(servers[0][0]), gpa, .unlimited);
     defer gpa.free(first);

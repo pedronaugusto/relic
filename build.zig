@@ -268,8 +268,9 @@ pub fn dev(b: *std.Build, tools: type) void {
     // (`--upload-pack`), receive-pack (`--receive-pack`), upload-archive (`git
     // archive --exec`) and, as git-lfs ships no `git-lfs-transfer` server, relic_lfs's
     // transfer agent over the stand-in ssh; what git makes of each is compared with
-    // what it makes of its own. One program, run by the name of the copy the run is
-    // handed (src/testing/servers.zig): four, each compiled the relic module again.
+    // what it makes of its own. With them a program that runs a repository's hooks.
+    // One program, run by the name of the copy the run is handed
+    // (src/testing/servers.zig): four, each compiled the relic module again.
     const servers = b.addExecutable(.{
         .name = "relic-servers",
         .root_module = b.createModule(.{
@@ -279,8 +280,8 @@ pub fn dev(b: *std.Build, tools: type) void {
         }),
     });
     const server_copies = b.addWriteFiles();
-    var server_paths: [4]std.Build.LazyPath = undefined;
-    for (&server_paths, [_][]const u8{ "relic-upload-pack", "relic-receive-pack", "relic-upload-archive", "relic-lfs-transfer-helper" }) |*copy, name| {
+    var server_paths: [5]std.Build.LazyPath = undefined;
+    for (&server_paths, [_][]const u8{ "relic-upload-pack", "relic-receive-pack", "relic-upload-archive", "relic-lfs-transfer-helper", "relic-hooks-host" }) |*copy, name| {
         copy.* = server_copies.addCopyFile(servers.getEmittedBin(), b.fmt("{s}{s}", .{ name, target.result.exeFileExt() }));
     }
 
@@ -502,6 +503,7 @@ pub fn dev(b: *std.Build, tools: type) void {
             .{ "RECEIVE_PACK_HELPER", server_paths[1] },
             .{ "UPLOAD_ARCHIVE_HELPER", server_paths[2] },
             .{ "LFS_TRANSFER_HELPER", server_paths[3] },
+            .{ "HOOKS_HOST", server_paths[4] },
             .{ "HOOK_FIXTURE", hook_fixture.getEmittedBin() },
             .{ "FAKE_SSH_HELPER", fake_ssh.getEmittedBin() },
             .{ "LFS_TEST_TOOL", lfs_tool.getEmittedBin() },

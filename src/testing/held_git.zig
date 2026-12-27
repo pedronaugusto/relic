@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !u8 {
     const environ = init.minimal.environ;
     const program = git_release.program(a, environ);
     var buffer: [512]u8 = undefined;
-    var stderr = std.Io.File.stderr().writer(init.io, &buffer);
+    var stderr = std.Io.File.stderr().writerStreaming(init.io, &buffer);
     const missing = "relic compares against git {f} or newer (src/testing/git_release.zig `latest`), and this hosted job has no git that runs ({s}: {s}): preflight's held git (ci/workflow.json `git`) names the job's in PREFLIGHT_GIT\n";
     const hosted = git_release.hostedJob(a, environ);
     const result = std.process.run(a, init.io, .{ .argv = &.{ program, "--version" } }) catch |err| {
