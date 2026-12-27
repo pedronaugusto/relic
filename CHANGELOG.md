@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-27
+
 ### Fixed
 
 - A cherry-pick or a revert of several commits that an error or a cancel stops as it begins leaves no empty `.git/sequencer`, which made `commit.sequencer` refuse every later one with `error.SequencerInProgress`.
@@ -2822,7 +2824,8 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.32.1...HEAD
+[0.32.1]: https://github.com/pedronaugusto/relic/compare/v0.32.0...v0.32.1
 [0.32.0]: https://github.com/pedronaugusto/relic/compare/v0.31.2...v0.32.0
 [0.31.2]: https://github.com/pedronaugusto/relic/compare/v0.31.1...v0.31.2
 [0.31.1]: https://github.com/pedronaugusto/relic/compare/v0.31.0...v0.31.1
