@@ -42,6 +42,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const rev_index = @import("rev_index.zig");
 const pack = @import("pack.zig");
+const claimed = @import("../codec.zig").claimed;
 const delta = @import("../codec.zig").delta;
 const fs = @import("../fs/fs.zig");
 const policy = @import("policy.zig");
@@ -1201,13 +1202,13 @@ const Indexer = struct {
         } else {
             const len = std.math.cast(usize, entry.size) orelse return x.fail(error.ObjectTooLarge, .{ .offset = entry.offset });
             if (x.object_limit.exceeds(len)) return x.fail(error.ObjectTooLarge, .{ .offset = entry.offset });
-            const bytes = try x.gpa.alloc(u8, len);
-            defer x.gpa.free(bytes);
-            try x.inflate(entry.size, .{ .buffer = bytes }, &hasher);
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(x.gpa);
+            try x.inflate(entry.size, .{ .list = &bytes }, &hasher);
             entry.oid = try x.takeName(&hasher, entry.offset);
-            try x.checkCollision(entry.oid, entry.type, bytes, entry.offset);
-            try x.checkObject(entry.oid, entry.type, bytes, entry.offset);
-            if (x.options.links) |l| try l.take(x.kind, entry.type, entry.oid, bytes);
+            try x.checkCollision(entry.oid, entry.type, bytes.items, entry.offset);
+            try x.checkObject(entry.oid, entry.type, bytes.items, entry.offset);
+            if (x.options.links) |l| try l.take(x.kind, entry.type, entry.oid, bytes.items);
         }
         entry.resolved = true;
     }
@@ -1785,7 +1786,11 @@ const Indexer = struct {
 const Sink = union(enum) {
     discard,
     hash: *hash.Hasher,
+    /// Exactly the entry's size, which its bytes are known to come to.
     buffer: []u8,
+    /// Empty, and the inflater's allocator's: it grows as the bytes arrive,
+    /// for an entry whose size is only stated yet.
+    list: *std.ArrayList(u8),
 };
 
 /// What entries are read from: the stream while it is parsed, a file
@@ -1857,6 +1862,13 @@ const Inflater = struct {
     fn run(f: *Inflater, source: Source, size: u64, sink: Sink, hasher: ?*hash.Hasher) Error!void {
         const out: ?[]u8 = switch (sink) {
             .buffer => |b| b,
+            .list => |l| blk: {
+                const len = std.math.cast(usize, size) orelse break :blk null;
+                if (len > claimed.first_room) break :blk null;
+                try l.ensureTotalCapacityPrecise(f.gpa, len);
+                l.items.len = len;
+                break :blk l.items;
+            },
             .discard, .hash => blk: {
                 const len = std.math.cast(usize, size) orelse break :blk null;
                 if (f.whole_limit.exceeds(len)) break :blk null;
@@ -1874,7 +1886,7 @@ const Inflater = struct {
         if (n.out_len != size) return error.PackEntrySizeMismatch;
         switch (sink) {
             .hash => |h| h.update(whole),
-            .discard, .buffer => {},
+            .discard, .buffer, .list => {},
         }
         if (hasher) |h| h.update(whole);
     }
@@ -1905,6 +1917,13 @@ const Inflater = struct {
                 .discard => {},
                 .hash => |h| h.update(got),
                 .buffer => |b| @memcpy(b[@intCast(done)..][0..n], got),
+                .list => |l| {
+                    if (l.capacity - l.items.len < n) {
+                        const stated = std.math.cast(usize, size) orelse return error.ObjectTooLarge;
+                        try l.ensureTotalCapacityPrecise(f.gpa, claimed.room(l.items.len, stated));
+                    }
+                    l.appendSliceAssumeCapacity(got);
+                },
             }
             if (hasher) |h| h.update(got);
             done += n;
@@ -2152,6 +2171,8 @@ const testremote = @import("../testing/remote.zig");
 /// write.
 const TestEntry = union(enum) {
     whole: struct { t: object.Type, bytes: []const u8 },
+    /// An object of `bytes` that states `size` in its header.
+    stated: struct { t: object.Type, size: u64, bytes: []const u8 },
     ref_delta: struct { base: Oid, patch: []const u8 },
     /// A delta against the entry `back` places before this one.
     ofs_delta: struct { back: usize, patch: []const u8 },
@@ -2178,6 +2199,11 @@ fn buildPack(gpa: Allocator, kind: Kind, entries: []const TestEntry) ![]u8 {
                 const n = encodeTypeAndSize(&head, w.t, w.bytes.len);
                 try out.appendSlice(gpa, head[0..n]);
                 break :blk w.bytes;
+            },
+            .stated => |s| blk: {
+                const n = encodeTypeAndSize(&head, s.t, s.size);
+                try out.appendSlice(gpa, head[0..n]);
+                break :blk s.bytes;
             },
             .ref_delta => |r| blk: {
                 const n = encodeTypeAndSize(&head, .blob, r.patch.len);
@@ -3148,6 +3174,41 @@ const Peak = struct {
         p.note(0, memory.len);
     }
 };
+
+test "a commit, a tree or a tag takes memory as its bytes arrive, not by the size it states" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try emptyDatabase(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    var pack_dir = try tmp.dir.openDir(io, "objects/pack", .{ .iterate = true });
+    defer pack_dir.close(io);
+    for ([_]object.Type{ .commit, .tree, .tag }) |t| {
+        const bytes = try buildPack(gpa, .sha1, &.{.{ .stated = .{ .t = t, .size = 1 << 30, .bytes = "short" } }});
+        defer gpa.free(bytes);
+        var in: Io.Reader = .fixed(bytes);
+        var peak: Peak = .{ .child = gpa };
+        try expect.failure(error.PackEntrySizeMismatch, receive(peak.allocator(), io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = 1 }));
+        try testing.expect(peak.most < 2 * claimed.first_room);
+        try expect.equal(@as(usize, 0), try countEntries(io, pack_dir));
+    }
+
+    // One that is as long as it says, past the room taken for the first of it.
+    const head = "object " ++ @as([40]u8, @splat('0')) ++ "\ntype commit\ntag v1\ntagger A <a@example.com> 1 +0000\n\n";
+    const tag = try gpa.alloc(u8, 2 * claimed.first_room + 7);
+    defer gpa.free(tag);
+    for (tag, 0..) |*b, i| b.* = 'a' + @as(u8, @truncate((i >> 12) % 26));
+    @memcpy(tag[0..head.len], head);
+    const bytes = try buildPack(gpa, .sha1, &.{.{ .whole = .{ .t = .tag, .bytes = tag } }});
+    defer gpa.free(bytes);
+    var in: Io.Reader = .fixed(bytes);
+    const result = try receive(gpa, io, &repo, .{ .pack_dir = .of(pack_dir), .in = &in }, .{ .threads = 1 });
+    try expect.equal(@as(u32, 1), result.objects);
+    const read = try repo.read(io, hash.Hasher.object(.sha1, "tag", tag));
+    defer gpa.free(read.bytes);
+    try testing.expect(std.mem.eql(u8, tag, read.bytes));
+}
 
 test "a chain of large bases resolves within the base budget, rebuilding the ones let go" {
     // Four times the chain, and no more held at once: the bases past the

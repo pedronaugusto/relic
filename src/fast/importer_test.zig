@@ -11,6 +11,7 @@ const shakedown = @import("shakedown");
 const airlock_testing = @import("airlock.testing");
 
 const fast_import = @import("importer.zig");
+const claimed = @import("../codec.zig").claimed;
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
 const testgit = @import("../testing/git.zig");
@@ -518,6 +519,37 @@ test "what git's fast-import refuses is refused by name" {
     const left = try refs(io, &git);
     defer gpa.free(left);
     try std.testing.expectEqualStrings("", left);
+}
+
+test "a stream's data takes memory as it arrives, not by the size it states" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    {
+        var counted: std.testing.FailingAllocator = .init(gpa, .{});
+        var repo = try Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var input: Io.Reader = .fixed("blob\ndata 1073741824\nshort");
+        try expect.failure(error.TruncatedData, fast_import.import(counted.allocator(), io, &repo, &input, .{ .hooks = null, .who = who }));
+        try std.testing.expect(counted.allocated_bytes < 3 * claimed.first_room);
+    }
+    // One that is as long as it says, past the room taken for the first of it.
+    const len = 2 * claimed.first_room + 7;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.print(gpa, "commit refs/heads/main\ncommitter A <a@a> 1 +0000\ndata 0\nM 100644 inline f\ndata {d}\n", .{len});
+    const at = stream.items.len;
+    try stream.resize(gpa, at + len);
+    for (stream.items[at..], 0..) |*b, i| b.* = @truncate(i >> 12);
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var input: Io.Reader = .fixed(stream.items);
+    var report = try fast_import.import(gpa, io, &repo, &input, .{ .hooks = null, .who = who });
+    defer report.deinit();
+    const held = try git.run(io, &.{ "cat-file", "blob", "main:f" });
+    defer gpa.free(held);
+    try std.testing.expect(std.mem.eql(u8, stream.items[at..], held));
 }
 
 /// A commit stream writing one file `levels` directories down, `a/` each.

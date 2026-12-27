@@ -25,6 +25,7 @@ const repeat = shakedown.corpus.repeat;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const claimed = @import("../codec.zig").claimed;
 const delta = @import("../codec.zig").delta;
 const warp = @import("warp");
 
@@ -112,9 +113,10 @@ pub const InflateError = error{CorruptBinaryPatch} || Allocator.Error;
 
 /// Inflate a zlib stream that must come to exactly `size` bytes, as git's
 /// `inflate_it` requires. The size is the patch's own word, so one past
-/// what a delta may produce is refused before anything is allocated.
+/// what a delta may produce, or past what `data` can inflate to, is refused
+/// before anything is allocated.
 pub fn inflate(gpa: Allocator, data: []const u8, size: usize) Self.InflateError![]u8 {
-    if (size > delta.max_result_bytes) return error.CorruptBinaryPatch;
+    if (size > delta.max_result_bytes or size > claimed.mostInflated(data.len)) return error.CorruptBinaryPatch;
     const decoder = try gpa.create(warp.Decompressor);
     defer gpa.destroy(decoder);
     decoder.* = .{};
@@ -227,6 +229,29 @@ test "a hunk that states a size past what a delta may make is refused before it 
     const out = try inflate(gpa, deflated, 1);
     defer gpa.free(out);
     try std.testing.expectEqualStrings("x", out);
+}
+
+test "a hunk that states more than its bytes can inflate to is refused before it is allocated, and one near the most is taken" {
+    const gpa = std.testing.allocator;
+    const small = try deflate(gpa, "x");
+    defer gpa.free(small);
+    var counted: std.testing.FailingAllocator = .init(gpa, .{});
+    try expect.failure(error.CorruptBinaryPatch, inflate(counted.allocator(), small, 1 << 30));
+    try expect.equal(@as(usize, 0), counted.allocated_bytes);
+
+    // One byte over and over is the most deflate can make of its input.
+    const run = try gpa.alloc(u8, 4 << 20);
+    defer gpa.free(run);
+    @memset(run, 'r');
+    var compress = try warp.Compressor.init(gpa, .{ .level = 9, .max_input = .fromRaw(run.len) });
+    defer compress.deinit();
+    const deflated = try gpa.alloc(u8, warp.Compressor.bound(run.len, .{}));
+    defer gpa.free(deflated);
+    const n = try compress.compress(run, deflated, .{});
+    try std.testing.expect(run.len > 1000 * n);
+    const out = try inflate(gpa, deflated[0..n], run.len);
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.eql(u8, run, out));
 }
 
 test "fuzz: any base 85 line and any deflated hunk decode or are refused by name" {

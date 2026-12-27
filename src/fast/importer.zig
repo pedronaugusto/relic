@@ -31,6 +31,7 @@ const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const fast_input = @import("input.zig");
 const config_mod = @import("../config/config.zig");
+const claimed = @import("../codec.zig").claimed;
 const decimal = @import("../text.zig").decimal;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -586,15 +587,20 @@ const Importer = struct {
             try imp.skipOptionalLf();
             return out.toOwnedSlice(imp.gpa);
         }
-        const len = leadingNumber(arg) orelse 0;
-        const bytes = try imp.gpa.alloc(u8, std.math.cast(usize, len) orelse return error.MalformedCommand);
-        errdefer imp.gpa.free(bytes);
-        imp.input.readSliceAll(bytes) catch |err| switch (err) {
-            error.EndOfStream => return error.TruncatedData,
-            else => |e| return e,
-        };
+        const len = std.math.cast(usize, leadingNumber(arg) orelse 0) orelse return error.MalformedCommand;
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(imp.gpa);
+        while (bytes.items.len < len) {
+            const have = bytes.items.len;
+            const room = claimed.room(have, len);
+            try bytes.ensureTotalCapacityPrecise(imp.gpa, room);
+            imp.input.readSliceAll(bytes.addManyAsSliceAssumeCapacity(room - have)) catch |err| switch (err) {
+                error.EndOfStream => return error.TruncatedData,
+                else => |e| return e,
+            };
+        }
         try imp.skipOptionalLf();
-        return bytes;
+        return bytes.toOwnedSlice(imp.gpa);
     }
 
     /// git's `parse_argv`: the settings take effect and the marks are read

@@ -62,9 +62,6 @@ pub const format_id_sha256: u32 = 0x73323536;
 const max_restarts: usize = (1 << 16) - 1;
 /// A restart point's width in a block's restart table.
 const restart_width = 3;
-/// The most a deflate stream inflates to per byte of it: a 258-byte match
-/// in two one-bit codes (zlib's maximum compression factor, 1032:1).
-const deflate_widest = 1032;
 /// The most one block's read takes: its 24-bit length, and what deflate can
 /// add to a stream of that length (a deflated log block's).
 const max_block_read: usize = input.max_table_read;
@@ -440,9 +437,8 @@ pub const Table = struct {
             .full_size = 0,
         };
         if (typ == @backingInt(BlockType.log)) {
-            // The block inflates from the bytes after its header, so to no
-            // more than deflate's widest ratio of the bytes it was read from.
-            if (len > skip + (data.len - skip) *| deflate_widest) return error.CorruptBlock;
+            // The block inflates from the bytes after its header.
+            if (len > skip +| codec.claimed.mostInflated(data.len - skip)) return error.CorruptBlock;
             const out = try gpa.alloc(u8, len);
             errdefer gpa.free(out);
             @memcpy(out[0..skip], data[0..skip]);

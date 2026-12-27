@@ -50,6 +50,7 @@ const index_pack = @import("../odb/index_pack.zig");
 const quarantine_mod = @import("../odb/quarantine.zig");
 const rev_index = @import("../odb/rev_index.zig");
 const fsck = @import("../object/fsck.zig");
+const claimed = @import("../codec.zig").claimed;
 const pkt_line = @import("../codec.zig").pkt_line;
 const protocol = @import("../wire.zig").protocol;
 const side_band = @import("../wire.zig").side_band;
@@ -2656,6 +2657,45 @@ test "a push over a pipe is answered once its pack is in, the client's end still
     var repo = try repo_mod.Repository.open(gpa, io, tmp.dir, .{});
     defer repo.deinit(io);
     try std.testing.expect(try repo.objectDatabase().exists(io, try Oid.parse(.sha1, head)));
+}
+
+test "a pushed object takes memory as its bytes arrive, not by the size it states" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try repo_mod.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main", .bare = true });
+    repo.deinit(io);
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    var remote = try local.Remote.open(gpa, io, path, .{});
+    defer remote.deinit(io);
+    var request: Io.Writer.Allocating = .init(gpa);
+    defer request.deinit();
+    try pkt_line.print(&request.writer, "{f} {f} refs/heads/main\x00report-status\n", .{ Oid.zero(.sha1), try Oid.parse(.sha1, "1111111111111111111111111111111111111111") });
+    try pkt_line.flush(&request.writer);
+    const at = request.written().len;
+    // One commit that states 1 GiB, and the five bytes it has.
+    try request.writer.writeAll("PACK\x00\x00\x00\x02\x00\x00\x00\x01" ++ "\x90\x80\x80\x80\x20");
+    var deflater = try pack.Deflater.init(gpa);
+    defer deflater.deinit(gpa);
+    try deflater.deflate(&request.writer, "short", .fast);
+    var hasher: hash.Hasher = .init(.sha1);
+    hasher.update(request.written()[at..]);
+    try request.writer.writeAll(hasher.final().raw());
+
+    var counted: std.testing.FailingAllocator = .init(gpa, .{});
+    var server: Server = try .init(counted.allocator(), io, &remote, .v0, .{ .stateless = true, .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 }, .programs = null });
+    defer server.deinit();
+    var fixed: Io.Reader = .fixed(request.written());
+    var buffer: [pkt_line.max_line]u8 = undefined;
+    var in = fixed.limited(.unlimited, &buffer);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try server.serveRequest(&out.writer, &in.interface);
+    try std.testing.expect(std.mem.find(u8, out.written(), "unpack unpack-objects abnormal exit\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "ng refs/heads/main unpacker error\n") != null);
+    try std.testing.expect(counted.allocated_bytes < 3 * claimed.first_room);
 }
 
 test "a read that fails where the pack is is returned for its reader's owner, not refused as a short pack" {
