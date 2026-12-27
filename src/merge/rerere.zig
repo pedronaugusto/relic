@@ -754,10 +754,6 @@ pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository, runner: ?*hooks.Ru
     outcome.deinit();
 }
 
-/// Run rerere on a stop, as git does once a merge has left conflicts and
-/// written its index: the index is taken under its lock, and written again
-/// when rerere staged a resolution. The paths it resolved come back in
-/// `arena`.
 pub const AfterStopOptions = struct {
     arena: Allocator,
     /// `Options.autoupdate` and `Options.grants`.
@@ -765,6 +761,10 @@ pub const AfterStopOptions = struct {
     grants: Grants,
 };
 
+/// Run rerere on a stop, as git does once a merge has left conflicts and
+/// written its index: the index is taken under its lock, and written again
+/// when rerere staged a resolution. The paths it resolved come back in
+/// `arena`.
 pub fn afterStop(gpa: Allocator, io: Io, repo: *Repository, options: AfterStopOptions) Self.Error![]const []const u8 {
     const arena = options.arena;
     var locked = try repo.lockIndex(io);

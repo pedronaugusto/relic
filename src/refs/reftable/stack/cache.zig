@@ -222,9 +222,10 @@ pub const Stack = struct {
         return null;
     }
 
+    pub const RefsOptions = struct { arena: Allocator, include_deletions: bool = false };
+
     /// Every live ref beginning with `prefix`, newest record for each name,
     /// sorted by name. The records and their names live in `arena`.
-    pub const RefsOptions = struct { arena: Allocator, include_deletions: bool = false };
     pub fn refsWithPrefix(s: *const Stack, gpa: Allocator, prefix: []const u8, options: RefsOptions) ErrorNamespace.Error![]reftable.RefRecord {
         const arena = options.arena;
         const include_deletions = options.include_deletions;

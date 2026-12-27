@@ -88,9 +88,9 @@ pub const Hooks = struct {
     /// in a linked worktree or anywhere else.
     git_dir: []const u8,
 
-    /// The hooks of `repo`, with paths named as git names them.
     pub const InitOptions = struct { runner: ?*hooks.Runner = null, verify: bool = true };
 
+    /// The hooks of `repo`, with paths named as git names them.
     pub fn init(arena: Allocator, io: Io, repo: *Repository, options: InitOptions) Self.Error!Hooks {
         const runner = options.runner;
         var h: Hooks = .{ .runner = runner, .verify = options.verify, .git_dir = ".git" };

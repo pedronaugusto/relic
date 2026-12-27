@@ -372,10 +372,11 @@ pub const Ran = union(enum) {
 /// Errors from `runCommand`.
 pub const RunCommandError = Allocator.Error || Io.Cancelable;
 
+pub const RunCommandOptions = struct { cwd: aegis.own.Unowned(Io.Dir), path: []const u8, input: []const u8 };
+
 /// Run one `filter.<driver>.clean` or `.smudge` over `input`, from `cwd`,
 /// with the repository's own variables removed from the environment so the
 /// program finds the repository from where it stands.
-pub const RunCommandOptions = struct { cwd: aegis.own.Unowned(Io.Dir), path: []const u8, input: []const u8 };
 pub fn runCommand(a: Allocator, io: Io, programs: program.Programs, line: []const u8, options: RunCommandOptions) RunCommandError!Ran {
     const cwd = options.cwd.get();
     const path = options.path;

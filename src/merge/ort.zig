@@ -344,12 +344,12 @@ pub const Result = struct {
     }
 };
 
-/// Merge the trees `ours` and `theirs` against `base`, which is `null` for
-/// two histories with nothing in common: `merge_incore_nonrecursive`, as a
-/// cherry-pick, a revert and `merge-tree --merge-base` use it.
 pub const TreeInputs = struct { base: ?Oid = null, ours: Oid, theirs: Oid };
 pub const CommitInputs = struct { ours: Oid, theirs: Oid, bases: ?[]const Oid = null };
 
+/// Merge the trees `ours` and `theirs` against `base`, which is `null` for
+/// two histories with nothing in common: `merge_incore_nonrecursive`, as a
+/// cherry-pick, a revert and `merge-tree --merge-base` use it.
 pub fn trees(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: TreeInputs, options: Options) Self.Error!Result {
     const base = inputs.base;
     const ours = inputs.ours;

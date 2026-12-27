@@ -74,10 +74,11 @@ pub const Result = struct {
     }
 };
 
+pub const CommitInputs = struct { head: Oid, heads: []const Oid };
+
 /// Merge `heads`, in order, into the commit `head`, as `git merge-octopus`
 /// does: the heads are those `git merge` keeps once it has dropped every
 /// one another reaches.
-pub const CommitInputs = struct { head: Oid, heads: []const Oid };
 pub fn commits(gpa: Allocator, io: Io, db: *Odb, inputs: CommitInputs, options: Options) Self.Error!Result {
     const head = inputs.head;
     const heads = inputs.heads;

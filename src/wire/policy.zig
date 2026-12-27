@@ -30,16 +30,16 @@ pub fn nameOf(scheme: url_mod.Scheme) []const u8 {
     };
 }
 
-/// Whether the transport `name` may be used. `from_user` is whether the
-/// person named the remote themselves; `null` takes
-/// `GIT_PROTOCOL_FROM_USER` from `environ`, true when it is not set, as git
-/// takes it.
 pub const Options = struct {
     config: ?*const config_mod.Config = null,
     environ: ?*const Environ.Map = null,
     from_user: ?bool = null,
 };
 
+/// Whether the transport `name` may be used. `from_user` is whether the
+/// person named the remote themselves; `null` takes
+/// `GIT_PROTOCOL_FROM_USER` from `environ`, true when it is not set, as git
+/// takes it.
 pub fn allowed(name: []const u8, options: Options) bool {
     const config = options.config;
     const environ = options.environ;

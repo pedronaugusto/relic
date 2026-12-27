@@ -854,6 +854,17 @@ fn connect(gpa: Allocator, io: Io, admin: Io.Dir, work: Work) Self.Error!void {
     try writeLine(io, admin, "gitdir", paths.gitdir);
 }
 
+pub const MoveInputs = struct {
+    name: []const u8,
+    new_parent: aegis.own.Unowned(Io.Dir),
+    new_name: []const u8,
+    /// git for Windows' `core.hideDotFiles`, for the worktree's `.git` file.
+    hide_dot_files: fs.HideDotFiles = .dot_git_only,
+    /// As `AddOptions.relative_paths`. The paths are written as this says,
+    /// whichever way they were before, as git's move writes them.
+    relative_paths: bool = false,
+};
+
 /// Move a worktree's files to `new_dest` and repair the two paths.
 ///
 /// The worktree is whole at the old place or at the new one: a cancel that
@@ -867,17 +878,6 @@ fn connect(gpa: Allocator, io: Io, admin: Io.Dir, work: Work) Self.Error!void {
 /// The move itself is a rename, so it fails across filesystems rather than
 /// copying: a worktree that has to cross a device is one the caller should
 /// remove and add again.
-pub const MoveInputs = struct {
-    name: []const u8,
-    new_parent: aegis.own.Unowned(Io.Dir),
-    new_name: []const u8,
-    /// git for Windows' `core.hideDotFiles`, for the worktree's `.git` file.
-    hide_dot_files: fs.HideDotFiles = .dot_git_only,
-    /// As `AddOptions.relative_paths`. The paths are written as this says,
-    /// whichever way they were before, as git's move writes them.
-    relative_paths: bool = false,
-};
-
 pub fn move(
     gpa: Allocator,
     io: Io,

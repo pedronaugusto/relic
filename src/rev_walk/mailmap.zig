@@ -261,13 +261,13 @@ pub const Mailmap = struct {
     /// Errors from `addFileAt`.
     pub const AddFileAtError = Allocator.Error || Io.File.Reader.Error;
 
+    pub const AddFileAtOptions = struct { follow_symlinks: bool = false };
+
     /// Add the file at `path`, read as git reads one; a file that is not
     /// there, or cannot be read, adds nothing. Without `follow_symlinks`, a
     /// symbolic link adds nothing, as git's `open_nofollow` refuses one;
     /// git for Windows has no such open and follows it, and so does this
     /// there.
-    pub const AddFileAtOptions = struct { follow_symlinks: bool = false };
-
     pub fn addFileAt(m: *Mailmap, io: Io, dir: Io.Dir, path: []const u8, options: AddFileAtOptions) AddFileAtError!void {
         if (!options.follow_symlinks and builtin.target.os.tag != .windows) {
             const st = (fs.statAt(io, dir, path) catch |err| switch (err) {

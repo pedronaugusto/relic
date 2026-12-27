@@ -439,6 +439,12 @@ const OfsBase = struct {
     }
 };
 
+pub const Inputs = struct {
+    /// `objects/pack`, which the caller keeps open and closes.
+    pack_dir: aegis.own.Unowned(Io.Dir),
+    in: *Io.Reader,
+};
+
 /// Read a pack from `in` into `pack_dir`, which is `db`'s `objects/pack`,
 /// and refresh `db` so it reads the new pack.
 ///
@@ -447,12 +453,6 @@ const OfsBase = struct {
 /// for that. On any error nothing temporary is left in `pack_dir`, and no
 /// index; a pack whose index alone could not be given its name stays, which
 /// nothing reads and the same pack received again replaces.
-pub const Inputs = struct {
-    /// `objects/pack`, which the caller keeps open and closes.
-    pack_dir: aegis.own.Unowned(Io.Dir),
-    in: *Io.Reader,
-};
-
 pub fn receive(
     gpa: Allocator,
     io: Io,

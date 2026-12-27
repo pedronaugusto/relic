@@ -729,7 +729,10 @@ pub const Repository = struct {
         /// through a link holds by it; without it only the resolved path is
         /// matched.
         path: ?[]const u8 = null,
-        /// What the object database is told.
+        /// What the object database is told. `shared`, `fsync`, `pid_file`,
+        /// `create_object`, `use_commit_graph`, `max_tree_depth` and
+        /// `packing` are not read here: the repository's configuration says
+        /// them.
         odb: odb_mod.Options = .{},
         /// The person's configuration: the system, XDG and global files, the
         /// values that beat every file, and the home directory.
@@ -1226,17 +1229,6 @@ pub const Repository = struct {
         };
     }
 
-    /// The `reftable.*` settings, for the stack's writes and compactions.
-    /// `core.sharedRepository`, as git reads it.
-    /// `core.fsync`, `core.fsyncMethod` and `core.fsyncObjectFiles`, read as
-    /// git reads them: `core.fsync` over git's default, and when it is
-    /// unset, git's default with the references and the index besides
-    /// (`fs.Fsync.default`). `core.fsyncObjectFiles`, on by default on
-    /// Windows alone, syncs loose objects whatever `core.fsync` says
-    /// (`fs.Fsync.object_files`): one by one, flushed to the hardware under
-    /// `fsync` and `batch` and written out under `writeout-only`, and batched
-    /// only where `core.fsync` names them, as git's `close_loose_object`
-    /// syncs them. A value git ignores is ignored.
     /// git's pack-objects and object-writer settings: `pack.window` and
     /// `pack.depth` (below 0 is 0; a depth past 4095 is 4095),
     /// `pack.windowMemory` (0 is no bound), `pack.compression` and
@@ -1271,6 +1263,15 @@ pub const Repository = struct {
         return packing;
     }
 
+    /// `core.fsync`, `core.fsyncMethod` and `core.fsyncObjectFiles`, read as
+    /// git reads them: `core.fsync` over git's default, and when it is
+    /// unset, git's default with the references and the index besides
+    /// (`fs.Fsync.default`). `core.fsyncObjectFiles`, on by default on
+    /// Windows alone, syncs loose objects whatever `core.fsync` says
+    /// (`fs.Fsync.object_files`): one by one, flushed to the hardware under
+    /// `fsync` and `batch` and written out under `writeout-only`, and batched
+    /// only where `core.fsync` names them, as git's `close_loose_object`
+    /// syncs them. A value git ignores is ignored.
     fn fsyncOf(config: *const config_mod.Config) ErrorNamespace.Error!fs.Fsync {
         var fsync: fs.Fsync = .default;
         if (config.find("core.fsync")) |entry| {
@@ -1393,12 +1394,14 @@ pub const Repository = struct {
         return repo.data().fsync;
     }
 
+    /// `core.sharedRepository`, as git reads it.
     fn sharedOf(config: *const config_mod.Config) ErrorNamespace.Error!fs.Shared {
         const entry = config.find("core.sharedrepository") orelse return .umask;
         const value = entry.value orelse return .group;
         return fs.Shared.parse(value) catch error.InvalidSharedMode;
     }
 
+    /// The `reftable.*` settings, for the stack's writes and compactions.
     fn reftableOptions(config: *const config_mod.Config) ErrorNamespace.Error!reftable_stack.Options {
         var options: reftable_stack.Options = .{};
         const block_size = try config.getInt(c_ulong, "reftable.blocksize", options.write.block_size);
@@ -2792,18 +2795,17 @@ pub const Repository = struct {
         return repo.data().odb.write(io, .commit, bytes);
     }
 
-    /// Write an annotated tag object. `tag.gpgSign` or
-    /// `tag.forceSignAnnotated` makes it signed, which needs `writeTagWith`
-    /// and the caller's `Programs`; here it is refused.
-    /// `diagnostics` has the same lifetime as it does for `writeCommit`.
-    /// Write an annotated tag object, signed as `request` and the
-    /// configuration say, with the signature after the message.
-    /// `diagnostics` has the same lifetime as it does for `writeCommit`.
     pub const TagOptions = struct {
         signing: signing.Request = .{ .programs = null },
         diagnostics: ?*Diagnostic = null,
     };
 
+    /// Write an annotated tag object, signed as `options.signing` and the
+    /// configuration say, with the signature after the message. Where
+    /// `tag.gpgSign` or `tag.forceSignAnnotated` asks for one and
+    /// `options.signing` has no programs, it is
+    /// `error.SigningRequiresPrograms`.
+    /// `diagnostics` has the same lifetime as it does for `writeCommit`.
     pub fn writeTag(repo: *Repository, io: Io, fields: object.Tag.Fields, options: TagOptions) Self.WriteError!Oid {
         const request = options.signing;
         const diagnostic = options.diagnostics;

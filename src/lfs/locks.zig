@@ -430,10 +430,11 @@ fn writeRef(s: *std.json.Stringify, ref: ?[]const u8) Io.Writer.Error!void {
     try s.endObject();
 }
 
+pub const LockOptions = struct { path: []const u8, request: Options = .{} };
+
 /// Take the lock on `path`, as `git lfs lock <path>` takes it. On success the
 /// file, when it is there, is made writable, and what is cached says the lock
 /// is the person's.
-pub const LockOptions = struct { path: []const u8, request: Options = .{} };
 pub fn lock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, with: LockOptions) Self.Error!Acquired {
     const path = with.path;
     const options = with.request;
@@ -492,10 +493,11 @@ fn tookLock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository,
     if (repo.workDirectory()) |wt| _ = try setWritable(io, wt, path, true);
 }
 
+pub const UnlockOptions = struct { id: []const u8, request: Options = .{} };
+
 /// Give back the lock with `id`, or break someone else's with `force`, as
 /// `git lfs unlock --id` does. The file is made read-only again when it is
 /// lockable, and the caches forget the lock.
-pub const UnlockOptions = struct { id: []const u8, request: Options = .{} };
 pub fn unlock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, with: UnlockOptions) Self.Error!Lock {
     const id = with.id;
     const options = with.request;
@@ -578,9 +580,10 @@ fn gaveBack(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository,
     }
 }
 
+pub const UnlockPathOptions = struct { path: []const u8, request: Options = .{} };
+
 /// Give back the lock on `path`: its id is asked for first, as `git lfs
 /// unlock <path>` asks.
-pub const UnlockPathOptions = struct { path: []const u8, request: Options = .{} };
 pub fn unlockPath(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository, with: UnlockPathOptions) Self.Error!Lock {
     const path = with.path;
     const options = with.request;

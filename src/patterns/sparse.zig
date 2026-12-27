@@ -283,6 +283,8 @@ pub const Cone = struct {
         }
     }
 
+    pub const ParseOptions = struct { arena: Allocator, case_fold: bool = false };
+
     /// Read `text` as a cone, or `null` when it does not have the shape.
     ///
     /// The rules are git's: `/*` and `!/*/` set the root, `/A/` includes a
@@ -291,8 +293,6 @@ pub const Cone = struct {
     /// directory, a negation without the inclusion before it, a directory
     /// named twice -- is not a cone. Names are copied into `arena` without
     /// their escapes.
-    pub const ParseOptions = struct { arena: Allocator, case_fold: bool = false };
-
     pub fn parse(gpa: Allocator, text: []const u8, options: ParseOptions) Allocator.Error!?Cone {
         const arena = options.arena;
         const fold = options.case_fold;

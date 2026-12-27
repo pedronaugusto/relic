@@ -192,8 +192,9 @@ pub const Agent = struct {
     /// What each completion names.
     arena_state: std.heap.ArenaAllocator,
 
-    /// Start `adapter` in `cwd` and tell it `init`.
     pub const OpenOptions = struct { cwd: ?[]const u8 = null, adapter: Adapter, init: Init };
+
+    /// Start `adapter` in `cwd` and tell it `init`.
     pub fn open(gpa: Allocator, io: Io, programs: program.Programs, options: OpenOptions) Self.Error!*Agent {
         const cwd = options.cwd;
         const adapter = options.adapter;

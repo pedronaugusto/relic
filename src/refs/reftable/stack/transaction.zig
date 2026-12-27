@@ -1047,6 +1047,8 @@ pub const Compaction = enum {
     all,
 };
 
+pub const CompactInputs = struct { kind: Kind, which: Compaction };
+
 /// Compact the stack in `parent`'s `reftable` directory.
 ///
 /// As git's `stack_compact_range`: each table being merged is locked, by
@@ -1059,8 +1061,6 @@ pub const Compaction = enum {
 /// stack has them by then. Only under it does the merged table get a table's
 /// name: `clean`, another process's or git's, removes every table no list
 /// names.
-pub const CompactInputs = struct { kind: Kind, which: Compaction };
-
 pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, options: Options) refs.TransactionError!void {
     const kind = inputs.kind;
     const which = inputs.which;

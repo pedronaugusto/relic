@@ -630,6 +630,10 @@ const OidKey = struct {
 /// repository's boundary, whose parents are not in it.
 pub const parentsOf = commit_mod.parentsOf;
 
+pub const Pair = struct { a: Oid, b: Oid };
+pub const Many = struct { one: Oid, others: []const Oid };
+pub const Ancestry = struct { ancestor: Oid, descendant: Oid };
+
 /// Every merge base of `a` and `b`: the common ancestors none of whose
 /// descendants is also a common ancestor, newest committer date first.
 ///
@@ -642,11 +646,6 @@ pub const parentsOf = commit_mod.parentsOf;
 ///
 /// The result is the caller's. An empty result means the two commits share
 /// no history, which is what an unrelated-histories merge looks like.
-/// What else a merge-base computation may read from.
-pub const Pair = struct { a: Oid, b: Oid };
-pub const Many = struct { one: Oid, others: []const Oid };
-pub const Ancestry = struct { ancestor: Oid, descendant: Oid };
-
 pub fn mergeBases(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Pair, options: BaseOptions) Self.Error![]Oid {
     const a = inputs.a;
     const b = inputs.b;
@@ -756,6 +755,7 @@ pub fn reachableSubset(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Subset,
     }
 }
 
+/// What else a merge-base computation may read from.
 pub const BaseOptions = struct {
     /// Whether parents and dates may come from the database's commit-graph,
     /// for the commits it holds. The answer does not change.
@@ -772,12 +772,10 @@ pub const Virtual = struct {
     parents: []const Oid,
 };
 
-/// `mergeBases`, reading commits as `options` says.
-/// git's `get_merge_bases_many`: the merge bases of `one` and the
-/// commit an octopus merge of all of `twos` would be -- every common
-/// ancestor of `one` and any of `twos` that no other one reaches -- newest
-/// first. The result is the caller's.
-/// `mergeBasesMany`, reading commits as `options` says.
+/// git's `get_merge_bases_many`: the merge bases of `inputs.one` and the
+/// commit an octopus merge of all of `inputs.others` would be -- every
+/// common ancestor of `one` and any of `others` that no other one reaches --
+/// newest first, commits read as `options` says. The result is the caller's.
 pub fn mergeBasesMany(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Many, options: BaseOptions) Self.Error![]Oid {
     const a = inputs.one;
     const twos = inputs.others;

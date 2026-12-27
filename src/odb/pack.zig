@@ -2997,15 +2997,6 @@ pub fn syncNames(io: Io, dir: Io.Dir, fsync: fs.Fsync) fs.SyncError!void {
     try fs.syncDir(io, dir);
 }
 
-/// Write the `.idx`, version 2, for a pack whose entries are `entries`, in
-/// `dir` as `sub_path`: the magic, the fanout over the first byte of each
-/// name, the names sorted, a CRC per entry, the offsets with the 64-bit
-/// table for anything past two gigabytes, the pack's checksum and the
-/// index's own. `entries` is sorted in place. Returns the index's size.
-///
-/// What goes in is exactly what `git index-pack` writes for the same pack,
-/// byte for byte, which is why a received pack's index and a written one's
-/// come from here.
 pub const IndexWriteOptions = struct {
     kind: Kind,
     entries: []IndexEntry,
@@ -3017,6 +3008,15 @@ pub const IndexWriteOptions = struct {
     version: u2 = 2,
 };
 
+/// Write the `.idx`, version 2, for a pack whose entries are `entries`, in
+/// `dir` as `sub_path`: the magic, the fanout over the first byte of each
+/// name, the names sorted, a CRC per entry, the offsets with the 64-bit
+/// table for anything past two gigabytes, the pack's checksum and the
+/// index's own. `entries` is sorted in place. Returns the index's size.
+///
+/// What goes in is exactly what `git index-pack` writes for the same pack,
+/// byte for byte, which is why a received pack's index and a written one's
+/// come from here.
 pub fn writeIndexFile(
     gpa: Allocator,
     io: Io,

@@ -4228,6 +4228,8 @@ pub const Written = struct {
     symlink_as_file: bool = false,
 };
 
+pub const WriteEntryOptions = struct { db: *Odb, conv: *convert.Session, path: []const u8, mode: object.Mode, oid: Oid, rules: Rules };
+
 /// Write one tree entry into the working tree the way `checkout` writes it:
 /// a file through `conv` -- `ident`, line endings and the smudge filter or
 /// relic's own LFS, as the attributes say, those of the directories above
@@ -4236,7 +4238,6 @@ pub const Written = struct {
 /// submodule moved by `rules.submodules` or else made as an empty
 /// directory. Whatever is at `path` is replaced; the directories above it
 /// are made. `conv` must not be one that may hand a file over late.
-pub const WriteEntryOptions = struct { db: *Odb, conv: *convert.Session, path: []const u8, mode: object.Mode, oid: Oid, rules: Rules };
 pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions) Self.Error!Written {
     const db = options.db;
     const conv = options.conv;
@@ -4285,11 +4286,6 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
     return written;
 }
 
-/// Write `bytes`, a blob's contents already in memory, at `path` the way
-/// `writeEntry` writes a blob of `mode`: through `conv` for a file, as a
-/// link for a symlink, as an empty directory for a gitlink. For a caller
-/// that made the contents itself and stores no object for them, which is
-/// what `git apply` without `--index` does.
 pub const WriteBytesOptions = struct {
     conv: *convert.Session,
     path: []const u8,
@@ -4311,6 +4307,12 @@ pub const WriteBytesOptions = struct {
         placed: bool = false,
     };
 };
+
+/// Write `bytes`, a blob's contents already in memory, at `path` the way
+/// `writeEntry` writes a blob of `mode`: through `conv` for a file, as a
+/// link for a symlink, as an empty directory for a gitlink. For a caller
+/// that made the contents itself and stores no object for them, which is
+/// what `git apply` without `--index` does.
 pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions) Self.Error!Written {
     const conv = options.conv;
     const mode = options.mode;

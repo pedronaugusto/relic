@@ -234,6 +234,8 @@ pub const Remote = struct {
         }
     }
 
+    pub const CopyOptions = struct { pack_dir: aegis.own.Unowned(Io.Dir), haves: []const Oid = &.{}, include_tags: bool = false, pack: ?odb_mod.PackOptions = null };
+
     /// Put in `into` — whose `objects/pack` is `pack_dir` — every object
     /// reachable from `wants` that is not reachable from `haves`, as one
     /// pack written from this repository's objects. With `include_tags`,
@@ -242,7 +244,6 @@ pub const Remote = struct {
     /// copy. `into` is refreshed to read the new pack.
     /// `pack` `null` takes the source repository's settings, as the upload-pack
     /// git runs there builds the pack.
-    pub const CopyOptions = struct { pack_dir: aegis.own.Unowned(Io.Dir), haves: []const Oid = &.{}, include_tags: bool = false, pack: ?odb_mod.PackOptions = null };
     pub fn copyObjects(
         r: *Remote,
         io: Io,

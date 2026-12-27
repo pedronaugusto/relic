@@ -162,10 +162,11 @@ fn writeEntry(w: *Io.Writer, entry: Entry) Allocator.Error!void {
     w.writeByte('\n') catch return error.OutOfMemory;
 }
 
+pub const WholeOptions = struct { ref: []const u8, entries: []const Entry, shared: fs.Shared = .umask, sync: fs.Sync = .none };
+
 /// Write `logs/<ref>`, which is not there yet, whole: a line for each of
 /// `entries`, oldest first, in one write and one sync, and with none an
 /// empty log. The directories and permissions are `append`'s.
-pub const WholeOptions = struct { ref: []const u8, entries: []const Entry, shared: fs.Shared = .umask, sync: fs.Sync = .none };
 pub fn writeWhole(gpa: Allocator, io: Io, git_dir: Io.Dir, options: WholeOptions) AppendError!void {
     const path = try pathFor(gpa, options.ref);
     defer gpa.free(path);
@@ -182,6 +183,8 @@ pub fn writeWhole(gpa: Allocator, io: Io, git_dir: Io.Dir, options: WholeOptions
     try fs.syncFile(io, file, .{ .policy = options.sync });
 }
 
+pub const AppendOptions = struct { ref: []const u8, old: Oid, new: Oid, who: object.Signature, message: []const u8 = "", shared: fs.Shared = .umask, sync: fs.Sync = .none };
+
 /// Append one line to `logs/<ref>`, making the directories it needs, which
 /// with a log it starts are given the permissions `core.sharedRepository`
 /// asks for, as git gives them.
@@ -189,7 +192,6 @@ pub fn writeWhole(gpa: Allocator, io: Io, git_dir: Io.Dir, options: WholeOptions
 /// The log is opened for appending rather than replaced: several processes
 /// appending a line each interleave lines, never halves of one, because a
 /// line is written in a single call.
-pub const AppendOptions = struct { ref: []const u8, old: Oid, new: Oid, who: object.Signature, message: []const u8 = "", shared: fs.Shared = .umask, sync: fs.Sync = .none };
 pub fn append(gpa: Allocator, io: Io, git_dir: Io.Dir, options: AppendOptions) AppendError!void {
     const shared = options.shared;
     const path = try pathFor(gpa, options.ref);

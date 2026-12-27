@@ -323,7 +323,7 @@ pub fn fastForward(
 }
 
 /// Merge the commits `heads` into the commit `head` as git's octopus
-/// strategy does, `octopus.mergeCommits`, and leave the result in `index`
+/// strategy does, `octopus.commits`, and leave the result in `index`
 /// and the working tree. Only the last head may leave conflicts; a conflict
 /// before it fails the whole merge with nothing written.
 pub fn applyOctopus(

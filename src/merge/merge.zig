@@ -204,14 +204,14 @@ pub const TreeOptions = struct {
 /// here. `base` may be `null`, which is what an unrelated-histories merge
 /// looks like: every path that is in both sides and differs is a conflict.
 /// `trees`, or with `options.content_merge` git's own merge of the three
-/// (`ort.mergeTrees`): renames followed, files merged, conflicts recorded
+/// (`ort.trees`): renames followed, files merged, conflicts recorded
 /// as git records them.
 
 //=========================================================================
 // The merge git's commands make
 //=========================================================================
 
-/// `ort.mergeTrees`, its answer put in this file's shape: the merged tree's
+/// `ort.trees`, its answer put in this file's shape: the merged tree's
 /// files at stage 0 and each conflicted path at the stages git gives it.
 fn contentMerge(
     gpa: Allocator,

@@ -999,8 +999,9 @@ pub const Client = struct {
 
     const SshTransferSlot = union(enum) { untried, none, open: *lfsssh.Transfer };
 
-    /// Open a client for `remote`. `settings` is borrowed.
     pub const OpenOptions = struct { remote: []const u8, where: Where, reach: Options };
+
+    /// Open a client for `remote`. `settings` is borrowed.
     pub fn open(gpa: Allocator, io: Io, settings: *const Settings, with: OpenOptions) Self.Error!Client {
         const remote = with.remote;
         const where = with.where;

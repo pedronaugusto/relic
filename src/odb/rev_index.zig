@@ -33,8 +33,6 @@ pub fn wanted(config: ?*const config_mod.Config) config_mod.ValueError!bool {
     return c.getBool("pack.writereverseindex", true);
 }
 
-/// Write the reverse index of a pack whose `.idx` holds `entries`, sorted
-/// by name as `pack.writeIndexFile` leaves them, to `sub_path` in `dir`.
 pub const WriteOptions = struct {
     kind: hash.Kind,
     entries: []const pack.IndexEntry,
@@ -42,6 +40,8 @@ pub const WriteOptions = struct {
     sync: fs.Sync = .none,
 };
 
+/// Write the reverse index of a pack whose `.idx` holds `entries`, sorted
+/// by name as `pack.writeIndexFile` leaves them, to `sub_path` in `dir`.
 pub fn write(
     gpa: Allocator,
     io: Io,

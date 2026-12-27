@@ -607,7 +607,7 @@ the `gc` that wants to replace the file.
 about it.** A SHA-1 collision is public and buildable, so two different
 objects can be made to carry one name.
 `Odb.Options.detect_sha1_collisions`, which `Repository.open` and
-`Repository.init` both forward, runs the check the counter-cryptanalysis
+`Repository.create` both forward, runs the check the counter-cryptanalysis
 paper describes on every name taken, of an object written, received or
 verified, loose or packed; `false` turns it off. The identical-prefix attacks all follow one of thirty-two
 known disturbance vectors, and a block that could have come from such a pair
@@ -787,8 +787,8 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `merge.three_way` | A merge of three trees carried into the index and the working tree. |
 | `merge.subtree_shift` | Lining one tree up with another that holds it one or more directories down, or that it holds: git's match-trees, which the merge strategy options `subtree` and `subtree=<path>` run before a merge. |
 | `merge.strategy` | Git's merge strategy options: the words `-X` hands the ort strategy, as `merge`, `cherry-pick`, `revert` and `rebase` take them and as they are kept between the steps of a sequence. |
-| `merge.ort` | `mergeTrees`, `mergeCommits` — git's merge-ort: renames, directory renames, directory/file and type conflicts, submodules, virtual merge bases, git's messages. |
-| `merge.octopus` | `mergeCommits` — git's octopus: several heads merged one after another, `read-tree --aggressive` then `merge-one-file`. |
+| `merge.ort` | `trees`, `commits` — git's merge-ort: renames, directory renames, directory/file and type conflicts, submodules, virtual merge bases, git's messages. |
+| `merge.octopus` | `commits` — git's octopus: several heads merged one after another, `read-tree --aggressive` then `merge-one-file`. |
 | `commit` | Making a commit the way `git commit` does, its hooks in git's order. |
 | `commit.notes` | `Notes`, `add`, `append`, `copy`, `remove`, `prune`, `show`, `merge`, `mergeCommit`, `mergeAbort`, `formatNote`: `refs/notes/*` read and written as `git notes` does, git's fanout and every merge strategy included. |
 | `commit.todo` | The instruction sheet a cherry-pick sequence and a rebase work through: `.git/sequencer/todo` and `.git/rebase-merge/git-rebase-todo`. |

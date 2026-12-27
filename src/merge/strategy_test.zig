@@ -2,7 +2,7 @@
 //! the whitespace options `ignore-space-change`, `ignore-all-space`,
 //! `ignore-space-at-eol` and `ignore-cr-at-eol`, and `subtree` with and
 //! without a path. Each merge is made by `git merge-tree --write-tree` and
-//! by `ort.mergeCommits` with the same words, and the trees and the
+//! by `ort.commits` with the same words, and the trees and the
 //! conflicted stages have to be the same.
 
 const std = @import("std");
