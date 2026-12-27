@@ -108,7 +108,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer repo.deinit(io);
     var context: Context = .{ .gpa = gpa, .io = io, .text = text, .repo = &repo, .applying = applying };
     var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writer(io, &buffer);
+    var output = std.Io.File.stdout().writerStreaming(io, &buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){
         .{ .name = "patch_parse_64_files", .unit = "parse", .initial = 16, .run = Context.parse },
         .{ .name = "patch_check_64_files", .unit = "check", .initial = 1, .run = Context.check },

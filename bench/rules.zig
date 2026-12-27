@@ -71,7 +71,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     for (bytes, 0..) |*byte, i| byte.* = @truncate((i *% 2654435761) >> 7);
     var context: Context = .{ .gpa = gpa, .rules = &rules, .config = &config, .bytes = bytes };
     var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writer(init.io, &buffer);
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){
         .{ .name = "ignore_load_32", .unit = "load", .initial = 16, .run = Context.ignoreLoad },
         .{ .name = "ignore_match_32", .unit = "match", .initial = 1024, .run = Context.ignoreMatch },

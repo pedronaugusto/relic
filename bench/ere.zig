@@ -39,7 +39,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const run_options = try shared.options(init, args);
     var context: Context = .{ .gpa = gpa };
     var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writer(io, &buffer);
+    var output = std.Io.File.stdout().writerStreaming(io, &buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){
         .{ .name = "ere_interval_boolean", .unit = "compile_search", .initial = 64, .run = Context.boolean },
         .{ .name = "ere_interval_span", .unit = "compile_search", .initial = 64, .run = Context.span },

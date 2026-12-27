@@ -32,7 +32,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer gpa.free(out);
     var context: Context = .{ .window = window, .out = out };
     var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writer(init.io, &buffer);
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){.{ .name = "lfs_zstd_reader_rle", .unit = "128KiB_frame", .initial = 1, .run = Context.decode }};
     try benchmark.run(WorkloadError, gpa, init.io, &output.interface, &context, &rows, .{ .commit = shared.commit }, run_options);
     try output.interface.flush();

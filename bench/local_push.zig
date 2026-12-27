@@ -56,7 +56,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer gpa.free(path);
     var context: Context = .{ .gpa = gpa, .io = io, .path = path, .from = from.objectDatabase(), .entries = objects.entries, .command = .{ .name = "refs/heads/arrived", .old = api.hash.Oid.zero(.sha1), .new = oid } };
     var out_buffer: [4096]u8 = undefined;
-    var output = Io.File.stdout().writer(io, &out_buffer);
+    var output = Io.File.stdout().writerStreaming(io, &out_buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){.{ .name = "local_push_three_objects", .unit = "push", .initial = 1, .run = Context.run }};
     try benchmark.run(WorkloadError, gpa, io, &output.interface, &context, &rows, .{ .commit = shared.commit }, run_options);
     try output.interface.flush();

@@ -111,7 +111,7 @@ pub const Repo = struct {
         defer r.gpa.free(result.stdout);
         defer r.gpa.free(result.stderr);
         if (result.term != .exited or result.term.exited != 0) {
-            std.debug.print("git {s} failed:\n{s}\n", .{ args[0], result.stderr });
+            std.log.err("git {s} failed:\n{s}", .{ args[0], result.stderr });
             return error.GitFailed;
         }
     }

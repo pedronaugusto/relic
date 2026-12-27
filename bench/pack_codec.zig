@@ -61,7 +61,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer deflater.deinit(gpa);
     var context: Context = .{ .deflater = &deflater, .text = text, .noise = noise, .out = out };
     var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writer(init.io, &buffer);
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){
         .{ .name = "pack_fast_text", .unit = "32KiB_stream", .initial = 1, .run = Context.fastText },
         .{ .name = "pack_default_text", .unit = "32KiB_stream", .initial = 1, .run = Context.defaultText },

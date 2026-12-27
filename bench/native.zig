@@ -56,7 +56,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer conn.deinit(io);
     var context: Context = .{ .conn = conn, .io = io };
     var out_buffer: [4096]u8 = undefined;
-    var output = Io.File.stdout().writer(io, &out_buffer);
+    var output = Io.File.stdout().writerStreaming(io, &out_buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){.{ .name = "native_cached_roundtrip_256", .unit = "roundtrip", .initial = 64, .run = Context.run }};
     try benchmark.run(WorkloadError, gpa, io, &output.interface, &context, &rows, .{ .commit = shared.commit }, run_options);
     try output.interface.flush();

@@ -166,7 +166,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
 
     var context: Context = .{ .gpa = gpa, .io = io, .db = db, .main = tips[0], .side = tips[1], .pack_dir = pack_dir, .pack_entries = collected.entries, .line_length = line_length };
     var out_buffer: [4096]u8 = undefined;
-    var output = Io.File.stdout().writer(io, &out_buffer);
+    var output = Io.File.stdout().writerStreaming(io, &out_buffer);
     const rows = [_]benchmark.Row(Context, WorkloadError){
         .{ .name = names[0], .unit = "5001_commits", .initial = 1, .run = Context.walkDate },
         .{ .name = names[1], .unit = "5001_commits", .initial = 1, .run = Context.walkTopological },
