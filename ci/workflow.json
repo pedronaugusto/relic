@@ -39,7 +39,8 @@
     "cross": 1
   },
   "links_in_one_job": [
-    "macos"
+    "macos",
+    "windows"
   ],
   "suite_args": {
     "ci": [

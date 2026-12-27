@@ -103,9 +103,10 @@
     {
       "file": "src/fs/unix_socket.zig",
       "rules": [
-        "A009"
+        "A009",
+        "P007"
       ],
-      "reason": "the file layer's input seam for a unix socket: what a daemon on this machine, or its client, says (git's credential cache, the fsmonitor daemon) enters here, by reads that cannot miss its end; what reads the bytes parses them, each read bounded by its parser"
+      "reason": "the file layer's input seam for a unix socket: what a daemon on this machine, or its client, says (git's credential cache, the fsmonitor daemon) enters here, by reads that cannot miss its end; what reads the bytes parses them, each read bounded by its parser. On Windows such a read is the socket driver's own receive on a socket made non-blocking (AFD's RECEIVE and SET_INFORMATION), which std's checked layer does not give it"
     },
     {
       "file": "src/hash/sha1.zig",
