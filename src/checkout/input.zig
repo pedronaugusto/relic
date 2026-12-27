@@ -6,6 +6,7 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const unix_socket = @import("../fs/unix_socket.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -55,9 +56,10 @@ pub fn pipeReader(io: Io, from: Io.File, buffer: []u8) Io.File.Reader {
 }
 
 /// A reader over the fsmonitor daemon's socket: what it holds at once is `buffer`, and the
-/// pkt-line protocol read through it bounds each packet.
+/// pkt-line protocol read through it bounds each packet. Its sending side stays open, and a
+/// daemon that closes before the end of its answer is heard all the same.
 pub fn streamReader(io: Io, from: Io.net.Stream, buffer: []u8) Io.net.Stream.Reader {
-    return from.reader(io, buffer);
+    return unix_socket.unixSocket(from, io, buffer);
 }
 
 test "a read past its limit fails, and a link's target is the link's" {

@@ -101,6 +101,13 @@
       "reason": "the file layer's platform calls std.Io does not give it: the process umask, the effective user, the process id, Windows' CreateHardLinkW, a file's owner checked against the user's token, and NtCreateFile for a handle to a file's attributes alone"
     },
     {
+      "file": "src/fs/unix_socket.zig",
+      "rules": [
+        "A009"
+      ],
+      "reason": "the file layer's input seam for a unix socket: what a daemon on this machine, or its client, says (git's credential cache, the fsmonitor daemon) enters here, by reads that cannot miss its end; what reads the bytes parses them, each read bounded by its parser"
+    },
+    {
       "file": "src/hash/sha1.zig",
       "rules": [
         "P007"
@@ -231,7 +238,7 @@
       "rules": [
         "A009"
       ],
-      "reason": "the wire layer's input seam: what a server, a helper program or a credential daemon says (the readers over a program's output and error output and over a socket) and the files the wire reads (a cookie jar, a credential store's file, a pinned key, held to a limit named there) enter here; everything else in the wire parses what it hands back, each read bounded by its parser"
+      "reason": "the wire layer's input seam: what a server or a helper program says (the readers over a program's output and error output and over a socket) and the files the wire reads (a cookie jar, a credential store's file, a pinned key, held to a limit named there) enter here; everything else in the wire parses what it hands back, each read bounded by its parser"
     }
   ]
 }

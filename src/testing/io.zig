@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const reactor = @import("reactor");
-const input = @import("../wire/input.zig");
+const unix_socket = @import("../fs/unix_socket.zig");
 const Io = std.Io;
 const shakedown = @import("shakedown");
 const hash = @import("../hash/hash.zig");
@@ -242,7 +242,7 @@ pub const Heard = struct {
             // one exchange in 3,000 never ended on Windows, and one in
             // 28,000 on macOS. So read, none in 139,567 on the one, and none
             // in 5,406,672 on the other.
-            const n = input.readUnix(h.io, stream, h.bytes[h.len..]) catch |err| {
+            const n = unix_socket.readUnix(h.io, stream, h.bytes[h.len..]) catch |err| {
                 if (err != error.ConnectionResetByPeer and err != error.SocketUnconnected) return err;
                 h.reset = true;
                 return;
@@ -304,7 +304,7 @@ fn countEarly(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.O
 
 /// Returns once a read through `layer` has found nothing there, so what comes
 /// next comes late, however late that read began; `error.Timeout` when none
-/// does. On macOS `input.readUnix` waits outside the `Io`, before any read,
+/// does. On macOS `unix_socket.readUnix` waits outside the `Io`, before any read,
 /// and is given a while instead.
 pub fn untilEmpty(layer: *EarlyReads, io: Io) Io.Event.WaitTimeoutError!void {
     if (builtin.target.os.tag.isDarwin()) {

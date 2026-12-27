@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A merge, a commit and `commit.sequencer` return `error.OutOfMemory` when there is no memory to read `CHERRY_PICK_HEAD` or `REVERT_HEAD`, and no longer go on as if neither were there.
 - An index, a commit or a tag that cannot be written for want of memory is `error.OutOfMemory`, not `error.WriteFailed`.
 - relic's credential cache daemon always answers git's client on macOS and Windows. Now and then it missed the end of a request, and that client and every later one waited for good.
+- On macOS and Windows a credential cache request that the daemon closed on before all of it went, and on macOS a question to the fsmonitor daemon that closed before the end of its answer, no longer now and then wait for good.
 - A commit, tree or tag of a received pack, a binary patch and a fast-import stream's `data` take memory as their bytes arrive or allow, not by the size they state.
 
 ## [0.32.0] - 2026-12-26

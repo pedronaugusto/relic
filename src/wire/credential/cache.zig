@@ -16,7 +16,7 @@ const Self = @This();
 const std = @import("std");
 const aegis = @import("aegis");
 const fs = @import("../../fs/fs.zig");
-const input = @import("../input.zig");
+const unix_socket = @import("../../fs/unix_socket.zig");
 const SecretBytes = aegis.SecretBytes;
 const reactor = @import("reactor");
 const Allocator = std.mem.Allocator;
@@ -206,8 +206,9 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
     {
         var into = SecretBytes.Writer.init(&answer, gpa);
         // No buffer of the reader's: each read lands in `answer`'s own
-        // storage, wiped as it grows and when it is let go.
-        var r = input.socket(stream.borrow().*, io, &.{});
+        // storage, wiped as it grows and when it is let go. None waits, for
+        // a request that did not all go was not shut either.
+        var r = unix_socket.unixSocket(stream.borrow().*, io, &.{});
         const answered: aegis.io.ReadEnd = .fromStream(&r);
         // One byte past the most an answer may be says it is longer.
         while (into.interface.end <= max_request) {
@@ -233,9 +234,34 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
     return answer;
 }
 
+const builtin = @import("builtin");
 const shakedown = @import("shakedown");
 const testing_io = @import("../../testing/io.zig");
 const expect = @import("shakedown").expect;
+
+/// An `Io` whose reads of a socket fail: std's as `failure`, and on Windows
+/// `unix_socket.readUnix`'s that found nothing there, as the driver's `answer`.
+const FailedReads = struct {
+    failure: Io.Operation.NetRead.Error,
+    answer: if (windows) Io.Operation.DeviceIoControl.Result else void,
+
+    const windows = builtin.target.os.tag == .windows;
+    const Layer = shakedown.Layer(FailedReads, .{ .operate = operate });
+
+    fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const l = Layer.of(userdata);
+        if (operation == .net_read) return .{ .net_read = l.state.failure };
+        const result = try l.base.vtable.operate(l.base.userdata, operation);
+        if (windows) if (result == .device_io_control and result.device_io_control.u.Status == .DEVICE_NOT_READY) return .{ .device_io_control = l.state.answer };
+        return result;
+    }
+};
+
+/// A daemon that lets a client go with no answer.
+fn letGo(server: *Io.net.Server, io: Io) anyerror!void {
+    const client = try server.accept(io);
+    client.close(io);
+}
 
 test "a daemon gone before it answered is no answer, whether the read is reset or finds the socket unconnected" {
     const gpa = std.testing.allocator;
@@ -246,16 +272,22 @@ test "a daemon gone before it answered is no answer, whether the read is reset o
     defer gpa.free(base);
     const socket = try Io.Dir.path.join(gpa, &.{ base, "sock" });
     defer gpa.free(socket);
-    // It never accepts: its backlog takes the client and the request.
+    // Its backlog takes the client and the request.
     const address = try Io.net.UnixAddress.init(socket);
     var server = try address.listen(io, .{});
     defer server.deinit(io);
-    for ([_]anyerror{ error.ConnectionResetByPeer, error.SocketUnconnected, error.NetworkDown }) |failure| {
-        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .net_read, .n = 1 } }, .fault = .{ .fail = failure }, .times = 1 }};
-        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
-        defer faults.deinit();
-        const answered = request(gpa, faults.io(), socket, .{ .action = .get, .input = "protocol=https\nhost=example.com\n" });
-        if (failure == error.NetworkDown) {
+    // Where a read is made only of what is there, the end has to be.
+    const lets_go = unix_socket.unix_read_misses_end and !FailedReads.windows;
+    for ([_]FailedReads{
+        .{ .failure = error.ConnectionResetByPeer, .answer = if (FailedReads.windows) .{ .u = .{ .Status = .CONNECTION_RESET }, .Information = 0 } },
+        .{ .failure = error.SocketUnconnected, .answer = if (FailedReads.windows) .{ .u = .{ .Status = .REMOTE_DISCONNECT }, .Information = 0 } },
+        .{ .failure = error.NetworkDown, .answer = if (FailedReads.windows) .{ .u = .{ .Status = .IO_TIMEOUT }, .Information = 0 } },
+    }) |failed| {
+        var layer: FailedReads.Layer = .init(io, failed);
+        var daemon: ?Io.Future(anyerror!void) = if (lets_go) try io.concurrent(letGo, .{ &server, io }) else null;
+        defer if (daemon) |*d| d.cancel(io) catch {};
+        const answered = request(gpa, layer.io(), socket, .{ .action = .get, .input = "protocol=https\nhost=example.com\n" });
+        if (failed.failure == error.NetworkDown) {
             try expect.failure(error.CacheConversationFailed, answered);
             continue;
         }
@@ -299,6 +331,32 @@ test "a daemon gone before all of a request went is read for the answer it left"
         defer answer.deinit(gpa);
         try std.testing.expectEqualStrings("username=ada\n", answer.expose());
     }
+}
+
+test "no read waits for the answer to a request that did not all go, where such a read can miss the end" {
+    if (!unix_socket.unix_read_misses_end) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const socket = try Io.Dir.path.join(gpa, &.{ base, "sock" });
+    defer gpa.free(socket);
+    const address = try Io.net.UnixAddress.init(socket);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    var layer: testing_io.EarlyReads = .init(io, .{});
+    const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .net_write, .n = 1 } }, .fault = .{ .fail = error.ConnectionResetByPeer }, .times = 1 }};
+    const faults = try shakedown.FaultIo.init(gpa, layer.io(), .{ .plan = &plan });
+    defer faults.deinit();
+    var daemon = try io.concurrent(testing_io.answerThenClose, .{ &server, io, &layer, "username=ada\n" });
+    defer daemon.cancel(io) catch {};
+    var answer = (try request(gpa, faults.io(), socket, .{ .action = .get, .input = "protocol=https\nhost=example.com\n" })).?;
+    defer answer.deinit(gpa);
+    try std.testing.expectEqualStrings("username=ada\n", answer.expose());
+    try daemon.await(io);
+    try testing_io.expectNoneWaited(&layer);
 }
 
 test "a cancel that lands in finding the default socket is returned, not taken for no directory" {

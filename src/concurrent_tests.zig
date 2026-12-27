@@ -64,7 +64,9 @@ comptime {
 // its operations against each other.
 test {
     _ = @import("checkout/checkout.zig");
+    _ = @import("checkout/fsmonitor.zig");
     _ = @import("fs/fs.zig");
+    _ = @import("fs/unix_socket.zig");
     _ = @import("grep.zig");
     _ = @import("hooks.zig");
     _ = @import("lfs/server.zig");
@@ -82,7 +84,6 @@ test {
     _ = @import("wire/credential/cache.zig");
     _ = @import("wire/credential/cache/daemon.zig");
     _ = @import("wire/dumb_http.zig");
-    _ = @import("wire/input.zig");
 }
 
 // The suites that drive those paths.

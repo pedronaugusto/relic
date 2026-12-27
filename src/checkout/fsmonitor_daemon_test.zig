@@ -130,7 +130,7 @@ const FakeDaemon = struct {
                 const stream = testing_io.accept(&d.listener, io) orelse return;
                 defer stream.close(io);
                 if (d.stopping.load(.acquire)) return;
-                var reader = stream.reader(io, read_buffer);
+                var reader = unix_socket.unixSocket(stream, io, read_buffer);
                 var writer = stream.writer(io, &write_buffer);
                 d.handle(&reader.interface, &writer.interface) catch {};
             }
@@ -690,3 +690,4 @@ test "a cancel that lands in the conversation with the daemon is returned, not t
 }
 
 const testing_io = @import("../testing/io.zig");
+const unix_socket = @import("../fs/unix_socket.zig");

@@ -684,3 +684,29 @@ test "a working tree whose volume cannot be asked has no monitor, and a local on
         if (source == .daemon) try expect.equal(null, source.daemon.socket);
     }
 }
+
+test "a daemon that closes before the end of its answer gives none, and no read waits where it can miss that" {
+    if (!unix_read_misses_end or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const socket = try Io.Dir.path.join(arena, &.{ base, "sock" });
+    const address = try Io.net.UnixAddress.init(socket);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    var layer: testing_io.EarlyReads = .init(io, .{});
+    // A line of the answer, and no flush after it.
+    var daemon = try io.concurrent(testing_io.answerThenClose, .{ &server, io, &layer, "0008name" });
+    defer daemon.cancel(io) catch {};
+    const said = try converseWithDaemon(arena, layer.io(), .{ .git_dir = .of(tmp.dir), .socket = socket }, "token");
+    try std.testing.expect(said == null);
+    try daemon.await(io);
+    try testing_io.expectNoneWaited(&layer);
+}
+
+const unix_read_misses_end = @import("../fs/unix_socket.zig").unix_read_misses_end;
+const testing_io = @import("../testing/io.zig");
