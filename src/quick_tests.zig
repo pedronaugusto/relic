@@ -224,6 +224,7 @@ test {
     _ = @import("diff/driver.zig");
     _ = @import("diff/words.zig");
     _ = @import("merge/octopus.zig");
+    _ = @import("merge/put_back.zig");
     _ = @import("transport/remote_helper.zig");
     _ = @import("wire/policy.zig");
     _ = @import("text/encoding.zig");

@@ -7,7 +7,7 @@
 //! encoding relic converts, byte by byte and character by character, as
 //! the host's `git log` converts it where the host's iconv agrees with
 //! relic, and as the standard does where the platforms' iconvs differ
-//! (`legacy_disputes.zig`, designs/relic.md §14).
+//! (`legacy_disputes.zig`; the rule is `text/legacy.zig`'s).
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -332,7 +332,7 @@ test "commits in Latin-1 and UTF-8 are written as git log, git shortlog and git 
 /// Whether the host's git is no judge of the encoding `name` at all: a name
 /// FreeBSD's iconv does not know (`freebsdName`), whose every text its git
 /// keeps as it was. relic is held to the name's meaning there, its tables,
-/// as where musl's iconv alone differs (designs/relic.md §14).
+/// as where musl's iconv alone differs.
 fn judgedByMeaning(on: Host, name: []const u8) !bool {
     return on == .freebsd and try freebsdName(name) == .unknown;
 }
@@ -341,7 +341,7 @@ fn judgedByMeaning(on: Host, name: []const u8) !bool {
 /// lacks: musl's `*` in every encoding, and FreeBSD's what its database names
 /// for the encoding (`freebsdName`), where Apple's, glibc's and Git for
 /// Windows' refuse the text and git keeps it as it was. relic keeps it
-/// (designs/relic.md §14), so a substituting host's git writes relic's text
+/// too, so a substituting host's git writes relic's text
 /// with the substitute in that character's place. Null where the host's
 /// git keeps it.
 fn substituteOn(on: Host, name: []const u8) !?[]const u8 {
@@ -655,7 +655,7 @@ fn expectEncodingAlike(a: std.mem.Allocator, io: Io, r: *testgit.Repo, name: []c
 
 // Git for Windows' own iconv, the job's git's libiconv-2.dll, reads and
 // writes as tools/git-for-windows-iconv.txt records it, which the tables
-// were written from (designs/relic.md §14): a test for each part of the
+// were written from: a test for each part of the
 // record, each within a test's time on a Windows runner, x86_64's or
 // arm64's.
 test "Git for Windows' own iconv reads and writes as tools/git-for-windows-iconv.txt records it, its part 1 of 6" {
@@ -701,7 +701,7 @@ fn heldIconvAsRecorded(part: u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const io = testing.io;
-    const path = std.fs.path;
+    const path = std.Io.Dir.path;
     // The git the tests run, the job's on a hosted job, named by
     // PREFLIGHT_GIT or first on the path: preflight's test runner keeps its
     // PREFLIGHT_ variables from the tests (push run 44966563412 found none).

@@ -1,4 +1,4 @@
-//! Cancellation in the working-tree scans (design §11): status, add,
+//! Cancellation in the working-tree scans: status, add,
 //! checkout and grep ask once per file, so a scan canceled at a file's point
 //! returns `error.Canceled` there, on each backend, and a scan never
 //! canceled gives the answer it gives without the wrapper.

@@ -157,14 +157,14 @@ fn converse(gpa: Allocator, io: Io, repo: *repo_mod.Repository, in: *Io.Reader, 
     if (!allow_unreachable) {
         const name = treeish[0 .. std.mem.findScalar(u8, treeish, ':') orelse treeish.len];
         const found = rev_parse.dwimRef(arena, io, repo.revisionSource(), name) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => null,
         };
         if (found == null) return refuse(out, "no such ref: {s}", .{name});
     }
     // The clock is not read for a client's text: a date names nothing.
     const oid = rev_parse.resolve(gpa, io, repo.revisionSource(), treeish, .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return refuse(out, "not a valid object name: {s}", .{treeish}),
     };
     if (parsed.mtime) |text| {

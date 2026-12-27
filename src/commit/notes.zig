@@ -1332,9 +1332,9 @@ pub fn formatNote(io: Io, w: *Io.Writer, t: *Notes, obj: Oid, options: FormatOpt
     const raw = options.raw;
     const note = (try t.get(io, obj)) orelse return;
     // A note that cannot be read shows nothing, as git's `format_note`;
-    // a cancel is returned.
+    // a cancel and a want of memory are returned.
     const found = t.repo.objectDatabase().read(io, note) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return,
     };
     defer t.repo.objectDatabase().allocator().free(found.bytes);
@@ -1839,6 +1839,11 @@ pub fn mergeCommit(gpa: Allocator, io: Io, repo: *Repository, who: object.Signat
 pub fn mergeAbort(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Self.Error!void {
     try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_partial, runner);
     try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_ref, runner);
+    // The refs go first: without its files the merge could still be committed,
+    // and the notes resolved in them would be missing. With the refs gone a
+    // cancel waits for the files, which alone would refuse the next merge.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     var dir = repo.gitDirectory().openDir(io, merge_worktree, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => |e| return e,

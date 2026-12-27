@@ -1,5 +1,5 @@
 //! The encodings git converts through iconv past UTF-8, ASCII and
-//! ISO-8859-1 (designs/relic.md §14): where git behaves the same on every
+//! ISO-8859-1: where git behaves the same on every
 //! platform, relic matches git; where the platforms' gits differ, the
 //! standard decides. Each is an encoding of the WHATWG standard's
 //! (xenoglyph's) and, where the iconvs agree on a meaning other than the

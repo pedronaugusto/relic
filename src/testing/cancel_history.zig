@@ -1,5 +1,5 @@
-//! The history tools with walks of their own, canceled as tasks (design
-//! §11): describe's search and its depth count, `--contains`'s naming,
+//! The history tools with walks of their own, canceled as tasks:
+//! describe's search and its depth count, `--contains`'s naming,
 //! last-modified, the path walk and bisect's distances and weights, each
 //! returning `error.Canceled` from the commit it stops at.
 
@@ -154,7 +154,7 @@ const Run = struct {
     }
 };
 
-test "describe, --contains, last-modified, the path walk and bisect canceled as tasks return error.Canceled from the commit they stop at, on each backend (design §11)" {
+test "describe, --contains, last-modified, the path walk and bisect canceled as tasks return error.Canceled from the commit they stop at, on each backend" {
     const gpa = testing.allocator;
     const io = testing.io;
     var repo = try line(gpa, io);

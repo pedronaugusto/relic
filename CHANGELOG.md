@@ -6,6 +6,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `commit.in_progress.read`, `commit.in_progress.lastSequenced`, `commit.sequencer.inProgress`, `commit.sequencer.lastCommand`, `commit.sequencer.ResolverContext.resolve` and `refs.RootRefs.exists` may return `error.OutOfMemory`, where they said that there is nothing. Migration: add the name to a switch without an `else`.
+- `refs.Peeler.peel`, `refs.Peeler.exists`, `refs.Peeler.VTable.peel` and `refs.Peeler.VTable.exists` may return `error.OutOfMemory`. Migration: return it from yours rather than `null` or `false`; add the name to a switch without an `else` where you call them.
+- `index.WriteOptions.Racy.changed` may return `error.OutOfMemory`. Migration: none where you set it; add the name to a switch without an `else` where you call it.
+- `repo.rev_parse.Error` gains `MalformedPackedRefs` and `ReplaceRefsUnreadable`: with a damaged `packed-refs`, a name no longer reads as one that names nothing. Migration: add the names to a switch without an `else`.
+  - `rev_walk.last_modified.Error` and `rev_walk.path_walk.Error` gain `MalformedPackedRefs` with it.
+
+### Added
+
+- `commit.merging.Options.not_put_back`, and `submodule.MergeOptions.not_put_back` for a merge inside a submodule, lists the files a stopped merge could not put back, a `merge.three_way.NotPutBack`.
+- `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
+
+### Fixed
+
+- A merge stopped before it is in the index puts back the files it had changed, as git's does; they were left as the merge wrote them.
+- A merge canceled right after its commit is made is no longer in progress: concluding it committed it a second time.
+- `commit.notes.mergeAbort` and `commit.notes.mergeCommit` canceled as they remove the merge's files remove all of them; what was left refused the next notes merge.
+- Memory that runs out as an object, a ref or a file is read is `error.OutOfMemory` in `describe`, `name-rev`, `bisect`, `for-each-ref`, `clean`, `rerere`, `archive`, bundles, notes, submodules, packing refs and a clone, fetch or push served; it was taken for one that is not there.
+- A directory in the place of `config`, `config.worktree`, the index, `info/exclude` or `core.excludesFile` is `error.IsDir`, as git stops there; it was read as no file.
+- A directory in the place of a pack's `.pack` file is passed over, as git does; it failed the reading of any object that no other pack held.
+- A loose object or a pack entry that states more than its bytes can inflate to is refused before it has memory.
+- On Windows relic's credential cache daemon serves a client that connects just as one of its waits runs out; it could lose it.
+
 ## [0.32.1] - 2026-12-27
 
 ### Fixed

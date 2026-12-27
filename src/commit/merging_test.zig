@@ -583,3 +583,59 @@ test "branch.<name>.mergeOptions decides the autostash and the signature check o
     try expect.failure(error.MissingSignature, merging.start(gpa, io, &repo, target, .{ .who = who, .signing = .{ .programs = programs }, .grants = .none }));
     try history.expectSameState(&pair, io, &.{ "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_AUTOSTASH" }, &main_logs);
 }
+
+/// `main` and `topic` each with a commit of its own; topic changes `b`,
+/// removes `gone`, brings `new/t`, and has a file where main's
+/// `.gitignore` ignores one.
+fn overIgnoredScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "b", "b\n");
+    try repo.writeFile(io, "gone", "gone\n");
+    try repo.writeFile(io, ".gitignore", "kept\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.writeFile(io, "b", "topic's\n");
+    try repo.writeFile(io, "new/t", "t\n");
+    try repo.writeFile(io, "kept", "topic's\n");
+    try repo.exec(io, &.{ "add", "-Af", "." });
+    try repo.exec(io, &.{ "rm", "-q", "gone" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "m", "m\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "main" });
+    try repo.writeFile(io, "kept", "mine\n");
+    try repo.writeFile(io, "m", "changed\n");
+}
+
+test "a merge that fails before its index is written puts its files back, and names the ignored one it cannot" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, overIgnoredScript);
+    defer pair.deinit();
+    // The one write between the files and the index has a directory in its way.
+    try pair.ours.writeFile(io, ".git/AUTO_MERGE/in-the-way", "");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const topic = try merging.resolve(gpa, io, &repo, "topic");
+    var left: three_way.NotPutBack = .init(gpa);
+    defer left.deinit();
+    if (merging.start(gpa, io, &repo, topic, .{ .who = who, .grants = .none, .not_put_back = &left })) |made| {
+        var outcome = made;
+        outcome.deinit();
+        return error.NothingStoppedIt;
+    } else |err| {
+        errdefer std.debug.print("stopped by {t}\n", .{err});
+        try expect.equal(1, left.paths.items.len);
+    }
+    try expect.equalSlices(u8, "kept", left.paths.items[0]);
+    const dir = pair.ours.dir;
+    for ([_][2][]const u8{ .{ "b", "b\n" }, .{ "gone", "gone\n" }, .{ "m", "changed\n" } }) |file| {
+        const holds = try dir.readFileAlloc(io, file[0], gpa, .unlimited);
+        defer gpa.free(holds);
+        try expect.equalSlices(u8, file[1], holds);
+    }
+    try expect.failure(error.FileNotFound, dir.access(io, "new", .{}));
+    try expect.equal(false, try merging.inProgress(io, &repo));
+}

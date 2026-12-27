@@ -328,7 +328,7 @@ pub fn template(gpa: Allocator, io: Io, repo: *Repository) config_mod.PathSettin
     const path = (try repo.configuration().getPath(gpa, io, repo.topDirectory(), "commit.template")) orelse return null;
     defer gpa.free(path);
     const text = seam.file(io, repo.topDirectory(), path, gpa, .message) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return null,
     };
     if (text.len == 0) {

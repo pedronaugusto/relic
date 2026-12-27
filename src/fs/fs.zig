@@ -1883,6 +1883,10 @@ pub fn readFileSized(
 }
 /// Read a whole file, or `null` if it is not there (`input.readFileAlloc`).
 pub const readFileAlloc = input.readFileAlloc;
+
+/// `readFileAlloc`, a directory in the file's place being an error
+/// (`input.readFileNoDirectory`).
+pub const readFileNoDirectory = input.readFileNoDirectory;
 /// A whole file and its stat (`input.Stated`).
 pub const Stated = input.Stated;
 /// Read a whole file and stat the same one, or `null` if it is not there

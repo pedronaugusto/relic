@@ -1,4 +1,4 @@
-//! Dumb HTTP against git 2.56 (designs/relic.md §13): git's backend,
+//! Dumb HTTP against git 2.56: git's backend,
 //! asked with no query string, answers as a static host would, `info/refs`
 //! as the plain listing and every file as itself. Each case runs git's own
 //! dumb client (`GIT_SMART_HTTP=0`) and relic's against the same server,

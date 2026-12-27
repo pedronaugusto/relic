@@ -398,7 +398,7 @@ const CancelFixture = struct {
     }
 };
 
-test "a walk, a merge-base paint, a reachability walk and an object walk canceled as tasks return error.Canceled from the step they stop at, on each backend (design §11)" {
+test "a walk, a merge-base paint, a reachability walk and an object walk canceled as tasks return error.Canceled from the step they stop at, on each backend" {
     const gpa = testing.allocator;
     const io = testing.io;
     const length = 300;

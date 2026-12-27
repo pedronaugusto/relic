@@ -82,6 +82,22 @@ pub fn readFileAlloc(
     };
 }
 
+/// `readFileAlloc` for a file git stops without where it is there and cannot
+/// be read, a config file: a directory in its place is `error.IsDir`, where
+/// `readFileAlloc` has it for a file that is not there.
+pub fn readFileNoDirectory(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    sub_path: []const u8,
+    max_bytes: usize,
+) (aegis.own.ReadFileError)!?[]u8 {
+    return aegis.own.readFile(io, dir, sub_path, gpa, aegis.units.Bytes(u64).fromRaw(max_bytes)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => |e| return e,
+    };
+}
+
 /// A whole file, and its stat from the handle it was read through.
 pub const Stated = struct {
     /// The caller's.
@@ -89,7 +105,7 @@ pub const Stated = struct {
     stat: Io.File.Stat,
 };
 
-/// `readFileAlloc`, with the stat of the very file read: the name may be
+/// `readFileNoDirectory`, with the stat of the very file read: the name may be
 /// another file's by the time a stat by path would look.
 pub fn readFileStated(
     gpa: Allocator,
@@ -99,7 +115,7 @@ pub fn readFileStated(
     max_bytes: usize,
 ) (aegis.own.ReadFileError)!?Stated {
     return openStated(gpa, io, dir, sub_path, max_bytes) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.IsDir => return null,
+        error.FileNotFound, error.NotDir => return null,
         else => |e| return e,
     };
 }

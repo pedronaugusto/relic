@@ -196,7 +196,7 @@ pub const S3 = struct {
             return error.LfsStoreFailed;
         var fields_buffer: [4]std.http.Header = undefined;
         var response = s.client.send(io, .{ .method = .head, .url = url, .headers = signed.headers(&fields_buffer) }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return error.LfsStoreFailed,
         };
         defer response.deinit(io);

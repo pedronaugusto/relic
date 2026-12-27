@@ -97,4 +97,5 @@ test {
     _ = @import("text/legacy.zig");
     _ = @import("transport/clone.zig");
     _ = @import("transport/receive_pack.zig");
+    _ = @import("wire/credential/cache/daemon.zig");
 }

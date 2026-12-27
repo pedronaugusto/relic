@@ -114,6 +114,9 @@ pub const Options = struct {
     /// (`receive.denyCurrentBranch=updateInstead`): by default the drivers
     /// the repository's configuration names, as git does.
     filters: submodule.FilterSource = .configured,
+    /// The largest object, or delta, of a push held in memory: a push with
+    /// one longer that must be held is refused.
+    max_object_bytes: aegis.units.Bytes(u64) = .literal("2GiB"),
     /// `GIT_ALTERNATE_OBJECT_DIRECTORIES` as the server was started with
     /// it, which a hook reading the quarantine is handed after the
     /// repository's own.
@@ -805,6 +808,7 @@ pub const Server = struct {
             .stream = if (s.options.stateless) .whole else .leading,
             .fsck = if (rules) |*r| r else null,
             .max_pack_bytes = s.settings.max_input_size,
+            .max_object_bytes = s.options.max_object_bytes,
             .reverse_index = try rev_index.wanted(config),
             .links = &received.links,
             .threads = index_pack.configuredThreads(config),
@@ -1180,7 +1184,7 @@ pub const Server = struct {
             }
             if (!any) continue;
             const failed = if (s.commitRefs(&tx)) false else |err| switch (err) {
-                error.Canceled => return error.Canceled,
+                error.Canceled, error.OutOfMemory => |e| return e,
                 else => true,
             };
             try s.sendHookOutput();
@@ -2659,7 +2663,10 @@ test "a push over a pipe is answered once its pack is in, the client's end still
     try std.testing.expect(try repo.objectDatabase().exists(io, try Oid.parse(.sha1, head)));
 }
 
-test "a pushed object takes memory as its bytes arrive, not by the size it states" {
+/// What a server with `most` for its `max_object_bytes`, allocating with
+/// `serving`, answers a push of one object of `bytes`, whose entry
+/// begins `head`. The caller frees it.
+fn answerToOne(serving: Allocator, head: []const u8, bytes: []const u8, most: aegis.units.Bytes(u64)) ![]u8 {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2675,17 +2682,16 @@ test "a pushed object takes memory as its bytes arrive, not by the size it state
     try pkt_line.print(&request.writer, "{f} {f} refs/heads/main\x00report-status\n", .{ Oid.zero(.sha1), try Oid.parse(.sha1, "1111111111111111111111111111111111111111") });
     try pkt_line.flush(&request.writer);
     const at = request.written().len;
-    // One commit that states 1 GiB, and the five bytes it has.
-    try request.writer.writeAll("PACK\x00\x00\x00\x02\x00\x00\x00\x01" ++ "\x90\x80\x80\x80\x20");
+    try request.writer.writeAll("PACK\x00\x00\x00\x02\x00\x00\x00\x01");
+    try request.writer.writeAll(head);
     var deflater = try pack.Deflater.init(gpa);
     defer deflater.deinit(gpa);
-    try deflater.deflate(&request.writer, "short", .fast);
+    try deflater.deflate(&request.writer, bytes, .fast);
     var hasher: hash.Hasher = .init(.sha1);
     hasher.update(request.written()[at..]);
     try request.writer.writeAll(hasher.final().raw());
 
-    var counted: std.testing.FailingAllocator = .init(gpa, .{});
-    var server: Server = try .init(counted.allocator(), io, &remote, .v0, .{ .stateless = true, .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 }, .programs = null });
+    var server: Server = try .init(serving, io, &remote, .v0, .{ .stateless = true, .who = .{ .name = "t", .email = "t@example.com", .when_secs = 0, .offset_minutes = 0 }, .programs = null, .max_object_bytes = most });
     defer server.deinit();
     var fixed: Io.Reader = .fixed(request.written());
     var buffer: [pkt_line.max_line]u8 = undefined;
@@ -2693,9 +2699,29 @@ test "a pushed object takes memory as its bytes arrive, not by the size it state
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try server.serveRequest(&out.writer, &in.interface);
-    try std.testing.expect(std.mem.find(u8, out.written(), "unpack unpack-objects abnormal exit\n") != null);
-    try std.testing.expect(std.mem.find(u8, out.written(), "ng refs/heads/main unpacker error\n") != null);
+    return out.toOwnedSlice();
+}
+
+test "a pushed object takes memory as its bytes arrive, not by the size it states" {
+    const gpa = std.testing.allocator;
+    var counted: std.testing.FailingAllocator = .init(gpa, .{});
+    // A commit that states 1 GiB, and the five bytes it has.
+    const answer = try answerToOne(counted.allocator(), "\x90\x80\x80\x80\x20", "short", .literal("2GiB"));
+    defer gpa.free(answer);
+    try std.testing.expect(std.mem.find(u8, answer, "unpack unpack-objects abnormal exit\n") != null);
+    try std.testing.expect(std.mem.find(u8, answer, "ng refs/heads/main unpacker error\n") != null);
     try std.testing.expect(counted.allocated_bytes < 3 * claimed.first_room);
+}
+
+test "a push with an object longer than the server holds in memory is refused, and one as long is taken" {
+    const gpa = std.testing.allocator;
+    // A tree of one file.
+    const tree = "100644 a\x00" ++ @as([20]u8, @splat(0x11));
+    for ([_]u64{ tree.len, tree.len - 1 }, [_][]const u8{ "unpack ok\n", "unpack unpack-objects abnormal exit\n" }) |most, unpacked| {
+        const answer = try answerToOne(gpa, "\xad\x01", tree, .fromRaw(most));
+        defer gpa.free(answer);
+        try std.testing.expect(std.mem.find(u8, answer, unpacked) != null);
+    }
 }
 
 test "a read that fails where the pack is is returned for its reader's owner, not refused as a short pack" {

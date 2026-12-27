@@ -1,6 +1,6 @@
 //! Writes `src/text/legacy/tables.zig`: each encoding name any iconv git is
 //! built with takes, and how relic's meaning of it differs from the WHATWG
-//! standard's (designs/relic.md §14).
+//! standard's, by the rule `src/text/legacy.zig` states.
 //!
 //! `encodings <glibc source> <Windows record> <tables file> <disputes file>`,
 //! on macOS. Apple's libiconv, which the Mac's git links, is run. Git for
@@ -11,7 +11,7 @@
 //! through (Alpine's, and the held git on riscv64), is run too, musl's own
 //! sources as the Zig building the tool ships them (tools/musl_iconv.c), and
 //! only recorded: it takes no part in relic's meaning, a narrow iconv that
-//! would veto the others' common reading (designs/relic.md §14), and the
+//! would veto the others' common reading, and the
 //! disputes name where it reads or writes otherwise than that meaning.
 //! glibc's iconv is read from its source,
 //! as its own `iconvdata/tst-tables.sh` states each module: a name is
@@ -24,7 +24,7 @@
 //! marks after it as they decode, from the tables in `iconvdata/cp1255.c`
 //! and `cp1258.c`.
 //!
-//! relic's meaning (§14's rule): where git behaves the same on every
+//! relic's meaning: where git behaves the same on every
 //! platform, relic matches git; where the platforms' gits differ, the
 //! standard decides. So a sequence of bytes reads as the three iconvs read it
 //! where they agree, refusing included, and as the standard reads it where
@@ -83,7 +83,7 @@ pub fn main(init: std.process.Init) !void {
         \\//! Written by tools/encodings.zig from glibc {s}'s source, Apple's libiconv
         \\//! on macOS {s}, musl's iconv as Zig {s} ships it, and Git for Windows' {s} (sha256 {s}) of
         \\//! {s} (sha256 {s}), as recorded on Windows
-        \\//! (designs/relic.md §14). Not to be edited.
+        \\//! (`src/text/legacy.zig` has the rule). Not to be edited.
         \\
     , .{ glibc.version, macos, builtin.zig_version_string, windows.library[0], windows.library[1], windows.source[0], windows.source[1] });
     try w.writeAll(sources);

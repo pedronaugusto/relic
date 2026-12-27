@@ -1742,7 +1742,7 @@ fn connectAt(gpa: Allocator, io: Io, repo: *Repository, wt: Io.Dir, path: []cons
     // `connect_wt_gitdir_in_nested`: a working tree no repository opens at
     // has nothing nested to connect.
     var sub = openSubmodule(gpa, io, repo, path, .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return,
     };
     defer sub.deinit(io);
@@ -1891,6 +1891,9 @@ pub const MergeOptions = struct {
     signing: signing_mod.Request = .{ .programs = null },
     diagnostics: ?*repo_mod.Diagnostic = null,
     blocked: ?*three_way.Blocked = null,
+    /// Its paths are the submodule's own, which `UpdateOptions.refusal` names
+    /// where there are any: the update stops there.
+    not_put_back: ?*three_way.NotPutBack = null,
     rerere_autoupdate: ?bool = null,
     inner_messages: bool = false,
     autostash: ?bool = null,
@@ -2746,8 +2749,10 @@ fn mergeCommit(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, commi
     given.reflog_action = options.reflog_action orelse given.reflog_action;
     var hex: [hash.max_hex_len]u8 = undefined;
     const name = try arena.dupe(u8, commit.hex(&hex));
-    var outcome = merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given) catch |err|
+    var outcome = merging.start(gpa, io, sub, .{ .oid = commit, .name = name, .kind = .commit }, given) catch |err| {
+        if (options.refusal) |r| if (given.not_put_back) |left| if (left.paths.items.len != 0) r.set(display, "");
         return allowed.stopped(options, display, err);
+    };
     defer outcome.deinit();
     try allowed.report();
     if (outcome.result == .conflicted) return refuse(options.refusal, display, name, error.MergeStopped);

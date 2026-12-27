@@ -770,7 +770,7 @@ pub const WriteOptions = struct {
     pub const Racy = struct {
         /// Whether the entry's file holds something else; a cancel is the
         /// writer's.
-        changed: *const fn (racy: *const Racy, index: *const Index, entry: Entry) Io.Cancelable!bool,
+        changed: *const fn (racy: *const Racy, index: *const Index, entry: Entry) (Allocator.Error || Io.Cancelable)!bool,
     };
 
     /// The version to write.
@@ -2050,7 +2050,7 @@ pub const Index = struct {
     /// size that was never checked. It is the entry that changes and not
     /// only the file written, since the write moves the racy cutoff past an
     /// entry the caller may keep.
-    fn smudgeRacy(index: *Index, options: WriteOptions) Io.Cancelable!void {
+    fn smudgeRacy(index: *Index, options: WriteOptions) (Allocator.Error || Io.Cancelable)!void {
         for (index.entries.items) |*entry| {
             if (!index.isRacy(entry.*)) continue;
             const changed = if (options.racy) |r| try r.changed(r, index, entry.*) else true;

@@ -3741,7 +3741,7 @@ test "the names a pack holds are collected as it is indexed, and one that is now
     try testing.expect(std.mem.find(u8, ls, missing.hex(&hex)) != null);
 }
 
-test "a thin pack canceled as a task while its bases are read from the database returns error.Canceled and leaves no file, on each backend (design §11)" {
+test "a thin pack canceled as a task while its bases are read from the database returns error.Canceled and leaves no file, on each backend" {
     const cancel = @import("../testing/cancel.zig");
     const CancelThin = struct {
         target: *testgit.Repo,
@@ -3849,7 +3849,7 @@ fn emptyDatabase(gpa: Allocator, io: Io, dir: Io.Dir) odb_mod.Error!odb_mod.Odb 
     return odb_mod.Odb.open(gpa, io, dir, .sha1, .{});
 }
 
-test "a pack received as a task and canceled, reading its stream or resolving its deltas, returns error.Canceled and leaves no file, on each backend (design §11)" {
+test "a pack received as a task and canceled, reading its stream or resolving its deltas, returns error.Canceled and leaves no file, on each backend" {
     const cancel = @import("../testing/cancel.zig");
     // The pack as a network gives it: a little at a time.
     const Trickle = struct {

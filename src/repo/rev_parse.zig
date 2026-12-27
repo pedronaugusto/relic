@@ -81,6 +81,12 @@ pub const Error = error{
     RelativePathUnsupported,
     /// `@{<date>}` and no `Options.clock` to read it against.
     DateNeedsClock,
+    /// `packed-refs` holds a line that is not one of its: no ref can be
+    /// said to be missing.
+    MalformedPackedRefs,
+    /// The replacement refs cannot be read: no object can be said to be the
+    /// one its name gives.
+    ReplaceRefsUnreadable,
 } || ere.Error || ResourceError || config_mod.ValueError;
 
 /// How an expression is read.
@@ -182,6 +188,10 @@ pub fn shortCommit(gpa: Allocator, io: Io, source: Source, digits: []const u8) S
 }
 
 fn revisionError(err: anyerror) Error {
+    switch (err) {
+        error.MalformedPackedRefs, error.ReplaceRefsUnreadable => |e| return e,
+        else => {},
+    }
     inline for (@typeInfo(ResourceError).error_set.error_names.?) |name| {
         const resource = @field(ResourceError, name);
         if (err == resource) return resource;

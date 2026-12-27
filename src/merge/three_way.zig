@@ -36,6 +36,7 @@ const fs = @import("../fs/fs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const ort = @import("ort.zig");
 const octopus = @import("octopus.zig");
+const put_back = @import("put_back.zig");
 const rev_walk = @import("../walk/walk.zig");
 const config_mod = @import("../config/config.zig");
 const strategy = @import("strategy.zig");
@@ -79,6 +80,9 @@ pub const Error = error{
 /// file stood in the way without anything being allocated.
 pub const Blocked = merge.Blocked;
 
+/// The files a stopped merge could not put back.
+pub const NotPutBack = put_back.NotPutBack;
+
 /// How a merge is carried out.
 pub const Options = struct {
     /// Labels, conflict style and favoured side for the content merges, and
@@ -108,6 +112,9 @@ pub const Options = struct {
     /// working tree takes, as `worktree.engine.Rules.submodules`. Without one a
     /// submodule's checkout is left where it is.
     submodules: ?*worktree.SubmoduleMover = null,
+    /// Where each file the merge touches is noted before it is, for a caller
+    /// that puts them back when it is stopped.
+    touched: ?*put_back.Touched = null,
     /// `read-tree -n`: every change checked as `read-tree` without `-u`
     /// checks it -- what has changes of its own, not what stands in the
     /// way, since nothing is written -- and nothing written. The outcome
@@ -463,12 +470,13 @@ fn carry(
         try verifyCarry(gpa, io, repo, .{ .index = index, .updates = &changed.updates, .db = db }, rules, &replaced, options);
     }
 
+    if (options.touched) |t| for (replaced.paths.items) |path| try t.note(path, .ignored);
     try replaced.remove(io, wt);
-    const outcome_removed = try removeGone(io, wt, index, .{ .changes = changes, .desired = &desired, .left_out = &left_out }, rules);
+    const outcome_removed = try removeGone(io, wt, index, .{ .changes = changes, .desired = &desired, .left_out = &left_out, .touched = options.touched }, rules);
     var write_rules = rules;
     write_rules.attrs = &write_attrs;
     var stats: std.StringHashMapUnmanaged(fs.Stat) = .empty;
-    const outcome_written = try writeChanged(.{
+    const writer: Writer = .{
         .gpa = gpa,
         .arena = arena,
         .io = io,
@@ -477,7 +485,10 @@ fn carry(
         .conv = &conv,
         .attrs = &write_attrs,
         .rules = write_rules,
-    }, .{ .paths = writes, .desired = &desired }, &stats);
+        .index = index,
+        .touched = options.touched,
+    };
+    const outcome_written = try writeChanged(writer, .{ .paths = writes, .desired = &desired }, &stats);
 
     try updateIndex(arena, index, .{ .changes = changes, .desired = &desired, .conflicted = &conflicted, .stats = &stats, .skipped = &changed.skipped });
 
@@ -491,14 +502,7 @@ fn carry(
     // The merge's index is `unpack_trees`' result in git, which remembers
     // no resolutions.
     index.dropResolveUndo();
-    var left: worktree.Obstructions = .init(gpa);
-    defer left.deinit();
-    if (left_out.patterns) |*patterns| try worktree.followPatterns(gpa, io, wt, .{ .index = index, .db = db, .patterns = patterns }, .{
-        .rules = write_rules,
-        .programs = options.grants.programs,
-        .obstructions = &left,
-    });
-    const despite = try dupePaths(arena, left.despite_patterns.items);
+    const despite = if (left_out.patterns) |*patterns| try followSparse(writer, index, patterns, &desired, options.grants) else &.{};
     try db.syncBatch(io);
 
     return .{
@@ -686,7 +690,7 @@ fn fetchAhead(arena: Allocator, conv: *convert.Session, db: *odb_mod.Odb, attrs:
 /// Remove what the merge takes away, last path first, so that a directory
 /// the merge turns into a file is gone before the file is written. How
 /// many went.
-fn removeGone(io: Io, wt: Io.Dir, index: *const Index, inputs: struct { changes: []const []const u8, desired: *const Desired, left_out: *const LeftOut }, rules: worktree.Rules) Error!u32 {
+fn removeGone(io: Io, wt: Io.Dir, index: *const Index, inputs: struct { changes: []const []const u8, desired: *const Desired, left_out: *const LeftOut, touched: ?*put_back.Touched }, rules: worktree.Rules) Error!u32 {
     const changes = inputs.changes;
     var removed: u32 = 0;
     var i = changes.len;
@@ -697,6 +701,9 @@ fn removeGone(io: Io, wt: Io.Dir, index: *const Index, inputs: struct { changes:
         // A path the merge removes is one ours, and so the index, has.
         const entry = index.find(path).?;
         if (try staysOut(io, wt, entry.*, inputs.left_out)) continue;
+        if (inputs.touched) |t| if (try worktree.realLeadingPath(io, wt, path) and try fs.statAt(io, wt, path) != null) {
+            try t.note(path, .{ .entry = .{ .mode = entry.mode, .oid = entry.oid } });
+        };
         if (entry.mode == .gitlink) {
             try worktree.removeGitlink(io, wt, path, rules);
             removed += 1;
@@ -799,6 +806,9 @@ const Writer = struct {
     conv: *convert.Session,
     attrs: *attributes.Attrs,
     rules: worktree.Rules,
+    /// The index the merge starts from.
+    index: *const Index,
+    touched: ?*put_back.Touched,
 };
 
 /// Write every file of `writes`, recording each one's stat in `stats`. How
@@ -811,7 +821,15 @@ fn writeChanged(w: Writer, writes: Writes, stats: *std.StringHashMapUnmanaged(fs
         // the write.
         const wt = w.wt.get();
         const in_tree = try worktree.realLeadingPath(w.io, wt, path);
-        if (if (in_tree) try fs.statAt(w.io, wt, path) else null) |found| {
+        const standing = if (in_tree) try fs.statAt(w.io, wt, path) else null;
+        if (w.touched) |t| {
+            // A file the index does not have and the merge may write over is
+            // an ignored one (`verifyUpdates`).
+            if (standing == null or standing.?.kind == .directory) {
+                if (standing == null or want.mode != .gitlink) try t.note(path, .nothing);
+            } else if (w.index.find(path)) |entry| try t.note(path, .{ .entry = .{ .mode = entry.mode, .oid = entry.oid } }) else try t.note(path, .{ .ignored_under = standing.?.stat });
+        }
+        if (standing) |found| {
             if (found.kind == .directory) {
                 // A directory where a submodule goes is left as it is, as
                 // git leaves it without `--recurse-submodules`, the index
@@ -833,6 +851,35 @@ fn writeChanged(w: Writer, writes: Writes, stats: *std.StringHashMapUnmanaged(fs
         written_count += 1;
     }
     return written_count;
+}
+
+/// Take out and bring back what `patterns` say, the merge's paths and any an
+/// earlier move left otherwise. The paths left in spite of them, in the
+/// writer's arena.
+fn followSparse(w: Writer, index: *Index, patterns: *const sparse.Patterns, desired: *const Desired, grants: Grants) Error![]const []const u8 {
+    if (w.touched) |t| try noteStrays(w.gpa, w.io, .{ .wt = w.wt, .index = index, .db = w.db }, patterns, desired, t);
+    var left: worktree.Obstructions = .init(w.gpa);
+    defer left.deinit();
+    try worktree.followPatterns(w.gpa, w.io, w.wt.get(), .{ .index = index, .db = w.db, .patterns = patterns }, .{
+        .rules = w.rules,
+        .programs = grants.programs,
+        .obstructions = &left,
+    });
+    return dupePaths(w.arena, left.despite_patterns.items);
+}
+
+/// Note the files `worktree.followPatterns` will take out or bring back that
+/// the merge itself does not touch: those an earlier move left otherwise than
+/// `patterns` say.
+fn noteStrays(gpa: Allocator, io: Io, at: struct { wt: WorkTree, index: *Index, db: *odb_mod.Odb }, patterns: *const sparse.Patterns, desired: *const Desired, touched: *put_back.Touched) Error!void {
+    try sparse_index.expand(gpa, io, at.index, at.db, null);
+    const wt = at.wt.get();
+    for (at.index.entries.items) |entry| {
+        if (entry.stage != 0 or patterns.includes(entry.path, .file) != entry.skip_worktree or desired.contains(entry.path)) continue;
+        const stands = try worktree.realLeadingPath(io, wt, entry.path) and try fs.statAt(io, wt, entry.path) != null;
+        if (stands == entry.skip_worktree) continue;
+        try touched.note(entry.path, if (stands) .{ .entry_if_gone = .{ .mode = entry.mode, .oid = entry.oid } } else .nothing);
+    }
 }
 
 /// What `updateIndex` brings the index up to.

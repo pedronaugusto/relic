@@ -25,6 +25,7 @@
 //! kept for a year.
 
 const std = @import("std");
+const aegis = @import("aegis");
 const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -85,6 +86,8 @@ pub const Options = struct {
     /// `receive_pack.Options.filters`, whose default is the repository's own
     /// drivers.
     filters: submodule.FilterSource = .configured,
+    /// `receive_pack.Options.max_object_bytes`, for every push served.
+    max_object_bytes: aegis.units.Bytes(u64) = .literal("2GiB"),
     caller: *Caller,
 };
 
@@ -272,7 +275,7 @@ pub const Backend = struct {
                     const host = if (std.mem.findScalarLast(u8, address, ':')) |colon| address[0..colon] else address;
                     who.email = std.mem.print(&email_buf, "{s}@http.{s}", .{ name, std.mem.trim(u8, host, "[]") }) catch name;
                 }
-                var server: receive_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .who = who, .programs = b.options.programs, .filters = b.options.filters });
+                var server: receive_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .who = who, .programs = b.options.programs, .filters = b.options.filters, .max_object_bytes = b.options.max_object_bytes });
                 defer server.deinit();
                 switch (step) {
                     .advertise => try server.advertise(w),

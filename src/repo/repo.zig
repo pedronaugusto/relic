@@ -2889,11 +2889,11 @@ pub const Repository = struct {
         return &repo.data().ref_objects;
     }
 
-    fn existsForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) Io.Cancelable!bool {
+    fn existsForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) (Io.Cancelable || Allocator.Error)!bool {
         const d: *RepositoryData = @alignCast(@fieldParentPtr("ref_objects", peeler)); // this function is installed only on a RepositoryData's ref_objects
         // An object the database cannot read is one a ref does not resolve to.
         return d.odb.exists(io, oid) catch |err| switch (err) {
-            error.Canceled => error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| e,
             else => false,
         };
     }
@@ -2903,11 +2903,11 @@ pub const Repository = struct {
         return odb_unsynced.sync(d.odb.state, d.odb.objectsDirectory(), io);
     }
 
-    fn peelForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid {
+    fn peelForRefs(peeler: *refs_mod.Peeler, io: Io, oid: Oid) (Io.Cancelable || Allocator.Error)!?Oid {
         const d: *RepositoryData = @alignCast(@fieldParentPtr("ref_objects", peeler)); // this function is installed only on a RepositoryData's ref_objects
         // An object that cannot be read is recorded unpeeled.
         const end = d.odb.peelTo(io, oid, .any) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return null,
         };
         return if (end.?.eql(oid)) null else end;

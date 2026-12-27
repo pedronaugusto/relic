@@ -1,6 +1,6 @@
 //! An iconv measured into text, and read back: how tools/encodings.zig holds
 //! relic to a platform's git whose iconv it cannot run where the tables are
-//! written (designs/relic.md §14). Git for Windows' own libiconv-2.dll, of
+//! written. Git for Windows' own libiconv-2.dll, of
 //! the job's git, is measured by a test on every Windows run
 //! (src/testing/encoding.zig) and held to the record committed at
 //! tools/git-for-windows-iconv.txt, which the Mac that writes the tables

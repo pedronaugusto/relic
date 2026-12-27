@@ -99,24 +99,25 @@ pub const Peeler = struct {
 
     pub const VTable = struct {
         /// The object `oid` peels to when it is an annotated tag, or
-        /// `null` when it is not one or cannot be read. A cancel is the
-        /// caller's.
-        peel: *const fn (peeler: *Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid,
+        /// `null` when it is not one or cannot be read. A cancel and a want
+        /// of memory are the caller's.
+        peel: *const fn (peeler: *Peeler, io: Io, oid: Oid) (Io.Cancelable || Allocator.Error)!?Oid,
         /// Whether the database holds `oid`; `null` takes every object as
         /// held. `Store.pack` leaves a ref whose object is missing loose,
-        /// as git's `ref_resolves_to_object` does. A cancel is the caller's.
-        exists: ?*const fn (peeler: *Peeler, io: Io, oid: Oid) Io.Cancelable!bool = null,
+        /// as git's `ref_resolves_to_object` does. A cancel and a want of
+        /// memory are the caller's.
+        exists: ?*const fn (peeler: *Peeler, io: Io, oid: Oid) (Io.Cancelable || Allocator.Error)!bool = null,
         /// Make the objects written so far durable, names included, as far
         /// as `core.fsync` asks for them; `null` where nothing is owed. A
         /// ref names an object only after this.
         sync: ?*const fn (peeler: *Peeler, io: Io) TransactionError!void = null,
     };
 
-    pub fn peel(p: *Peeler, io: Io, oid: Oid) Io.Cancelable!?Oid {
+    pub fn peel(p: *Peeler, io: Io, oid: Oid) (Io.Cancelable || Allocator.Error)!?Oid {
         return p.vtable.peel(p, io, oid);
     }
 
-    pub fn exists(p: *Peeler, io: Io, oid: Oid) Io.Cancelable!bool {
+    pub fn exists(p: *Peeler, io: Io, oid: Oid) (Io.Cancelable || Allocator.Error)!bool {
         const held = p.vtable.exists orelse return true;
         return held(p, io, oid);
     }

@@ -190,9 +190,9 @@ const Run = struct {
 
     /// `sub` of the rr-cache, or null where it cannot be read; a cancel is
     /// returned.
-    fn readFile(r: *Run, sub: []const u8) Io.Cancelable!?[]u8 {
+    fn readFile(r: *Run, sub: []const u8) (Io.Cancelable || Allocator.Error)!?[]u8 {
         return state_file.read(r.arena, r.io, r.repo.commonDirectory(), sub) catch |err| switch (err) {
-            error.Canceled => error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| e,
             else => null,
         };
     }
@@ -546,9 +546,9 @@ fn isReg(mode: object.Mode) bool {
 
 /// `path` in the working tree, or null where it cannot be read; a cancel
 /// is returned.
-fn readWorktree(r: *Run, path: []const u8) Io.Cancelable!?[]u8 {
+fn readWorktree(r: *Run, path: []const u8) (Io.Cancelable || Allocator.Error)!?[]u8 {
     return input.file(r.io, r.wt.get(), path, r.arena, .conflicted_file) catch |err| switch (err) {
-        error.Canceled => error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| e,
         else => null,
     };
 }

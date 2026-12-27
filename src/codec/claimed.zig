@@ -23,7 +23,7 @@ pub fn room(have: usize, stated: usize) usize {
 
 /// The most that `deflated` bytes of a deflate stream, with or without a
 /// container around it, can inflate to.
-pub fn mostInflated(deflated: usize) usize {
+pub fn mostInflated(deflated: u64) u64 {
     return deflated *| deflate_widest;
 }
 

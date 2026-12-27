@@ -964,7 +964,7 @@ const CancelRun = struct {
     }
 };
 
-test "a pack write canceled as a task, alone or on tasks, returns error.Canceled from the object it stops at and leaves no file, on each backend (design §11)" {
+test "a pack write canceled as a task, alone or on tasks, returns error.Canceled from the object it stops at and leaves no file, on each backend" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var corpus = try Corpus.init(gpa, io, 8, 30, 40);

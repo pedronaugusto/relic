@@ -1161,7 +1161,7 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
     if (reset_when_found) |mode| try c.writeState("BISECT_RESET_WHEN_FOUND", try std.mem.concat(c.a, u8, &.{ @tagName(mode), "\n" }));
     if (no_checkout) {
         const oid = rev_parse.resolve(c.gpa, c.io, c.repo.revisionSource(), start_head, c.reading()) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return error.BadHead,
         };
         try c.roots().write(c.gpa, c.io, .bisect_head, .{ .oid = oid, .hooks = c.options.grants.hooks });
@@ -1474,7 +1474,7 @@ fn verifyGood(c: *Ctx, t: Terms, line: []const u8, programs: program.Programs) E
     };
     const at = if (no_checkout) try c.roots().read(c.a, c.io, .bisect_head) else try c.readRef("HEAD");
     const current = at orelse (c.commitOf("HEAD") catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return -1,
     });
     try checkout(c, good orelse return -1, no_checkout);

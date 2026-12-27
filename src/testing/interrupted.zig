@@ -92,6 +92,8 @@ const Stopped = struct {
     asked: []const u8 = "",
     /// Runs that went on past what should have stopped them.
     lost: u32 = 0,
+    /// Runs that did without the memory they were refused.
+    without: u32 = 0,
     aborted: u32 = 0,
     again: u32 = 0,
     finished: u32 = 0,
@@ -160,7 +162,18 @@ const Stopped = struct {
         };
         const wanted: anyerror = if (at.fault == .cancel) error.Canceled else error.OutOfMemory;
         if (result) |_| {
-            s.lost += 1;
+            // A cancel is never passed over. Memory that was not there may be
+            // memory the operation can do without -- a map asks for room
+            // before it looks whether the key is in it -- and then it ends
+            // where the one never stopped did, to the commit.
+            if (at.fault == .cancel) s.lost += 1 else {
+                var repo = try Repository.open(gpa, io, s.copy.?.dir, .{});
+                defer repo.deinit(io);
+                if (s.ended(io, &repo)) |_| {
+                    s.without += 1;
+                    return;
+                } else |_| s.lost += 1;
+            }
             s.say(at.step, "went on past it");
         } else |err| if (err != wanted) {
             s.say(at.step, @errorName(err));
@@ -228,7 +241,8 @@ const Stopped = struct {
 
     fn cleanOrReset(s: *Stopped, io: Io, gpa: std.mem.Allocator, repo: *Repository) !void {
         s.clean(io, repo) catch |err| switch (err) {
-            error.LeftAChange => try s.reset(io, gpa, repo),
+            // A merge puts its files back itself.
+            error.LeftAChange => if (s.op == .merge) return err else try s.reset(io, gpa, repo),
             else => |e| return e,
         };
     }
@@ -366,7 +380,7 @@ fn stopAtEach(op: Op, stopper: Stopper, part: shakedown.Shard) !void {
         tried += range.end - range.first;
         runs += done.runs;
     }
-    std.debug.print("{t} by {t}, part {d} of {d}: tried {d} of the {d} steps, in {d} runs: {d} went on, {d} aborted, {d} made again, {d} at their end, {d} reset\n", .{ op, stopper, part.index + 1, part.count, tried, steps, runs, s.lost, s.aborted, s.again, s.finished, s.half });
+    std.debug.print("{t} by {t}, part {d} of {d}: tried {d} of the {d} steps, in {d} runs: {d} went on, {d} did without, {d} aborted, {d} made again, {d} at their end, {d} reset\n", .{ op, stopper, part.index + 1, part.count, tried, steps, runs, s.lost, s.without, s.aborted, s.again, s.finished, s.half });
     try expect.equal(0, s.lost);
 }
 
@@ -390,6 +404,14 @@ fn stopIn(s: *Stopped, stopper: Stopper, shard: shakedown.Shard) !shakedown.Ever
     };
 }
 
+test "a merge canceled at any point goes on from there" {
+    try stopAtEach(.merge, .cancel, .{});
+}
+
+test "a merge out of memory at any point goes on from there" {
+    try stopAtEach(.merge, .memory, .{});
+}
+
 test "a cherry-pick canceled at any point goes on from there, the points' third 1" {
     try stopAtEach(.cherry_pick, .cancel, .{ .index = 0, .count = 3 });
 }
@@ -402,6 +424,18 @@ test "a cherry-pick canceled at any point goes on from there, the points' third 
     try stopAtEach(.cherry_pick, .cancel, .{ .index = 2, .count = 3 });
 }
 
+test "a cherry-pick out of memory at any point goes on from there, the points' third 1" {
+    try stopAtEach(.cherry_pick, .memory, .{ .index = 0, .count = 3 });
+}
+
+test "a cherry-pick out of memory at any point goes on from there, the points' third 2" {
+    try stopAtEach(.cherry_pick, .memory, .{ .index = 1, .count = 3 });
+}
+
+test "a cherry-pick out of memory at any point goes on from there, the points' third 3" {
+    try stopAtEach(.cherry_pick, .memory, .{ .index = 2, .count = 3 });
+}
+
 test "a rebase canceled at any point goes on from there, the points' third 1" {
     try stopAtEach(.rebase, .cancel, .{ .index = 0, .count = 3 });
 }
@@ -412,6 +446,18 @@ test "a rebase canceled at any point goes on from there, the points' third 2" {
 
 test "a rebase canceled at any point goes on from there, the points' third 3" {
     try stopAtEach(.rebase, .cancel, .{ .index = 2, .count = 3 });
+}
+
+test "a rebase out of memory at any point goes on from there, the points' third 1" {
+    try stopAtEach(.rebase, .memory, .{ .index = 0, .count = 3 });
+}
+
+test "a rebase out of memory at any point goes on from there, the points' third 2" {
+    try stopAtEach(.rebase, .memory, .{ .index = 1, .count = 3 });
+}
+
+test "a rebase out of memory at any point goes on from there, the points' third 3" {
+    try stopAtEach(.rebase, .memory, .{ .index = 2, .count = 3 });
 }
 
 test "a sparse checkout canceled at any point goes on from there" {

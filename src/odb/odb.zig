@@ -15,6 +15,7 @@ const retention = @import("keep.zig");
 const warning = @import("../report.zig").warning;
 // The modules relic's API puts under this one, as `relic.odb.<name>`.
 const pack = @import("pack.zig");
+const claimed = @import("../codec.zig").claimed;
 const delta = @import("../codec.zig").delta;
 
 const std = @import("std");
@@ -893,9 +894,10 @@ pub const Odb = struct {
             // As git lists packs: by their `.pack`, which a pack being
             // written has not got yet, and leaving out, as git warns and
             // leaves out, one whose files do not read as a pack; `verify`
-            // names it. A refusal to read the files is still an error.
+            // names it. A refusal to read the files is still an error; a
+            // directory with a pack's name is no pack.
             var opened = (odb.openPack(io, pack_dir, base) catch |err| {
-                if (opening.readRefusal(err)) return err;
+                if (err != error.IsDir and opening.readRefusal(err)) return err;
                 continue;
             }) orelse continue;
             errdefer opened.deinit(io);
@@ -1689,6 +1691,9 @@ pub const Odb = struct {
             const parsed = object.parseHeader(head) catch return error.CorruptLooseObject;
             r.toss(parsed.len);
             l.header = parsed.header;
+            // A size worth the look at the file's own: one its bytes cannot
+            // inflate to is refused before the body has memory.
+            if (l.header.size > claimed.first_room and l.header.size > claimed.mostInflated(try file.length(io))) return error.CorruptLooseObject;
         }
 
         /// The body into `out`, which is exactly the header's length, and
@@ -3239,8 +3244,9 @@ pub const Odb = struct {
             item.header = (try c.p.parseEntryHeader(item.offset, item.stored)) orelse return error.TruncatedPack;
             item.data = within(item.stored, item.offset, item.header.data_at, item.end) orelse return error.TruncatedPack;
             if (item.header.kind != .object) return;
-            // Small stored, large inflated: named as it is read, after.
-            if (item.header.size > c.odb.backendData().options.packing.big_file_bytes) {
+            // Small stored, large inflated, or said to be larger than its
+            // bytes can come to: named as it is read, after.
+            if (item.header.size > c.odb.backendData().options.packing.big_file_bytes or item.header.size > claimed.mostInflated(item.data.len)) {
                 item.streamed = true;
                 return;
             }
@@ -7294,6 +7300,67 @@ test "bytes after a loose object's stream are refused, as git refuses them" {
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(gpa);
     try expect.failure(error.CorruptLooseObject, db.readInto(io, oid, &list));
+}
+
+test "a loose object or a pack's that states more than its bytes can inflate to is refused before it has memory" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "objects/pack");
+    try tmp.dir.createDirPath(io, "objects/11");
+    const objects = try tmp.dir.openDir(io, "objects", .{ .iterate = true });
+    defer objects.close(io);
+    const stated: u64 = 1 << 30;
+    var deflater = try pack.Deflater.init(gpa);
+    defer deflater.deinit(gpa);
+    const loose = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    {
+        var stored: Io.Writer.Allocating = .init(gpa);
+        defer stored.deinit();
+        try deflater.deflate(&stored.writer, "tree 1073741824\x00short", .fast);
+        try objects.writeFile(io, .{ .sub_path = "11/" ++ @as([38]u8, @splat('1')), .data = stored.written() });
+    }
+    const packed_oid = try Oid.parse(.sha1, &@as([40]u8, @splat('2')));
+    {
+        var stored: Io.Writer.Allocating = .init(gpa);
+        defer stored.deinit();
+        const w = &stored.writer;
+        // One tree that states 1 GiB, and the five bytes it has.
+        try w.writeAll("PACK\x00\x00\x00\x02\x00\x00\x00\x01" ++ "\xa0\x80\x80\x80\x20");
+        try deflater.deflate(w, "short", .fast);
+        const crc = warp.Crc32.hash(stored.written()[12..]);
+        var hasher: hash.Hasher = .init(.sha1);
+        hasher.update(stored.written());
+        const checksum = hasher.final();
+        try w.writeAll(checksum.raw());
+        try objects.writeFile(io, .{ .sub_path = "pack/pack-stated.pack", .data = stored.written() });
+        const pack_dir = try objects.openDir(io, "pack", .{});
+        defer pack_dir.close(io);
+        var entries = [_]pack.IndexEntry{.{ .oid = packed_oid, .offset = 12, .crc = crc }};
+        _ = try pack.writeIndexFile(gpa, io, pack_dir, "pack-stated.idx", .{ .kind = .sha1, .entries = &entries, .pack_checksum = checksum });
+    }
+    // The threshold past what is stated, so that neither is streamed for its
+    // size.
+    for ([_]bool{ true, false }) |map_packs| {
+        var counted: std.testing.FailingAllocator = .init(gpa, .{});
+        var db = try Odb.openAt(counted.allocator(), io, objects, .sha1, .{ .map_packs = map_packs, .packing = .{ .big_file_bytes = 2 * stated } });
+        defer db.deinit(io);
+        for ([_]Oid{ loose, packed_oid }) |oid| {
+            const refusal: Odb.Error = if (oid.eql(loose)) error.CorruptLooseObject else error.CorruptPackEntry;
+            try expect.equal(stated, (try db.readHeader(io, oid)).size);
+            try expect.failure(refusal, db.read(io, oid));
+            var list: std.ArrayList(u8) = .empty;
+            defer list.deinit(counted.allocator());
+            try expect.failure(refusal, db.readInto(io, oid, &list));
+            try expect.failure(refusal, db.readOrStream(io, oid, 2 * stated));
+        }
+        try expect.failure(error.CorruptLooseObject, db.readHeaderForPack(io, loose, std.math.maxInt(usize)));
+        var report = try db.verify(io);
+        defer report.deinit();
+        try expect.equal(@as(usize, 2), report.findings.len);
+        try std.testing.expect(counted.allocated_bytes < 4 * claimed.first_room);
+    }
 }
 
 test "an abbreviated name resolves, and an ambiguous one is named" {

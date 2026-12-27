@@ -1,4 +1,4 @@
-//! A cancel at every cancellation point of an operation (design §11), by
+//! A cancel at every cancellation point of an operation, by
 //! shakedown's `everyFault`: a run whose cancel landed returns
 //! `error.Canceled`. Zig hands a cancel to the next point only, so a point
 //! whose error a fallback takes in (`catch null`, `else => continue`) loses
@@ -226,94 +226,94 @@ fn sweep(op: Op, shard: shakedown.Shard) !void {
     try expect.equal(0, s.lost);
 }
 
-test "every cancellation point of opening a repository returns error.Canceled (design §11)" {
+test "every cancellation point of opening a repository returns error.Canceled" {
     try sweep(.open, .{});
 }
 
-test "every cancellation point of status returns error.Canceled (design §11)" {
+test "every cancellation point of status returns error.Canceled" {
     try sweep(.status, .{});
 }
 
-test "every cancellation point of describe returns error.Canceled (design §11)" {
+test "every cancellation point of describe returns error.Canceled" {
     try sweep(.describe, .{});
 }
 
-test "every cancellation point of a revision walk returns error.Canceled (design §11)" {
+test "every cancellation point of a revision walk returns error.Canceled" {
     try sweep(.log, .{});
 }
 
-test "every cancellation point of rev-parse returns error.Canceled (design §11)" {
+test "every cancellation point of rev-parse returns error.Canceled" {
     try sweep(.rev_parse, .{});
 }
 
-test "every cancellation point of a merge base returns error.Canceled (design §11)" {
+test "every cancellation point of a merge base returns error.Canceled" {
     try sweep(.merge_base, .{});
 }
 
-test "every cancellation point of grep returns error.Canceled (design §11)" {
+test "every cancellation point of grep returns error.Canceled" {
     try sweep(.grep, .{});
 }
 
-test "every cancellation point of add returns error.Canceled (design §11)" {
+test "every cancellation point of add returns error.Canceled" {
     try sweep(.add, .{});
 }
 
-test "every cancellation point of a commit returns error.Canceled, the points' third 1 (design §11)" {
+test "every cancellation point of a commit returns error.Canceled, the points' third 1" {
     try sweep(.commit, .{ .index = 0, .count = 3 });
 }
 
-test "every cancellation point of a commit returns error.Canceled, the points' third 2 (design §11)" {
+test "every cancellation point of a commit returns error.Canceled, the points' third 2" {
     try sweep(.commit, .{ .index = 1, .count = 3 });
 }
 
-test "every cancellation point of a commit returns error.Canceled, the points' third 3 (design §11)" {
+test "every cancellation point of a commit returns error.Canceled, the points' third 3" {
     try sweep(.commit, .{ .index = 2, .count = 3 });
 }
 
-test "every cancellation point of a checkout returns error.Canceled (design §11)" {
+test "every cancellation point of a checkout returns error.Canceled" {
     try sweep(.checkout, .{});
 }
 
-test "every cancellation point of a repack -a -d returns error.Canceled, the points' third 1 (design §11)" {
+test "every cancellation point of a repack -a -d returns error.Canceled, the points' third 1" {
     try sweep(.repack, .{ .index = 0, .count = 3 });
 }
 
-test "every cancellation point of a repack -a -d returns error.Canceled, the points' third 2 (design §11)" {
+test "every cancellation point of a repack -a -d returns error.Canceled, the points' third 2" {
     try sweep(.repack, .{ .index = 1, .count = 3 });
 }
 
-test "every cancellation point of a repack -a -d returns error.Canceled, the points' third 3 (design §11)" {
+test "every cancellation point of a repack -a -d returns error.Canceled, the points' third 3" {
     try sweep(.repack, .{ .index = 2, .count = 3 });
 }
 
-test "every cancellation point of a repack --cruft -d returns error.Canceled, the points' third 1 (design §11)" {
+test "every cancellation point of a repack --cruft -d returns error.Canceled, the points' third 1" {
     try sweep(.repack_cruft, .{ .index = 0, .count = 3 });
 }
 
-test "every cancellation point of a repack --cruft -d returns error.Canceled, the points' third 2 (design §11)" {
+test "every cancellation point of a repack --cruft -d returns error.Canceled, the points' third 2" {
     try sweep(.repack_cruft, .{ .index = 1, .count = 3 });
 }
 
-test "every cancellation point of a repack --cruft -d returns error.Canceled, the points' third 3 (design §11)" {
+test "every cancellation point of a repack --cruft -d returns error.Canceled, the points' third 3" {
     try sweep(.repack_cruft, .{ .index = 2, .count = 3 });
 }
 
-test "every cancellation point of pack-refs returns error.Canceled (design §11)" {
+test "every cancellation point of pack-refs returns error.Canceled" {
     try sweep(.pack_refs, .{});
 }
 
-test "every cancellation point of reflog expire returns error.Canceled (design §11)" {
+test "every cancellation point of reflog expire returns error.Canceled" {
     try sweep(.reflog_expire, .{});
 }
 
-test "every cancellation point of prune returns error.Canceled, the points' third 1 (design §11)" {
+test "every cancellation point of prune returns error.Canceled, the points' third 1" {
     try sweep(.prune, .{ .index = 0, .count = 3 });
 }
 
-test "every cancellation point of prune returns error.Canceled, the points' third 2 (design §11)" {
+test "every cancellation point of prune returns error.Canceled, the points' third 2" {
     try sweep(.prune, .{ .index = 1, .count = 3 });
 }
 
-test "every cancellation point of prune returns error.Canceled, the points' third 3 (design §11)" {
+test "every cancellation point of prune returns error.Canceled, the points' third 3" {
     try sweep(.prune, .{ .index = 2, .count = 3 });
 }

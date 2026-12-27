@@ -1,4 +1,4 @@
-//! Crashes during the writes a repository lives by (design §12c), on
+//! Crashes during the writes a repository lives by, on
 //! shakedown's simulated disk: a ref update, a transaction of more refs
 //! than it keeps locks open for, a received pack and the ref
 //! that publishes it, an index write, a checkout, `pack-refs`,

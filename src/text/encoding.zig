@@ -24,7 +24,7 @@
 //! character sets `Charset` names: UTF-8, ASCII, Latin-1 and the WHATWG
 //! standard's encodings (xenoglyph's), each as git's iconvs read it,
 //! Apple's libiconv and glibc's, where they agree, and as the standard
-//! reads it where they differ (`legacy.zig`, designs/relic.md §14).
+//! reads it where they differ (`legacy.zig`).
 //!
 //! Names: on macOS, under `core.precomposeUnicode`, a name read from a
 //! directory in its decomposed spelling, composed as git's `readdir`

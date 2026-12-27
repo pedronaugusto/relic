@@ -1,4 +1,4 @@
-//! `git://` against git 2.56's own daemon (designs/relic.md §12): each
+//! `git://` against git 2.56's own daemon: each
 //! connection the test accepts on 127.0.0.1 is served by
 //! `git daemon --inetd`, so the client's side is a real TCP connection.
 //! Each case runs git and relic against the same daemon and compares what

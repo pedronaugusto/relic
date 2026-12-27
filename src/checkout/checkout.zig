@@ -4909,10 +4909,10 @@ pub const RacyCheck = struct {
         return &c.node;
     }
 
-    fn changed(node: *const index_mod.WriteOptions.Racy, index: *const Index, entry: index_mod.Entry) Io.Cancelable!bool {
+    fn changed(node: *const index_mod.WriteOptions.Racy, index: *const Index, entry: index_mod.Entry) (Allocator.Error || Io.Cancelable)!bool {
         const c: *const RacyCheck = @alignCast(@fieldParentPtr("node", node)); // changed is installed only on a RacyCheck's node
         return differsFromIndex(c.gpa, c.io, c.wt.get(), .{ .index = index, .entry = entry, .db = c.db, .programs = null }, c.rules) catch |err| switch (err) {
-            error.Canceled => error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| e,
             else => true,
         };
     }

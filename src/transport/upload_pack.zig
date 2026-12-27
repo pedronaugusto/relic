@@ -1587,7 +1587,7 @@ const Negotiation = struct {
             var depth: u8 = 0;
             while (depth < 16) : (depth += 1) {
                 const header = n.db().readHeader(n.io(), current) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
+                    error.Canceled, error.OutOfMemory => |e| return e,
                     else => break,
                 };
                 if (header.type != .tag) break;

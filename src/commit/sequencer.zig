@@ -265,7 +265,7 @@ pub fn initConfig(repo: *Repository) Error!void {
 
 /// Whether a cherry-pick or revert is waiting: a sequence in
 /// `.git/sequencer`, or a single pick's `CHERRY_PICK_HEAD` or `REVERT_HEAD`.
-pub fn inProgress(io: Io, repo: *Repository) Io.Cancelable!?Action {
+pub fn inProgress(io: Io, repo: *Repository) (Allocator.Error || Io.Cancelable)!?Action {
     if (try lastCommand(repo.allocator(), io, repo)) |action| return action;
     if ((try repo.refStore().root().exists(repo.allocator(), io, .cherry_pick_head))) return .pick;
     if ((try repo.refStore().root().exists(repo.allocator(), io, .revert_head))) return .revert;
@@ -285,9 +285,10 @@ const opts_path = "sequencer/opts";
 /// The action the first line of `.git/sequencer/todo` names: the command a
 /// stopped sequence of picks or reverts last ran, as git's
 /// `sequencer_get_last_command` reads it (`in_progress.lastSequenced`). A
-/// cancel that lands in the read is returned; any other failure to read
-/// the file is `null`, as git reads it.
-pub fn lastCommand(gpa: Allocator, io: Io, repo: *Repository) Io.Cancelable!?Action {
+/// cancel that lands in the read is returned, and so is
+/// `error.OutOfMemory`; any other failure to read the file is `null`, as
+/// git reads it.
+pub fn lastCommand(gpa: Allocator, io: Io, repo: *Repository) (Allocator.Error || Io.Cancelable)!?Action {
     return switch ((try in_progress.lastSequenced(gpa, io, repo)) orelse return null) {
         .pick => .pick,
         .revert => .revert,
@@ -955,14 +956,15 @@ pub const ResolverContext = struct {
     shared: enum { nothing, commit } = .nothing,
 
     /// The commit `text` names, and how many parents it has; `null` where
-    /// it names none. A cancel is returned, never taken for no commit.
-    pub fn resolve(c: *ResolverContext, text: []const u8) Io.Cancelable!?todo.Resolved {
+    /// it names none. A cancel and `error.OutOfMemory` are returned, never
+    /// taken for no commit.
+    pub fn resolve(c: *ResolverContext, text: []const u8) (Allocator.Error || Io.Cancelable)!?todo.Resolved {
         const gpa = c.repo.allocator();
         var oid: ?Oid = null;
         if (text.len == c.repo.objectFormat().hexLen()) oid = Oid.parse(c.repo.objectFormat(), text) catch null;
         if (oid == null) {
             const short = c.repo.refStore().resolveShort(gpa, c.io, text) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
+                error.Canceled, error.OutOfMemory => |e| return e,
                 else => null,
             };
             if (short) |resolved| {
@@ -971,21 +973,30 @@ pub const ResolverContext = struct {
             }
         }
         if (oid == null and text.len >= rev_parse.min_short) oid = switch (c.shared) {
-            .nothing => c.repo.objectDatabase().findPrefix(c.io, text) catch |err| if (err == error.Canceled) return error.Canceled else null,
-            .commit => rev_parse.shortCommit(gpa, c.io, c.repo.revisionSource(), text) catch |err| if (err == error.Canceled) return error.Canceled else null,
+            .nothing => c.repo.objectDatabase().findPrefix(c.io, text) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => |e| return e,
+                else => null,
+            },
+            .commit => rev_parse.shortCommit(gpa, c.io, c.repo.revisionSource(), text) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => |e| return e,
+                else => null,
+            },
         };
         const found = oid orelse return null;
         const end = c.repo.objectDatabase().peelTo(c.io, found, .commit) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return null,
         };
         const peeled = end orelse return null;
         const read = c.repo.objectDatabase().read(c.io, peeled) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return null,
         };
         defer c.repo.objectDatabase().allocator().free(read.bytes);
-        var commit = object.Commit.parse(gpa, c.repo.objectFormat(), read.bytes) catch return null;
+        var commit = object.Commit.parse(gpa, c.repo.objectFormat(), read.bytes) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => return null,
+        };
         defer commit.deinit();
         return .{ .oid = peeled, .parents = rev_walk.parentsOf(c.repo.objectDatabase(), peeled, commit.parents).len };
     }

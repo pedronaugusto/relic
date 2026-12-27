@@ -1325,9 +1325,9 @@ fn isShallowSource(gpa: Allocator, io: Io, location: []const u8, settings: ?*con
 
 /// What `oid` peels to; one that does not peel is taken as it is, for the
 /// tree read after it to judge. A cancel is returned.
-fn peelOrSelf(io: Io, repo: *Repository, oid: Oid) Io.Cancelable!Oid {
+fn peelOrSelf(io: Io, repo: *Repository, oid: Oid) (Io.Cancelable || Allocator.Error)!Oid {
     const end = repo.objectDatabase().peelTo(io, oid, .any) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return oid,
     };
     return end.?;

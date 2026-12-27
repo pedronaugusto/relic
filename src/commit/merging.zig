@@ -29,6 +29,7 @@ const merge = @import("../merge/merge.zig");
 const diff = @import("../diff/diff.zig");
 const rev_walk = @import("../walk/walk.zig");
 const three_way = @import("../merge/three_way.zig");
+const put_back = @import("../merge/put_back.zig");
 const refspec = @import("../wire.zig").refspec;
 const signing_mod = @import("../object/signing.zig");
 const hooks_mod = @import("../hooks.zig");
@@ -231,7 +232,7 @@ pub fn resolve(gpa: Allocator, io: Io, repo: *Repository, name: []const u8) Self
         defer gpa.free(full);
         if (std.mem.startsWith(u8, full, "refs/") or std.mem.eql(u8, rule, "{s}")) {
             const found = repo.refStore().resolve(gpa, io, full) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
+                error.Canceled, error.OutOfMemory => |e| return e,
                 else => null,
             };
             if (found) |resolved| {
@@ -356,6 +357,9 @@ pub const Options = struct {
     diagnostics: ?*repo_mod.Diagnostic = null,
     /// Where a refusal writes the path that caused it.
     blocked: ?*three_way.Blocked = null,
+    /// The files a merge stopped before it was in the index could not put
+    /// back, which hold what the merge wrote or are gone: caller-owned.
+    not_put_back: ?*three_way.NotPutBack = null,
     /// Stage what a recorded resolution resolves: `--rerere-autoupdate`,
     /// `--no-rerere-autoupdate`, or `rerere.autoUpdate` when `null`.
     rerere_autoupdate: ?bool = null,
@@ -467,9 +471,10 @@ pub fn inProgress(io: Io, repo: *Repository) Io.Cancelable!bool {
 /// Merge `target` into the current branch.
 ///
 /// An error met before the merge is in the index leaves none in progress, and
-/// `HEAD` and the index as they were. One that stops the checkout in the
-/// middle leaves the files it had changed, which git's puts back: a hard
-/// reset does. One met while committing a clean merge -- a hook that
+/// `HEAD` and the index as they were. The files the merge had changed by then
+/// are put back, as git's are, but for those listed in
+/// `Options.not_put_back`: an ignored file that gave way to one of the
+/// merge's is one always. One met while committing a clean merge -- a hook that
 /// rejects it, an empty message, a signing that fails -- leaves it to be
 /// concluded or aborted, as git does: `inProgress` says which, and an
 /// autostash waits with it.
@@ -902,14 +907,24 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
     const index = &locked_index.index;
     const our_tree = try repo.commitTree(io, ours);
     const their_tree = try repo.commitTree(io, target.oid);
+    var touched: put_back.Touched = .init(gpa);
+    defer touched.deinit();
+    errdefer touched.putBack(io, repo, index, options.grants, options.not_put_back);
 
     if (one.forward) {
-        var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = our_tree, .new = their_tree }, .{ .blocked = options.blocked, .grants = options.grants });
+        var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = our_tree, .new = their_tree }, .{ .blocked = options.blocked, .grants = options.grants, .touched = &touched });
         defer outcome.deinit();
         const despite = try three_way.dupePaths(arena, outcome.despite_patterns);
-        try locked_index.commit(io);
         const log_message = try arena.print("{s}: Fast-forward", .{one.reflog_action});
-        try head_mod.advance(io, repo, head, target.oid, .{ .who = options.who, .message = log_message, .hooks = options.grants.hooks });
+        {
+            // The index and `HEAD` move in one: between them the merge is
+            // neither made nor in progress.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            try locked_index.commit(io);
+            touched.keep();
+            try head_mod.advance(io, repo, head, target.oid, .{ .who = options.who, .message = log_message, .hooks = options.grants.hooks });
+        }
         if (options.grants.hooks) |runner| _ = try runner.postMerge(io, .{ .squash = false });
         const restored = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
         try removeMergeState(io, repo, options.who, options.grants.hooks);
@@ -930,6 +945,7 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
         .grants = options.grants,
         .blocked = options.blocked,
         .inner_messages = options.inner_messages,
+        .touched = &touched,
     });
     defer outcome.deinit();
     const parents = [_]Oid{ ours, target.oid };
@@ -946,6 +962,7 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
     };
     try repo.refStore().root().write(repo.allocator(), io, .auto_merge, .{ .oid = outcome.auto_merge, .hooks = options.grants.hooks });
     try putIndex(io, &locked_index);
+    touched.keep();
     return commitOrStop(gpa, io, repo, arena_instance, &outcome, made, options);
 }
 
@@ -1066,10 +1083,14 @@ fn octopusHeads(
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
     const index = &locked.index;
+    var touched: put_back.Touched = .init(gpa);
+    defer touched.deinit();
+    errdefer touched.putBack(io, repo, index, options.grants, options.not_put_back);
     var outcome = try three_way.applyOctopus(gpa, io, repo, .{ .index = index, .head = ours, .heads = heads }, .{
         .blob = .{ .conflict_style = options.conflict_style orelse try merge.configuredStyle(repo.configuration()) },
         .grants = options.grants,
         .blocked = options.blocked,
+        .touched = &touched,
     });
     defer outcome.deinit();
     var parents: std.ArrayList(Oid) = .empty;
@@ -1086,6 +1107,7 @@ fn octopusHeads(
         .despite_patterns = try three_way.dupePaths(arena, outcome.despite_patterns),
     };
     try putIndex(io, &locked);
+    touched.keep();
     return commitOrStop(gpa, io, repo, arena_instance, &outcome, made, options);
 }
 
@@ -1216,6 +1238,9 @@ fn commitOrStop(
         }, .{ .diagnostics = options.diagnostics });
         const log_message = try arena.print("{s}: Merge made by the '{s}' strategy.", .{ made.reflog_action, made.strategy });
         try head_mod.advance(io, repo, made.head, commit, .{ .who = options.who, .message = log_message, .hooks = options.grants.hooks });
+        // The merge is made: what fails from here on leaves none in
+        // progress, which a conclusion would commit again.
+        errdefer dropMergeState(io, repo, options);
         // `post-merge` runs before the merge's files go, as in git.
         if (options.grants.hooks) |runner| _ = try runner.postMerge(io, .{ .squash = false });
         const restored = try stash.restoreAutostash(io, repo, autostash_place, restoreOptions(options));
@@ -1433,6 +1458,14 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
         .who = who,
         .grants = held.grants(),
     });
+}
+
+/// `removeMergeState` for a merge that is made and then stopped. The error
+/// that stopped it is the one to tell.
+fn dropMergeState(io: Io, repo: *Repository, options: Options) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    removeMergeState(io, repo, options.who, options.grants.hooks) catch |err| std.log.warn("could not remove the state of the merge that was made: {t}", .{err});
 }
 
 /// Remove what a merge in progress leaves: `MERGE_HEAD`, `MERGE_MSG`,

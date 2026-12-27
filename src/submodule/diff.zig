@@ -222,11 +222,11 @@ fn header(a: Allocator, io: Io, repo: *Repository, sub: ?*Repository, w: *Io.Wri
     var one_buf: [hash.max_hex_len]u8 = undefined;
     var two_buf: [hash.max_hex_len]u8 = undefined;
     const one_hex = abbrev.unique(io, db, one, len, &one_buf) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => one.abbrev(&one_buf, len),
     };
     const two_hex = abbrev.unique(io, db, two, len, &two_buf) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => two.abbrev(&two_buf, len),
     };
     try w.print("Submodule {s} {s}{s}{s}", .{ change.path, one_hex, if (fast_forward or fast_backward) ".." else "...", two_hex });

@@ -1697,10 +1697,11 @@ pub const RootRefs = struct {
     }
 
     /// Whether `ref` is there, as git's `ref_exists` asks: one that
-    /// cannot be read is not.
-    pub fn exists(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root) Io.Cancelable!bool {
+    /// cannot be read is not. A cancel is returned, and so is
+    /// `error.OutOfMemory`: neither says that it is not there.
+    pub fn exists(r: RootRefs, gpa: Allocator, io: Io, ref: names.Root) (Allocator.Error || Io.Cancelable)!bool {
         return (r.read(gpa, io, ref) catch |err| return switch (err) {
-            error.Canceled => error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| e,
             else => false,
         }) != null;
     }
@@ -3275,6 +3276,36 @@ test "deleting a packed ref removes it from the packed file" {
 
     try std.testing.expect((try store.read(gpa, io, "refs/heads/gone")) == null);
     try std.testing.expect((try store.read(gpa, io, "refs/heads/keep")) != null);
+}
+
+test "packing refs with no memory to read an object packs nothing and leaves each ref loose" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const NoMemory = struct {
+        fn peel(_: *Peeler, _: Io, _: Oid) (Io.Cancelable || Allocator.Error)!?Oid {
+            return error.OutOfMemory;
+        }
+
+        fn exists(_: *Peeler, _: Io, _: Oid) (Io.Cancelable || Allocator.Error)!bool {
+            return error.OutOfMemory;
+        }
+    };
+    for ([_]Peeler.VTable{ .{ .peel = NoMemory.peel }, .{ .peel = NoMemory.peel, .exists = NoMemory.exists } }) |vtable| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "refs/heads");
+        const line = @as([40]u8, @splat('1')) ++ "\n";
+        try tmp.dir.writeFile(io, .{ .sub_path = "refs/heads/main", .data = line });
+        var held_store = fs.OwnedDir.init(try tmp.dir.openDir(io, ".", .{ .iterate = true }));
+        defer held_store.deinit(io);
+        var store: Store = try .init(gpa, .sha1, held_store.borrow().*, held_store.borrow().*, .{});
+        defer store.deinit();
+        var objects: Peeler = .{ .vtable = &vtable };
+        try expect.failure(error.OutOfMemory, store.pack(gpa, io, .{ .include = &.{"*"}, .objects = &objects, .hooks = null }));
+        try expect.failure(error.FileNotFound, tmp.dir.access(io, "packed-refs", .{}));
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(line, try tmp.dir.readFile(io, "refs/heads/main", &buf));
+    }
 }
 
 test "deleting a ref that is loose and packed at once removes both, as git does" {

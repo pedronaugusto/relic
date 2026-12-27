@@ -282,12 +282,12 @@ pub const Describer = struct {
                 if (!(e.prio == prio_annotated and prio == prio_annotated)) return;
                 // Two annotated tags on one commit: the later tagger date.
                 if (e.tag == null) e.tag = readTag(a, io, d.repo, e.oid) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
+                    error.Canceled, error.OutOfMemory => |x| return x,
                     else => null,
                 };
                 if (e.tag != null) {
                     tag = readTag(a, io, d.repo, oid) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
+                        error.Canceled, error.OutOfMemory => |x| return x,
                         else => return,
                     };
                     if (!(e.tag.?.date < tag.?.date)) return;
@@ -307,7 +307,7 @@ pub const Describer = struct {
         const a = d.arena.allocator();
         if (n.prio == prio_annotated and n.tag == null) {
             n.tag = readTag(a, io, d.repo, n.oid) catch |err| return switch (err) {
-                error.Canceled => error.Canceled,
+                error.Canceled, error.OutOfMemory => |e| e,
                 else => error.TagUnavailable,
             };
         }
@@ -399,7 +399,7 @@ pub const Describer = struct {
                 // and one that cannot be read names nothing, as git's
                 // `lookup_commit_reference_gently` answers.
                 const header = d.repo.objectDatabase().readHeader(io, n.peeled) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
+                    error.Canceled, error.OutOfMemory => |e| return e,
                     else => continue,
                 };
                 if (header.type != .commit) continue;
@@ -961,7 +961,7 @@ const NameRev = struct {
             var depth: u8 = 0;
             while (depth < 16) : (depth += 1) {
                 const header = nr.repo.objectDatabase().readHeader(io, current) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
+                    error.Canceled, error.OutOfMemory => |e| return e,
                     else => break,
                 };
                 kind = header.type;

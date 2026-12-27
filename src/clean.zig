@@ -494,13 +494,13 @@ const Walk = struct {
 
 /// The process's current directory when it lies in the working tree, as a
 /// path below it; git will not remove it.
-fn cwdUnder(a: Allocator, io: Io, wt: Io.Dir) Io.Cancelable!?[]const u8 {
+fn cwdUnder(a: Allocator, io: Io, wt: Io.Dir) (Io.Cancelable || Allocator.Error)!?[]const u8 {
     const cwd = std.process.currentPathAlloc(io, a) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return null,
     };
     const top = wt.realPathFileAlloc(io, ".", a) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return null,
     };
     if (std.mem.eql(u8, cwd, top)) return "";

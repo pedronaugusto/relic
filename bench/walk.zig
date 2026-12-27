@@ -1,4 +1,4 @@
-//! The long loops that ask for cancellation once per step (design §11): the
+//! The long loops that ask for cancellation once per step: the
 //! revision walk by date and topologically, a merge base's paint, the object
 //! walk, and a pack's delta search alone and on tasks. One history, written
 //! through the object database outside the clock: two lines of 5,000

@@ -60,7 +60,7 @@ fn addCommit(gpa: Allocator, io: Io, repo: *Repository, seen: *std.ArrayList(Oid
         if (known.eql(oid)) return;
     }
     const header = repo.objectDatabase().readHeader(io, oid) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return,
     };
     if (header.type != .commit) return;

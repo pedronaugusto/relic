@@ -248,7 +248,7 @@ const Traversal = struct {
                 .end_tree => Verdict.zero,
                 .blob => blk: {
                     const header = t.db.readHeader(t.io, oid) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
+                        error.Canceled, error.OutOfMemory => |e| return e,
                         else => break :blk Verdict.shown,
                     };
                     // Strictly smaller than the limit, as git keeps it.

@@ -2051,7 +2051,7 @@ pub const Listing = struct {
         var symbolic = false;
         while (depth <= refs_mod.max_symbolic_depth) : (depth += 1) {
             const value = store.read(l.a(), l.io, current) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
+                error.Canceled, error.OutOfMemory => |e| return e,
                 else => null,
             };
             switch (value orelse return if (symbolic) current else null) {
@@ -2067,7 +2067,7 @@ pub const Listing = struct {
 
     fn mainWorktreePath(l: *Listing) ErrorNamespace.Error![]const u8 {
         var path: []const u8 = fs.realPathAlloc(l.a(), l.io, l.repo.commonDirectory(), ".") catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return "",
         };
         if (std.mem.endsWith(u8, path, "/.git")) path = path[0 .. path.len - "/.git".len];
@@ -2207,14 +2207,14 @@ pub const Listing = struct {
     fn trackingCounts(l: *Listing, short: []const u8, for_push: bool) ErrorNamespace.Error!?[2]usize {
         const base = (if (for_push) try l.pushOf(short) else try l.upstreamOf(short)) orelse return null;
         const theirs_ref = (l.repo.refStore().resolve(l.gpa, l.io, base) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return null,
         }) orelse return null;
         defer l.gpa.free(theirs_ref.name);
         const theirs = (try l.peelToCommit(theirs_ref.oid)) orelse return null;
         const full = try l.a().print("refs/heads/{s}", .{short});
         const ours_ref = (l.repo.refStore().resolve(l.gpa, l.io, full) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return null,
         }) orelse return null;
         defer l.gpa.free(ours_ref.name);
@@ -2264,7 +2264,7 @@ pub const Listing = struct {
     /// git's `get_branch` for a state file.
     fn stateBranch(l: *Listing, path: []const u8) ErrorNamespace.Error!?[]const u8 {
         const bytes = input.file(l.io, l.repo.gitDirectory(), path, l.a(), .state_file) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return null,
         };
         const trimmed = std.mem.trimEnd(u8, bytes, "\n");
@@ -2283,7 +2283,7 @@ pub const Listing = struct {
     /// detached `HEAD` came from, and whether `HEAD` is still there.
     fn detachedFrom(l: *Listing) ErrorNamespace.Error!?struct { from: []const u8, at: bool } {
         var log = l.repo.readLog(l.io, "HEAD") catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => return null,
         };
         defer log.deinit();

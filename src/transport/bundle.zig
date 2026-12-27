@@ -714,7 +714,7 @@ fn dwimRef(a: Allocator, io: Io, repo: *Repository, name: []const u8) CreateErro
     const found = (try rev_parse.dwimRef(a, io, repo.revisionSource(), name)) orelse return null;
     if (found.count != 1) return null;
     const direct_or_symbolic = repo.refStore().read(a, io, name) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => null,
     };
     if (direct_or_symbolic) |direct| switch (direct) {

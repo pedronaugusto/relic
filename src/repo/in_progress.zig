@@ -44,7 +44,7 @@ pub const InProgress = struct {
 /// What `repo`'s worktree is in the middle of. A rebase counts beside a
 /// merge too: one that makes its merges again (`rebase -r`), or runs `git
 /// merge` as a step, stops with both under way.
-pub fn read(io: Io, repo: *Repository) Io.Cancelable!InProgress {
+pub fn read(io: Io, repo: *Repository) (Allocator.Error || Io.Cancelable)!InProgress {
     const dir = repo.gitDirectory();
     var p: InProgress = .{};
     if ((try repo.refStore().special().exists(io, .merge_head))) p.merge = true;
@@ -71,11 +71,12 @@ pub const Sequenced = enum { pick, revert };
 /// The command the first line of `.git/sequencer/todo` names, `pick` (or
 /// `p`) or `revert`, then a space or tab: what a stopped sequence last
 /// ran, as git's `sequencer_get_last_command` reads it. `null` with no
-/// such line. A cancel that lands in the read is returned; any other
-/// failure to read the file is `null`, as git reads it.
-pub fn lastSequenced(gpa: Allocator, io: Io, repo: *Repository) Io.Cancelable!?Sequenced {
+/// such line. A cancel that lands in the read is returned, and so is
+/// `error.OutOfMemory`; any other failure to read the file is `null`, as
+/// git reads it.
+pub fn lastSequenced(gpa: Allocator, io: Io, repo: *Repository) (Allocator.Error || Io.Cancelable)!?Sequenced {
     const text = (state.read(gpa, io, repo.gitDirectory(), "sequencer/todo") catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return null,
     }) orelse return null;
     defer gpa.free(text);

@@ -2356,7 +2356,7 @@ fn rootsReached(arena: Allocator, io: Io, repo: *Repository, tip: Oid, roots: *c
         }
         if (boundary.contains(oid) or (try index.find(oid)) == null) continue;
         const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| return e,
             else => continue,
         };
         defer repo.objectDatabase().allocator().free(found.bytes);

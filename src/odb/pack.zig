@@ -27,6 +27,7 @@ const warp = @import("warp");
 
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
+const claimed = @import("../codec.zig").claimed;
 const delta = @import("../codec.zig").delta;
 const Rows = @import("../codec.zig").Rows;
 const rev_index = @import("rev_index.zig");
@@ -834,6 +835,9 @@ pub const Pack = struct {
         const result_len = try inflatedLen(size);
         const room = result_len +| decode_slack;
         if (room > max_room) return error.StreamTooLong;
+        // Before it has memory: what is left of the pack cannot come to more.
+        const left = std.math.sub(u64, p.bodyEnd(), at) catch return error.TruncatedPack;
+        if (size > claimed.mostInflated(left)) return error.CorruptPackEntry;
         out.clearRetainingCapacity();
         try out.resize(p.gpa, room);
         try p.decodeAt(io, at, result_len, out.items);

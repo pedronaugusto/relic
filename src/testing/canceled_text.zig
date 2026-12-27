@@ -1,4 +1,4 @@
-//! Cancellation in the line diffs relic runs (design §11): a unified body,
+//! Cancellation in the line diffs relic runs: a unified body,
 //! a blob merge, blame and range-diff ask at each step (a work unit of the
 //! line diff, a commit of blame, a pair of range-diff's patches), so each
 //! canceled at a point halfway through its own returns `error.Canceled`

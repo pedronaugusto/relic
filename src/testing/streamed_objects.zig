@@ -1,5 +1,5 @@
 //! Objects past `core.bigFileThreshold` written and received without being
-//! held (designs/relic.md §10), against git 2.55: a pack written with them
+//! held in memory, against git 2.55: a pack written with them
 //! copies the entries its packs store in blocks and deflates the rest as it
 //! reads them, and index-pack names such an entry as it inflates it, both
 //! under an object cap and an allocator peak below the objects' size. One

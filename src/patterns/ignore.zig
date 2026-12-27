@@ -45,12 +45,24 @@ pub fn init(gpa: Allocator, options: Options) Stack {
 /// The two levels before any `.gitignore`: the file `core.excludesFile`
 /// names (`excludes_file` in `excludes_dir`), then `info/exclude` in the
 /// common directory. Either being absent adds nothing; most repositories
-/// have neither. Both are read through a link, as git reads them.
+/// have neither. A directory in the place of either is `error.IsDir`, where
+/// git stops too. Both are read through a link, as git reads them.
 pub fn loadGlobal(stack: *Stack, io: Io, common_dir: Io.Dir, excludes_file: ?[]const u8, excludes_dir: ?Io.Dir) FileError!void {
     if (excludes_file) |path| if (excludes_dir) |dir| {
+        try refuseDirectory(io, dir, path);
         try stack.addFile(io, dir, path, .{ .group = .file, .source = path }, .follow);
     };
+    try refuseDirectory(io, common_dir, "info/exclude");
     try stack.addFile(io, common_dir, "info/exclude", .{ .group = .file, .source = "info/exclude" }, .follow);
+}
+
+fn refuseDirectory(io: Io, dir: Io.Dir, path: []const u8) FileError!void {
+    const found = dir.statFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        // What cannot be looked at is left to the read.
+        else => return,
+    };
+    if (found.kind == .directory) return error.IsDir;
 }
 
 /// `<base>/.gitignore` in the working tree `wt`, when it is there, as a

@@ -1807,10 +1807,11 @@ const Importer = struct {
     }
 
     /// The commit `peeled` reached, or null where it reached none, as a
-    /// ref update's check takes it; a cancel is returned.
-    fn commitOrNull(peeled: Error!Oid) Io.Cancelable!?Oid {
+    /// ref update's check takes it; a cancel and a want of memory are
+    /// returned.
+    fn commitOrNull(peeled: Error!Oid) (Io.Cancelable || Allocator.Error)!?Oid {
         return peeled catch |err| switch (err) {
-            error.Canceled => error.Canceled,
+            error.Canceled, error.OutOfMemory => |e| e,
             else => null,
         };
     }

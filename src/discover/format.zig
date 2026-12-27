@@ -57,7 +57,7 @@ pub const ReadError = Error || config_mod.ParseError || aegis.own.ReadFileError;
 /// includes, and decide the format from it. A repository with no
 /// `config` is a version 0 repository with SHA-1 names and loose refs.
 pub fn read(gpa: Allocator, io: Io, common_dir: Io.Dir, diagnostic: ?*Diagnostic) Self.ReadError!Format {
-    const text = (try fs.readFileAlloc(gpa, io, common_dir, "config", config_mod.max_file_bytes)) orelse return .{};
+    const text = (try fs.readFileNoDirectory(gpa, io, common_dir, "config", config_mod.max_file_bytes)) orelse return .{};
     defer gpa.free(text);
     return parse(gpa, text, diagnostic);
 }
@@ -88,7 +88,7 @@ pub const Layout = struct {
 
     /// What the `config.worktree` in `git_dir` says, over what is known.
     fn takeFile(layout: *Layout, arena: Allocator, io: Io, git_dir: Io.Dir, diagnostic: ?*Diagnostic) Self.ReadError!void {
-        const text = (try fs.readFileAlloc(arena, io, git_dir, "config.worktree", config_mod.max_file_bytes)) orelse return;
+        const text = (try fs.readFileNoDirectory(arena, io, git_dir, "config.worktree", config_mod.max_file_bytes)) orelse return;
         const config = try config_mod.Config.parseText(arena, text, .worktree);
         try layout.take(&config, diagnostic);
     }
@@ -102,7 +102,7 @@ pub const Layout = struct {
 /// main one's. No include, no other level and no `-c` has a say. What is
 /// returned is `arena`'s, which holds the files read as well.
 pub fn readLayout(arena: Allocator, io: Io, common_dir: Io.Dir, git_dir: Io.Dir, linked: bool, diagnostic: ?*Diagnostic) Self.ReadError!Layout {
-    const text = (try fs.readFileAlloc(arena, io, common_dir, "config", config_mod.max_file_bytes)) orelse return .{};
+    const text = (try fs.readFileNoDirectory(arena, io, common_dir, "config", config_mod.max_file_bytes)) orelse return .{};
     const config = try config_mod.Config.parseText(arena, text, .local);
     var main: Layout = .{ .format = try decide(&config, diagnostic) };
     try main.take(&config, diagnostic);

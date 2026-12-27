@@ -365,7 +365,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         "lfs-transfer-server",
         "A git-lfs-transfer server program to prove the pure-ssh client against",
     ) orelse "");
-    // The test of a blob past 4 GiB (designs/relic.md §10) takes minutes
+    // The test of a blob past 4 GiB takes minutes
     // and gigabytes of disk, so one suite runs it, the ReleaseSafe one on
     // Linux (`ci/workflow.json`'s `suite_args`). The tests' run is told, not
     // their compile, so the binary is the one every other run of it has.
@@ -477,8 +477,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         // The fixtures the tests read, outside src/ and the paths a project fetches.
         test_module.addImport("testdata", p.createModule(.{ .root_source_file = p.path("testdata/root.zig") }));
         // Git for Windows' iconv as recorded, which the tables were written
-        // from, and the record a Windows run holds that DLL to it with
-        // (designs/relic.md §14).
+        // from, and the record a Windows run holds that DLL to it with.
         test_module.addImport("git-for-windows-iconv.txt", p.createModule(.{ .root_source_file = p.path("tools/git-for-windows-iconv.txt") }));
         test_module.addImport("iconv_record", p.createModule(.{ .root_source_file = p.path("tools/iconv_record.zig"), .target = target, .optimize = optimize }));
         test_module.addOptions("build_options", build_options);
@@ -686,7 +685,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         check_step.dependOn(&offline_check.step);
     }
 
-    // The encodings' deltas (designs/relic.md §14): the generator runs
+    // The encodings' deltas (the rule is `src/text/legacy.zig`'s): the generator runs
     // Apple's libiconv, so on macOS, reads glibc's from its source, and
     // Git for Windows' from a record of it made on Windows.
     const encodings = encodingsTool(b, p, b.graph.host);

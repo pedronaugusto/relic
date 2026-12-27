@@ -756,7 +756,7 @@ pub const Config = struct {
     /// `may_be_closed`, one this process may not read is not there either,
     /// as git's `ACCESS_EACCES_OK` has it.
     fn readSource(gpa: Allocator, io: Io, path: Sources.Path, may_be_closed: bool) aegis.own.ReadFileError!?[]u8 {
-        return fs.readFileAlloc(gpa, io, path.dir.get(), path.sub_path, max_file_bytes) catch |err| {
+        return fs.readFileNoDirectory(gpa, io, path.dir.get(), path.sub_path, max_file_bytes) catch |err| {
             if (err == error.AccessDenied and may_be_closed) return null;
             return err;
         };

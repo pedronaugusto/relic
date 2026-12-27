@@ -1,4 +1,4 @@
-//! Cancellation proved per loop (design §11): a computation runs as a task
+//! Cancellation proved per loop: a computation runs as a task
 //! through `io.concurrent`, is canceled at one of its own cancellation
 //! points, and must hand `error.Canceled` back.
 //!

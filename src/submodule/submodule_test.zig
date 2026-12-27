@@ -27,6 +27,7 @@ const hooks_mod = @import("../hooks.zig");
 const program = @import("../process.zig").program;
 const Grants = @import("../repo/grants.zig").Grants;
 const merging = @import("../commit/merging.zig");
+const three_way = @import("../merge/three_way.zig");
 const rebase_mod = @import("../rebase/rebase.zig");
 const pull = @import("../transport/pull.zig");
 const remove = @import("../stage/remove.zig");
@@ -1596,6 +1597,49 @@ test "an update stops at a submodule whose reference-transaction hook refuses it
         defer gpa.free(found);
         try testing.expectEqualStrings(wanted, found);
     };
+}
+
+test "a merge inside a submodule that fails before its index is written names the ignored file it cannot put back, and the submodule" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var f = try Fixture.init(gpa, io);
+    defer f.deinit();
+    var c = try Clone.init(gpa, io, &f.super, true);
+    defer c.deinit(io);
+    try recordUpstream(&f, io, "kept", "upstream\n");
+    {
+        var lib = c.git;
+        lib.dir = try c.git.dir.openDir(io, "vendor/lib", .{});
+        defer lib.dir.close(io);
+        try lib.exec(io, &.{ "checkout", "-q", "-b", "work" });
+        try lib.writeFile(io, "l.txt", "local\n");
+        try lib.exec(io, &.{ "commit", "-q", "-am", "local" });
+        try lib.exec(io, &.{ "fetch", "-q", "origin" });
+        try lib.writeFile(io, "kept", "mine\n");
+    }
+    try c.git.exec(io, &.{ "pull", "-q", "--no-rebase", "--no-recurse-submodules", "origin" });
+    try c.git.writeFile(io, ".git/modules/vendor/lib/info/exclude", "kept\n");
+    // The one write between the files and the index has a directory in its way.
+    try c.git.writeFile(io, ".git/modules/vendor/lib/AUTO_MERGE/in-the-way", "");
+
+    var repo = try c.open(gpa, io);
+    defer repo.deinit(io);
+    var left: three_way.NotPutBack = .init(gpa);
+    defer left.deinit();
+    var refusal: submodule.Refusal = .{};
+    if (submodule.update(gpa, io, &repo, .{
+        .hooks = null,
+        .strategy = .merge,
+        .who = who,
+        .merge = .{ .who = who, .grants = .none, .not_put_back = &left },
+        .refusal = &refusal,
+        .programs = null,
+    })) |_| return error.NothingStoppedIt else |err| {
+        errdefer std.debug.print("stopped by {t}\n", .{err});
+        try testing.expectEqual(1, left.paths.items.len);
+    }
+    try testing.expectEqualStrings("kept", left.paths.items[0]);
+    try testing.expectEqualStrings("vendor/lib", refusal.path());
 }
 
 test "a merge's and a rebase's options inside a submodule have every field of the operation's own but what the update decides" {

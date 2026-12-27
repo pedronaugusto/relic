@@ -61,9 +61,9 @@ pub fn keyPath(files: Files) []const u8 {
 /// Whether the key's file holds an encrypted key; `false` when it cannot
 /// be read, which `load` names. A cancel that lands in reading it is
 /// returned.
-pub fn keyIsEncrypted(gpa: Allocator, io: Io, files: Files) Io.Cancelable!bool {
+pub fn keyIsEncrypted(gpa: Allocator, io: Io, files: Files) (Io.Cancelable || Allocator.Error)!bool {
     var bytes = readSecret(gpa, io, keyPath(files)) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
+        error.Canceled, error.OutOfMemory => |e| return e,
         else => return false,
     };
     defer bytes.deinit(gpa);
