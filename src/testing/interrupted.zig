@@ -83,9 +83,13 @@ const Stopped = struct {
     op: Op,
     copy: ?testgit.Repo = null,
     fio: ?*shakedown.FaultIo = null,
+    /// The times of the files a run writes, the same in every run.
+    times: *testing_io.WriteTimes,
     gpa: std.mem.Allocator = undefined,
     /// Where the operation ends when nothing stops it.
     end: ?Oid = null,
+    /// What was asked of the repository last after a stop.
+    asked: []const u8 = "",
     /// Runs that went on past what should have stopped them.
     lost: u32 = 0,
     aborted: u32 = 0,
@@ -95,6 +99,7 @@ const Stopped = struct {
 
     pub fn setUp(s: *Stopped, fio: *shakedown.FaultIo) !void {
         s.fio = fio;
+        s.times.state.writes.store(0, .monotonic);
         s.gpa = try fio.allocator(testing.allocator);
         s.copy = try testgit.Repo.copyOfUnrefreshed(testing.allocator, testing.io, &s.fixture.git);
         try settle(testing.io, &s.copy.?);
@@ -147,6 +152,7 @@ const Stopped = struct {
         const gpa = testing.allocator;
         const at = injected orelse {
             try result;
+            try s.timed(io, gpa);
             var repo = try Repository.open(gpa, io, s.copy.?.dir, .{});
             defer repo.deinit(io);
             if (s.end == null) s.end = try headOf(io, &repo);
@@ -162,13 +168,30 @@ const Stopped = struct {
         }
         s.goesOn(io, gpa) catch |err| {
             s.say(at.step, "left what cannot go on");
+            s.sayLeft(io, err);
             return err;
         };
+    }
+
+    /// No file of the copy has a time of the machine's clock: one that a run
+    /// wrote past `times` would make the next run another one, now and then.
+    fn timed(s: *Stopped, io: Io, gpa: std.mem.Allocator) !void {
+        const dir = s.copy.?.dir;
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            const stat = try dir.statFile(io, entry.path, .{});
+            if (stat.mtime.nanoseconds < s.times.state.from.nanoseconds + std.time.ns_per_hour) continue;
+            std.debug.print("{t}: {s} has the clock's time\n", .{ s.op, entry.path });
+            return error.TimeNotTheTests;
+        }
     }
 
     /// The repository after a run that was stopped: whole again by an abort,
     /// or by the operation made once more.
     fn goesOn(s: *Stopped, io: Io, gpa: std.mem.Allocator) !void {
+        s.asked = "whether it waits";
         var repo = try Repository.open(gpa, io, s.copy.?.dir, .{});
         defer repo.deinit(io);
         const waits = switch (s.op) {
@@ -178,6 +201,7 @@ const Stopped = struct {
             .sparse => false,
         };
         if (waits) {
+            s.asked = "an abort";
             switch (s.op) {
                 .merge => _ = try merging.abort(gpa, io, &repo, .{ .who = who, .grants = .none }),
                 .cherry_pick => try sequencer.abort(gpa, io, &repo, .{ .who = who, .grants = .none }),
@@ -196,6 +220,7 @@ const Stopped = struct {
         }
         try expect.equal(s.fixture.main, head);
         if (s.op != .sparse) try s.cleanOrReset(io, gpa, &repo);
+        s.asked = "the operation once more";
         s.again += 1;
         try s.make(gpa, io, &repo);
         try s.ended(io, &repo);
@@ -213,6 +238,7 @@ const Stopped = struct {
     /// but for one the operation made new, which is then one git does not
     /// track: as after git's.
     fn reset(s: *Stopped, io: Io, gpa: std.mem.Allocator, repo: *Repository) !void {
+        s.asked = "a hard reset";
         s.half += 1;
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
@@ -266,6 +292,19 @@ const Stopped = struct {
         return head.oid;
     }
 
+    /// What failed on what a stopped run left, and what lies in its `.git`
+    /// now: the log of a system one does not have is all there is to go by.
+    fn sayLeft(s: *Stopped, io: Io, err: anyerror) void {
+        std.debug.print("{t} at {s}; .git holds:", .{ err, s.asked });
+        listed: {
+            var dir = s.copy.?.dir.openDir(io, ".git", .{ .iterate = true }) catch break :listed;
+            defer dir.close(io);
+            var entries = dir.iterate();
+            while (entries.next(io) catch null) |entry| std.debug.print(" {s}", .{entry.name});
+        }
+        std.debug.print("\n", .{});
+    }
+
     /// Where the run was stopped, and the calls around it.
     fn say(s: *Stopped, step: u64, what: []const u8) void {
         std.debug.print("{t}, stopped at step {d}: {s}:", .{ s.op, step, what });
@@ -278,20 +317,63 @@ const Stopped = struct {
     }
 };
 
+/// The calls of a run that was not the clean one, around the first that
+/// differs, and then the clean run's.
+fn tellApart(trace: []const u8, at: u64) void {
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    var n: u64 = 0;
+    var clean = false;
+    while (lines.next()) |line| : (n += 1) {
+        if (std.mem.startsWith(u8, line, "the clean run, ")) clean = true;
+        if (clean or (n >= at -| 12 and n <= at + 12)) std.debug.print("{s}\n", .{line});
+    }
+}
+
+/// Linux tries every point. The points are in relic's own code, so the other
+/// systems, slower at the files each run makes, try one step in eleven, in
+/// `pieces` places spread over the operation.
+const one_in: u32 = if (builtin.target.os.tag == .linux) 1 else 11;
+const pieces: u32 = if (one_in == 1) 1 else 4;
+
 /// `op` stopped at the points of `part`: a short operation is one test, a long
-/// one three of a third each. Linux tries every point. The points are in
-/// relic's own code, so the other systems, slower at the files each run
-/// makes, try one in eleven.
+/// one three of a third each. What it prints says how many steps it tried. The
+/// middle third writes all its files at one time, which has relic read them
+/// again beside an index as old.
 fn stopAtEach(op: Op, stopper: Stopper, part: shakedown.Shard) !void {
-    const shard: shakedown.Shard = if (builtin.target.os.tag == .linux) part else .{ .index = part.index, .count = part.count * 11 };
     const gpa = testing.allocator;
     const io = testing.io;
     var fixture: Fixture = try .init(gpa, io);
     defer fixture.git.deinit();
-    var s: Stopped = .{ .fixture = &fixture, .op = op };
+    // After the times `settle` gives, and never a whole second, which a file
+    // system that keeps no less would give.
+    var times: testing_io.WriteTimes = .init(io, .{
+        .from = .{ .nanoseconds = @as(i96, testgit.fixture_date + 20) * std.time.ns_per_s + std.time.ns_per_us },
+        .order = if (part.index == 1) .together else .apart,
+    });
+    var s: Stopped = .{ .fixture = &fixture, .op = op, .times = &times };
+    var steps: u64 = 0;
+    var tried: u64 = 0;
+    var runs: u64 = 0;
+    for (0..pieces) |piece| {
+        // A shard is one stretch of the run: the middle one of its piece.
+        const shard: shakedown.Shard = .{
+            .index = (part.index * pieces + @as(u32, @intCast(piece))) * one_in + one_in / 2,
+            .count = part.count * pieces * one_in,
+        };
+        const done = try stopIn(&s, stopper, shard);
+        const range = shard.range(done.steps);
+        steps = done.steps;
+        tried += range.end - range.first;
+        runs += done.runs;
+    }
+    std.debug.print("{t} by {t}, part {d} of {d}: tried {d} of the {d} steps, in {d} runs: {d} went on, {d} aborted, {d} made again, {d} at their end, {d} reset\n", .{ op, stopper, part.index + 1, part.count, tried, steps, runs, s.lost, s.aborted, s.again, s.finished, s.half });
+    try expect.equal(0, s.lost);
+}
+
+fn stopIn(s: *Stopped, stopper: Stopper, shard: shakedown.Shard) !shakedown.EveryFaultReport {
     var report: shakedown.EveryFaultReport = .{};
     defer report.deinit();
-    const done = shakedown.everyFault(gpa, io, &s, .{
+    return shakedown.everyFault(testing.allocator, s.times.io(), s, .{
         .errors = &.{},
         .short = false,
         .alloc = stopper == .memory,
@@ -300,11 +382,12 @@ fn stopAtEach(op: Op, stopper: Stopper, part: shakedown.Shard) !void {
         .trace = .all,
         .diagnostics = &report,
     }) catch |err| {
-        if (report.failure) |f| std.debug.print("{t}: {t} at {any}, first difference at record {any}\n", .{ op, f.err, f.injected, f.difference });
+        if (report.failure) |f| {
+            std.debug.print("{t}: {t} at {any}, first difference at record {any}\n", .{ s.op, f.err, f.injected, f.difference });
+            if (f.difference) |at| tellApart(f.trace, at);
+        }
         return err;
     };
-    std.debug.print("{t} by {t} ({d} of {d}): {d} steps, {d} runs, {d} went on, {d} aborted, {d} made again, {d} at their end, {d} reset\n", .{ op, stopper, shard.index + 1, shard.count, done.steps, done.runs, s.lost, s.aborted, s.again, s.finished, s.half });
-    try expect.equal(0, s.lost);
 }
 
 test "a cherry-pick canceled at any point goes on from there, the points' third 1" {

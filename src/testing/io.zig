@@ -82,6 +82,85 @@ fn refuseCreate(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.CreateFileOp
     return error.AccessDenied;
 }
 
+/// The base, in which each file written says it was at a time the test
+/// chooses. A file and the index written within one tick of a disk's clock
+/// have one time in one run and two in the next, and relic reads a file as
+/// old as its index once more, as git does: what a test stops at every call
+/// needs every run to be the same run. The time is set on the file after each
+/// write, so that a stat made past the `Io` finds it too.
+pub const WriteTimes = shakedown.Layer(struct {
+    /// The first write's.
+    from: Io.Timestamp,
+    order: Order,
+    writes: std.atomic.Value(u32) = .init(0),
+
+    pub const Order = enum {
+        /// Each write a millisecond after the one before.
+        apart,
+        /// Every write at the first one's time.
+        together,
+    };
+}, .{
+    .operate = timedOperate,
+    .dirCreateFile = timedCreate,
+    .fileWritePositional = timedWrite,
+    .fileWriteFileStreaming = timedCopy,
+    .fileWriteFilePositional = timedCopyAt,
+    .fileSetLength = timedSetLength,
+});
+
+fn stampWrite(l: *WriteTimes, file: Io.File) void {
+    const before: i96 = l.state.writes.fetchAdd(1, .monotonic);
+    const late = if (l.state.order == .apart) before * std.time.ns_per_ms else 0;
+    file.setTimestamps(l.base, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = l.state.from.nanoseconds + late } } }) catch |err|
+        std.debug.panic("a written file's time cannot be set: {t}", .{err});
+}
+
+fn timedOperate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+    const l = WriteTimes.of(userdata);
+    const result = try l.base.vtable.operate(l.base.userdata, operation);
+    switch (operation) {
+        .file_write_streaming => |write| if (result.file_write_streaming) |_| stampWrite(l, write.file) else |_| {},
+        else => {},
+    }
+    return result;
+}
+
+fn timedCreate(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+    const l = WriteTimes.of(userdata);
+    const file = try l.base.vtable.dirCreateFile(l.base.userdata, dir, sub_path, options);
+    // Opened without either, a file that was there keeps its time.
+    if (options.truncate or options.exclusive) stampWrite(l, file);
+    return file;
+}
+
+fn timedWrite(userdata: ?*anyopaque, file: Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) Io.File.WritePositionalError!usize {
+    const l = WriteTimes.of(userdata);
+    const n = try l.base.vtable.fileWritePositional(l.base.userdata, file, header, data, splat, offset);
+    stampWrite(l, file);
+    return n;
+}
+
+fn timedCopy(userdata: ?*anyopaque, file: Io.File, header: []const u8, reader: *Io.File.Reader, limit: Io.Limit) Io.File.Writer.WriteFileError!usize {
+    const l = WriteTimes.of(userdata);
+    const n = try l.base.vtable.fileWriteFileStreaming(l.base.userdata, file, header, reader, limit);
+    stampWrite(l, file);
+    return n;
+}
+
+fn timedCopyAt(userdata: ?*anyopaque, file: Io.File, header: []const u8, reader: *Io.File.Reader, limit: Io.Limit, offset: u64) Io.File.WriteFilePositionalError!usize {
+    const l = WriteTimes.of(userdata);
+    const n = try l.base.vtable.fileWriteFilePositional(l.base.userdata, file, header, reader, limit, offset);
+    stampWrite(l, file);
+    return n;
+}
+
+fn timedSetLength(userdata: ?*anyopaque, file: Io.File, length: u64) Io.File.SetLengthError!void {
+    const l = WriteTimes.of(userdata);
+    try l.base.vtable.fileSetLength(l.base.userdata, file, length);
+    stampWrite(l, file);
+}
+
 /// The next client of a test's server, the caller's to close, or `null`
 /// where the server's loop is to end: its task canceled, or an accept that
 /// failed, which is said, since every client after it waits unanswered. A
