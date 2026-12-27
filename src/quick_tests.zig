@@ -223,6 +223,7 @@ test {
     _ = @import("worktree/sparse_checkout.zig");
     _ = @import("diff/driver.zig");
     _ = @import("diff/words.zig");
+    _ = @import("diff/common_tail.zig");
     _ = @import("merge/octopus.zig");
     _ = @import("merge/put_back.zig");
     _ = @import("transport/remote_helper.zig");

@@ -40,6 +40,7 @@ const sorting = @import("../sorting.zig");
 const moved = @import("moved.zig");
 const binarypatch = @import("binary.zig");
 const labels = @import("labels.zig");
+const common_tail = @import("common_tail.zig");
 
 const Oid = hash.Oid;
 
@@ -1327,8 +1328,17 @@ pub fn blobNumStat(gpa: Allocator, io: Io, old: []const u8, new: []const u8, opt
 fn countLines(differ: *parallax.Differ, io: Io, old: []const u8, new: []const u8, binary: bool, options: Options) Self.TextError!NumStat {
     if (binary) return .{ .plus = 0, .minus = 0, .binary = true };
     try checkTextSize(old, new);
-    const counts = (try differ.lines(old, new, options.lines(io))).stat();
+    const counts = (try changedLines(differ, io, .{ .old = old, .new = new }, options)).stat();
     return .{ .plus = counts.added, .minus = counts.removed, .binary = false };
+}
+
+/// The lines `options` finds changed between `texts`, as git's `xdi_diff`
+/// has them: with no context asked for, less the end both share.
+fn changedLines(differ: *parallax.Differ, io: Io, texts: Texts, options: Options) Self.TextError!parallax.Diff {
+    var old = texts.old;
+    var new = texts.new;
+    if (options.context == 0) common_tail.trim(&old, &new);
+    return differ.lines(old, new, options.lines(io));
 }
 
 /// Errors from `numstat`.
@@ -1916,7 +1926,7 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     var differ: parallax.Differ = .init(gpa);
     defer differ.deinit();
     const chosen = try options.ofDriver(pair.arena.allocator(), io, inputs.drivers, change);
-    const lines: ?parallax.Diff = if (binary) null else try differ.lines(texts.old, texts.new, chosen.lines(io));
+    const lines: ?parallax.Diff = if (binary) null else try changedLines(&differ, io, texts, chosen);
     // Sides that convert to one text, or differ in whitespace not looked
     // at, have no hunk.
     if (lines) |found| if (found.changes.len == 0 and !mustShowHeader(header)) return;
@@ -2096,7 +2106,7 @@ pub fn unifiedBody(
     var differ: parallax.Differ = .init(gpa);
     defer differ.deinit();
     try checkTextSize(texts.old, texts.new);
-    const body: Body = .{ .texts = texts, .diff = try differ.lines(texts.old, texts.new, options.lines(io)) };
+    const body: Body = .{ .texts = texts, .diff = try changedLines(&differ, io, texts, options) };
     writeBody(false, gpa, io, if (r) |rec| &rec.painted.writer else w, body, options, .{ .recorder = r }) catch |err| return recorded(r, err);
     if (r) |rec| try rec.finish(w);
 }

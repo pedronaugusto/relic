@@ -17,6 +17,7 @@ const textconv = @import("textconv.zig");
 const driver = @import("driver.zig");
 const attributes = @import("../patterns.zig").attributes;
 const suite = @import("../testing/helpers.zig");
+const like_ends = @import("../testing/like_ends.zig");
 
 const Oid = hash.Oid;
 
@@ -519,4 +520,24 @@ test "a blame holds the versions in play, not every one its history has" {
         std.debug.print("8 commits: {d} bytes at most, 40 commits: {d}\n", .{ short, long });
         return error.TestUnexpectedResult;
     }
+}
+
+test "of many lines alike the one git blame gives to the newer commit goes to it here" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var h: History = .{ .gpa = gpa, .arena = .init(gpa), .repo = &repo, .io = io };
+    defer h.arena.deinit();
+    const a = h.arena.allocator();
+    const files = try like_ends.files(a);
+    var tip: ?Oid = null;
+    for (0..3) |n| {
+        var held: History.Files = .empty;
+        for (files) |file| try held.put(a, file.name, if (n == 0) file.old else if (n == 1) file.new else file.last);
+        tip = try h.commit(&held, if (tip) |parent| &.{parent} else &.{}, 1_000_000 + @as(i64, @intCast(n)));
+    }
+    for (files) |file| try expectSameAsGit(gpa, io, &git, &repo, tip.?, file.name, .{});
 }

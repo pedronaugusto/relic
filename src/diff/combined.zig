@@ -34,6 +34,7 @@ const diff = @import("diff.zig");
 const driver_mod = @import("driver.zig");
 const textconv_mod = @import("textconv.zig");
 const labels = @import("labels.zig");
+const common_tail = @import("common_tail.zig");
 const paint = @import("paint.zig");
 
 const Oid = hash.Oid;
@@ -422,7 +423,10 @@ const Lines = struct {
     fn combine(l: *Lines, a: Allocator, io: Io, differ: *parallax.Differ, parent: []const u8, n: usize, options: diff.Options) Self.Error!void {
         const nmask = @as(u64, 1) << @intCast(n);
         if (parent.len > diff.max_text_bytes or l.result.len > diff.max_text_bytes) return error.InputTooLarge;
-        const d = try differ.lines(parent, l.result, options.lines(io));
+        // Whatever context is shown, git compares the lines with none.
+        var ends: [2][]const u8 = .{ parent, l.result };
+        common_tail.trim(&ends[0], &ends[1]);
+        const d = try differ.lines(ends[0], ends[1], options.lines(io));
         for (d.changes) |c| {
             // The lost lines hang before the line the change starts at.
             const bucket = &l.lines[c.new_start];

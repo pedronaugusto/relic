@@ -30,6 +30,7 @@ const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const diff = @import("diff.zig");
 const rename = @import("rename.zig");
+const common_tail = @import("common_tail.zig");
 const blame_ignore = @import("blame/ignore.zig");
 const textconv_mod = @import("textconv.zig");
 const driver_mod = @import("driver.zig");
@@ -543,7 +544,9 @@ const Scoreboard = struct {
     fn passToParent(s: *Scoreboard, target: *Origin, parent: *Origin, ignoring: bool) Error!void {
         const old = try s.textFor(parent);
         const new = try s.textFor(target);
-        const changes = (try s.differ.lines(old, new, .{ .io = s.io })).changes;
+        var ends: [2][]const u8 = .{ old, new };
+        common_tail.trim(&ends[0], &ends[1]);
+        const changes = (try s.differ.lines(ends[0], ends[1], .{ .io = s.io })).changes;
         var parent_prints: []blame_ignore.Fingerprint = &.{};
         var target_prints: []const blame_ignore.Fingerprint = &.{};
         var guesses: []const []const blame_ignore.Guess = &.{};

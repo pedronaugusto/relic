@@ -20,6 +20,7 @@ const ere = @import("../text.zig").ere;
 const ctype = @import("../text.zig").ctype;
 const color = @import("../config/color.zig");
 const paint_mod = @import("paint.zig");
+const common_tail = @import("common_tail.zig");
 
 /// Errors from a word diff.
 pub const Error = error{
@@ -131,7 +132,7 @@ pub const Painter = struct {
         const new = try Words.fill(a, plus, p.regex);
         var old_list = old.list;
         var new_list = new.list;
-        trimCommonTail(&old_list, &new_list);
+        common_tail.trim(&old_list, &new_list);
 
         var differ: parallax.Differ = .init(p.gpa);
         defer differ.deinit();
@@ -214,24 +215,6 @@ fn nextWord(text: []const u8, matcher: ?Matcher, from: usize) Self.Error!?ere.Ma
     var end = begin + 1;
     while (end < text.len and !ctype.isSpace(text[end])) end += 1;
     return .{ .start = begin, .end = end };
-}
-
-/// xdiff's `trim_common_tail`, which a diff with no context makes first:
-/// whole blocks of 1024 bytes the two ends share, given back to the last
-/// line ending in them.
-fn trimCommonTail(a: *[]const u8, b: *[]const u8) void {
-    const block = 1024;
-    var trimmed: usize = 0;
-    const smaller = @min(a.len, b.len);
-    while (block + trimmed <= smaller and std.mem.eql(u8, a.*[a.len - trimmed - block .. a.len - trimmed], b.*[b.len - trimmed - block .. b.len - trimmed])) trimmed += block;
-    var recovered: usize = 0;
-    const tail = a.*[a.len - trimmed ..];
-    while (recovered < trimmed) {
-        recovered += 1;
-        if (tail[recovered - 1] == '\n') break;
-    }
-    a.* = a.*[0 .. a.len - (trimmed - recovered)];
-    b.* = b.*[0 .. b.len - (trimmed - recovered)];
 }
 
 /// git's `fn_out_diff_words_write_helper`: `text` in `mark`, a line at a

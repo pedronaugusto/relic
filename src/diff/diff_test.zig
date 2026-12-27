@@ -16,6 +16,7 @@ const simplify = @import("../walk/simplify.zig");
 const parallax = @import("parallax");
 const object = @import("../object/object.zig");
 const shakedown = @import("shakedown");
+const like_ends = @import("../testing/like_ends.zig");
 
 const Oid = hash.Oid;
 
@@ -1896,4 +1897,54 @@ test "a directory listed as a change has no patch and no line in a stat, as in g
             try std.testing.expectEqualStrings(expected, out.written());
         }
     }
+}
+
+fn setupLikeEnds(io: Io, repo: *testgit.Repo) anyerror!void {
+    var arena: std.heap.ArenaAllocator = .init(repo.gpa);
+    defer arena.deinit();
+    const files = try like_ends.files(arena.allocator());
+    for ([_]bool{ false, true }) |changed| {
+        for (files) |file| try repo.writeFile(io, file.name, if (changed) file.new else file.old);
+        try repo.exec(io, &.{ "add", "-A" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", "c" });
+    }
+}
+
+test "of many lines alike the one git diff has as new is new here, with context and with none, and counted so" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pair = try buildPair(setupLikeEnds, gpa, io);
+    defer pair.deinit(gpa, io);
+    var changes = try diff.tree(gpa, io, &pair.db, .{ .old = pair.old, .new = pair.new }, .{});
+    defer changes.deinit();
+    for ([_]struct { u32, []const u8, []const u8 }{ .{ 0, "-U0", "diff.context=0" }, .{ 1, "-U1", "diff.context=1" }, .{ 3, "-U3", "diff.context=3" } }) |asked| {
+        errdefer std.debug.print("{s}\n", .{asked[1]});
+        const options: diff.Options = .{ .context = asked[0] };
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try diff.unified(gpa, io, &out.writer, .{ .db = &pair.db, .changes = changes.items }, options);
+        const patch = try pair.repo.run(io, &.{ "diff", "--no-color", "--no-renames", asked[1], pair.old_text, pair.new_text });
+        defer gpa.free(patch);
+        try std.testing.expectEqualStrings(patch, out.written());
+
+        const counts = try diff.numstat(gpa, io, .{ .db = &pair.db, .changes = changes.items }, options);
+        defer gpa.free(counts);
+        out.clearRetainingCapacity();
+        for (changes.items, counts) |change, count| try out.writer.print("{d}\t{d}\t{s}\n", .{ count.plus, count.minus, change.path() });
+        const counted = try pair.repo.run(io, &.{ "-c", asked[2], "diff", "--numstat", "--no-renames", pair.old_text, pair.new_text });
+        defer gpa.free(counted);
+        try std.testing.expectEqualStrings(counted, out.written());
+    }
+}
+
+test "a body with no context asked for is the hunks git diff -U0 prints" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    // git 2.56.1's, for 2000 lines alike and one more at their end.
+    const text = try like_ends.repeated(gpa, "x\n", 2001);
+    defer gpa.free(text);
+    try diff.unifiedBody(gpa, io, &out.writer, .{ .old = text[2..], .new = text }, .{ .context = 0 });
+    try std.testing.expectEqualStrings("@@ -465,0 +466 @@ x\n+x\n", out.written());
 }

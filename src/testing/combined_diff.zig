@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 
 const testgit = @import("git.zig");
 const suite = @import("helpers.zig");
+const like_ends = @import("like_ends.zig");
 const repo_mod = @import("../repo/repo.zig");
 const diff = @import("../diff/diff.zig");
 const combined = @import("../diff/combined.zig");
@@ -287,4 +288,28 @@ test "renames, every parent's path, overlooked whitespace, an order file and col
             try expectCase(gpa, io, &git, &env, .{ .merge = merge, .dense = dense, .textconv = true });
         }
     }
+}
+
+test "of many lines alike a combined diff has git's as each parent's new one, whatever context is shown" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testgit.datedEnv(gpa, 1_700_000_000);
+    defer env.deinit();
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    git.environ = &env;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const files = try like_ends.files(arena.allocator());
+    for (files) |file| try git.writeFile(io, file.name, file.old);
+    try commitAll(io, &git, "old");
+    try git.exec(io, &.{ "checkout", "-q", "-b", "side" });
+    for (files) |file| try git.writeFile(io, file.name, file.new);
+    try commitAll(io, &git, "new");
+    for (files) |file| try git.writeFile(io, file.name, file.last);
+    try git.exec(io, &.{ "add", "-A" });
+    try mergeCommit(io, &git, "refs/heads/merged", &.{ "main", "side" });
+    for ([_]bool{ true, false }) |dense| for ([_]u32{ 0, 3 }) |context| {
+        try expectCase(gpa, io, &git, &env, .{ .merge = "merged", .dense = dense, .context = context });
+    };
 }
