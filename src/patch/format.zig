@@ -665,7 +665,10 @@ fn resolve(a: Allocator, io: Io, repo: *Repository, options: Options) Error!Plan
         .off => null,
         .on => |text| text,
         .configured => if (st.signature) |text| text else if (st.signature_file) |path| sig: {
-            const full = config_mod.interpolatePath(a, path, config.sources.home) catch return error.InvalidFormatSetting;
+            const full = config_mod.interpolatePath(a, path, config.sources.home) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidFormatSetting,
+            };
             break :sig try input.file(io, Io.Dir.cwd(), full, a, .signature);
         } else null,
     };

@@ -716,25 +716,20 @@ fn findBisection(c: *Ctx, listed: *const Listed, first_parent: bool, find_all: b
         if (!find_all and halfway(listed, oid, w, nr)) return single(c, oid, w, nr);
         counted += 1;
     }
-    // Then a strand of pearls one more than the commit below it.
+    // Then a strand of pearls one more than the commit below it. A round
+    // that weighs none is one where each waits for another, which only a
+    // commit-graph that makes a commit its own ancestor gives: in the next,
+    // the first of them leaves out the parent it waits for.
+    var stuck = false;
     while (counted < nr) {
+        var weighed = false;
+        defer stuck = !weighed;
         for (list) |oid| {
             try c.io.checkCancel();
             if (weight.get(oid).? >= 0) continue;
-            var below: ?i64 = null;
-            for (listed.parents.get(oid).?) |p| {
-                if (!interesting(listed, p)) {
-                    if (first_parent) break;
-                    continue;
-                }
-                const wq = weight.get(p) orelse -1;
-                if (wq >= 0) {
-                    below = wq;
-                    break;
-                }
-                if (first_parent) break;
-            }
-            const wq = below orelse continue;
+            const wq = weightBelow(listed, &weight, oid, first_parent) orelse if (stuck) 0 else continue;
+            stuck = false;
+            weighed = true;
             // One for the commit itself when it is counted; a TREESAME one
             // reaches what its parent reaches.
             const w = if (listed.treesame.contains(oid)) wq else wq + 1;
@@ -787,6 +782,19 @@ fn single(c: *Ctx, oid: Oid, w: i64, nr: i64) Error!Bisection {
     const one = try c.a.alloc(Oid, 1);
     one[0] = oid;
     return .{ .list = one, .reaches = w, .all = nr };
+}
+
+/// The weight of the first parent of `oid` that is not hidden and has one, or
+/// `null` where each still waits for its own.
+fn weightBelow(listed: *const Listed, weight: *const Oid.Map(i64), oid: Oid, first_parent: bool) ?i64 {
+    for (listed.parents.get(oid).?) |p| {
+        if (!listed.hidden.contains(p)) {
+            const w = weight.get(p) orelse -1;
+            if (w >= 0) return w;
+        }
+        if (first_parent) break;
+    }
+    return null;
 }
 
 /// `count_distance`: the commits on the list `start` reaches, itself
@@ -888,10 +896,14 @@ fn estimateSteps(all: i64) i64 {
     return if (e < 3 * x) n else @as(i64, n) - 1;
 }
 
-/// A revision that does not read as a commit is a bad one; a cancel is
-/// returned as itself.
+/// A revision that does not read as a commit is a bad one; a cancel and
+/// memory that runs out are returned as themselves.
 fn badRevision(err: anyerror) Error {
-    return if (err == error.Canceled) error.Canceled else error.BadRevision;
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.BadRevision,
+    };
 }
 
 /// `bisect_next_all`.
@@ -1520,6 +1532,8 @@ fn fuzzQuote(_: void, case: *shakedown.Case) anyerror!void {
 
 const testgit = @import("../testing/git.zig");
 const suite = @import("../testing/helpers.zig");
+const cancel = @import("../testing/cancel.zig");
+const lying_graph = @import("../testing/lying_graph.zig");
 
 const test_who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
 const test_options: Options = .{ .who = test_who, .grants = .none };
@@ -1938,6 +1952,50 @@ test "a command that comes to be missing in a later run of bisect run is tried o
     try std.testing.expect(std.mem.find(u8, theirs.stdout, "\nrunning 'sh' '-c'") != null);
     try expect.failure(error.RunFailed, run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .none } }));
     try t.expectSameState(io);
+}
+
+test "a revision that cannot be read for want of memory is not a bad one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    try git.exec(io, &.{ "tag", "-a", "-m", "one", "v1" });
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{});
+        var repo = try Repository.open(failing.allocator(), io, git.dir, .{});
+        defer repo.deinit(io);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        var c = begin(failing.allocator(), io, &repo, test_options, &arena, &out);
+        defer c.deinit();
+        failing.fail_index = failing.alloc_index + at;
+        if (c.commitOf("v1")) |_| {
+            if (!failing.has_induced_failure) break;
+        } else |err| try expect.equal(error.OutOfMemory, err);
+    }
+    try std.testing.expect(at != 0);
+}
+
+test "a bisection goes on where a commit-graph makes a commit its own ancestor" {
+    const io = std.testing.io;
+    var git = try lying_graph.forked(3, .levels);
+    defer git.deinit();
+    // The oldest commit to test has the newest for a second parent.
+    try lying_graph.lie(&git, "main~2", .second_parent, try lying_graph.positionOf(&git, "main"));
+    const Asked = struct {
+        fn run(task_io: Io, r: *testgit.Repo) !void {
+            const gpa = std.testing.allocator;
+            var repo = try Repository.open(gpa, task_io, r.dir, .{});
+            defer repo.deinit(task_io);
+            var report = try start(gpa, task_io, &repo, &.{ "--no-checkout", "main", "main~3" }, test_options);
+            defer report.deinit();
+            try expect.equal(@as(std.meta.Tag(Step), .testing), std.meta.activeTag(report.step));
+        }
+    };
+    try cancel.expectEnds(io, 10_000, Asked.run, .{&git});
 }
 
 test "bisect refuses what git refuses" {

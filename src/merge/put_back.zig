@@ -43,6 +43,8 @@ pub const Touched = struct {
     /// What was at a path before the merge touched it.
     pub const Was = union(enum) {
         nothing,
+        /// The same, where the merge makes a submodule's directory.
+        no_submodule,
         /// The file of an index entry, unchanged.
         entry: worktree.PathWrite.Blob,
         /// The same, where the merge may yet leave the file alone: written
@@ -118,7 +120,7 @@ pub const Touched = struct {
         others,
 
         fn of(path: []const u8, was: Was) Turn {
-            if (was == .nothing) return .new;
+            if (was == .nothing or was == .no_submodule) return .new;
             return if (std.mem.eql(u8, std.Io.Dir.path.basenamePosix(path), ".gitattributes")) .attributes else .others;
         }
     };
@@ -127,6 +129,7 @@ pub const Touched = struct {
         const wt = repo.workDirectory() orelse return error.Lost;
         const blob = switch (was) {
             .nothing => null,
+            .no_submodule => return removeSubmodule(io, repo, grants, path),
             .entry => |blob| blob,
             .entry_if_gone => |blob| if (try stands(io, wt, path)) return else blob,
             .ignored => return if (try stands(io, wt, path)) {} else error.Lost,
@@ -142,6 +145,20 @@ pub const Touched = struct {
             .db = repo.objectDatabase(),
             .writes = &.{.{ .path = path, .blob = blob, .index = false }},
         }, .{ .rules = state.rules(), .programs = grants.programs });
+    }
+
+    /// Take the directory made for a submodule away, and those above it that
+    /// it leaves empty. One with anything in it stays, and is lost.
+    fn removeSubmodule(io: Io, repo: *Repository, grants: Grants, path: []const u8) (worktree.Error || repo_mod.Error || error{Lost})!void {
+        const wt = repo.workDirectory().?;
+        var state = try repo.loadWorktree(io, .{ .filters = grants.filters });
+        defer state.deinit(io);
+        try worktree.removeGitlink(io, wt, path, state.rules());
+        if (try stands(io, wt, path)) return error.Lost;
+        var above = Io.Dir.path.dirnamePosix(path);
+        while (above) |dir| : (above = Io.Dir.path.dirnamePosix(dir)) {
+            if (!try worktree.realLeadingPath(io, wt, dir) or !try fs.removeIfEmpty(io, wt, dir)) return;
+        }
     }
 
     fn stands(io: Io, wt: Io.Dir, path: []const u8) worktree.Error!bool {

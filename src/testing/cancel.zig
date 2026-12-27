@@ -68,19 +68,8 @@ pub fn points(counter: *const Counter) u64 {
 /// `after` points past it on its way out.
 pub fn expectCanceled(io: Io, at: u64, after: u64, function: anytype, args: anytype) !void {
     std.debug.assert(at != 0);
-    const Fn = @TypeOf(function);
-    const Result = @typeInfo(Fn).@"fn".return_type.?;
-    const Task = struct {
-        fn run(task_io: Io, state: *Points, base: Io, task_args: @TypeOf(args)) Result {
-            defer {
-                state.finished.store(true, .monotonic);
-                state.reached.set(base);
-            }
-            return @call(.auto, function, .{task_io} ++ task_args);
-        }
-    };
     var counter: Counter = .init(io, .{ .stop_at = at });
-    var future = try io.concurrent(Task.run, .{ counter.io(), &counter.state, io, args });
+    var future = try io.concurrent(Stopping(function, @TypeOf(args)).run, .{ counter.io(), &counter.state, io, args });
     counter.state.reached.waitUncancelable(io);
     if (counter.state.finished.load(.monotonic)) {
         // Ending at all is the failure; how it ended says where to look.
@@ -94,6 +83,33 @@ pub fn expectCanceled(io: Io, at: u64, after: u64, function: anytype, args: anyt
         return error.TestUnexpectedResult;
     } else |err| try expect.equal(error.Canceled, err);
     try testing.expect(counter.state.after_stop.load(.monotonic) <= after);
+}
+
+/// Run `function(io, args...)`, which returns nothing, as a task on `io`, and
+/// expect it to end before its `within`-th cancellation point: a bound for a
+/// loop that a fault would keep going for ever. It is canceled there.
+pub fn expectEnds(io: Io, within: u64, function: anytype, args: anytype) !void {
+    std.debug.assert(within != 0);
+    var counter: Counter = .init(io, .{ .stop_at = within });
+    var future = try io.concurrent(Stopping(function, @TypeOf(args)).run, .{ counter.io(), &counter.state, io, args });
+    counter.state.reached.waitUncancelable(io);
+    if (counter.state.finished.load(.monotonic)) return future.await(io);
+    future.cancel(io) catch |err| std.debug.print("canceled with {s}\n", .{@errorName(err)});
+    std.debug.print("the computation did not end in {d} cancellation points\n", .{within});
+    return error.TestUnexpectedResult;
+}
+
+/// `function` as a task that says when it reaches its stop or returns.
+fn Stopping(comptime function: anytype, comptime Args: type) type {
+    return struct {
+        fn run(task_io: Io, state: *Points, base: Io, args: Args) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
+            defer {
+                state.finished.store(true, .monotonic);
+                state.reached.set(base);
+            }
+            return @call(.auto, function, .{task_io} ++ args);
+        }
+    };
 }
 
 /// Run `body(context, io)` on each backend the host has: `std.Io.Threaded`,

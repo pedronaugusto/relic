@@ -128,6 +128,8 @@ const Node = struct {
     below: bool = false,
     /// The paths still to be placed, by index, or `null`.
     active: ?std.bit_set.Dynamic = null,
+    /// The paths that came when it had been walked, or `null`.
+    late: ?std.bit_set.Dynamic = null,
 };
 
 const Path = struct { oid: Oid, index: usize };
@@ -292,7 +294,10 @@ const LastModified = struct {
     }
 
     /// git's `process_parent`: the paths `c` holds as `parent` does pass to
-    /// it, and it is queued when it has any.
+    /// it, and it is queued when it has any. A path is with one commit at a
+    /// time and only ever goes to a parent, so one that comes late to the
+    /// same commit twice went round, which only a commit-graph that makes a
+    /// commit its own ancestor gives: it stays with `c`.
     fn processParent(lm: *LastModified, queue: *Queue, scratch: *std.bit_set.Dynamic, c: *Node, parent: *Node) Error!void {
         const active_c = try lm.activeOf(c);
         const active_p = try lm.activeOf(parent);
@@ -302,8 +307,13 @@ const LastModified = struct {
             const open = lm.open.get(change.path()) orelse continue;
             if (active_c.isSet(open.index)) scratch.set(open.index);
         }
+        if (parent.walked and parent.late == null) parent.late = try .initEmpty(lm.a, lm.all.len);
         for (0..lm.all.len) |k| {
             if (active_c.isSet(k) and !scratch.isSet(k)) {
+                if (parent.walked) {
+                    if (parent.late.?.isSet(k)) continue;
+                    parent.late.?.set(k);
+                }
                 active_c.unset(k);
                 active_p.set(k);
             }

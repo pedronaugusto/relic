@@ -826,7 +826,7 @@ fn writeChanged(w: Writer, writes: Writes, stats: *std.StringHashMapUnmanaged(fs
             // A file the index does not have and the merge may write over is
             // an ignored one (`verifyUpdates`).
             if (standing == null or standing.?.kind == .directory) {
-                if (standing == null or want.mode != .gitlink) try t.note(path, .nothing);
+                if (want.mode != .gitlink) try t.note(path, .nothing) else if (standing == null) try t.note(path, .no_submodule);
             } else if (w.index.find(path)) |entry| try t.note(path, .{ .entry = .{ .mode = entry.mode, .oid = entry.oid } }) else try t.note(path, .{ .ignored_under = standing.?.stat });
         }
         if (standing) |found| {

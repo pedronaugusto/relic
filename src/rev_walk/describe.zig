@@ -966,10 +966,12 @@ const NameRev = struct {
                 };
                 kind = header.type;
                 if (header.type != .tag) break;
-                const tag = readTag(a, io, nr.repo, current) catch |err| {
-                    if (err == error.Canceled) return error.Canceled;
-                    kind = null;
-                    break;
+                const tag = readTag(a, io, nr.repo, current) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => |e| return e,
+                    else => {
+                        kind = null;
+                        break;
+                    },
                 };
                 current = tag.target;
                 deref = true;

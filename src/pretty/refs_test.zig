@@ -10,6 +10,8 @@ const Io = std.Io;
 
 const filter = @import("refs.zig");
 const hash = @import("../hash/hash.zig");
+const cancel = @import("../testing/cancel.zig");
+const lying_graph = @import("../testing/lying_graph.zig");
 const repo_mod = @import("../repo/repo.zig");
 const gitdate = @import("../text.zig").date;
 const testgit = @import("../testing/git.zig");
@@ -697,6 +699,115 @@ test "ahead and behind are git's where one side's commits are dated long before 
     const listed = try git.run(io, &.{ "for-each-ref", "--format=%(ahead-behind:side)", "refs/heads/main" });
     defer gpa.free(listed);
     try std.testing.expectEqualStrings("1 7\n", listed);
+}
+
+test "ahead-behind tells a commit both reach whatever its date, and the tracking counts are git's walk" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    // The first commit leads to the fork, the thirteenth, by commits all
+    // dated before it, and to main's own side by one.
+    const Made = struct { branch: []const u8 = "main", mark: usize, from: usize, merged: ?usize = null, date: u64 };
+    var made: [16]Made = undefined;
+    made[0] = .{ .mark = 1, .from = 0, .date = 1_700_000_500 };
+    for (made[1..13], 2..) |*each, mark| each.* = .{ .mark = mark, .from = mark - 1, .date = 1_700_000_020 - mark };
+    made[13..].* = .{
+        .{ .mark = 14, .from = 1, .date = 1_700_002_000 },
+        .{ .mark = 15, .from = 14, .merged = 13, .date = 1_700_003_000 },
+        .{ .branch = "side", .mark = 16, .from = 13, .date = 1_700_002_500 },
+    };
+    for (made) |each| {
+        try stream.print(gpa, "reset refs/heads/{s}\ncommit refs/heads/{s}\nmark :{d}\ncommitter A <a@b> {d} +0000\ndata 0\n", .{ each.branch, each.branch, each.mark, each.date });
+        if (each.from != 0) try stream.print(gpa, "from :{d}\n", .{each.from});
+        if (each.merged) |mark| try stream.print(gpa, "merge :{d}\n", .{mark});
+        try stream.append(gpa, '\n');
+    }
+    try stream.appendSlice(gpa, "done\n");
+    gpa.free(try git.runInput(io, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+    try git.exec(io, &.{ "branch", "-q", "--set-upstream-to=side", "main" });
+    try git.exec(io, &.{ "branch", "-q", "--set-upstream-to=main", "side" });
+    for ([_]bool{ false, true }) |with_graph| {
+        if (with_graph) try git.exec(io, &.{ "commit-graph", "write", "--reachable" });
+        // Apart: in one listing with the counts, git's walk for the tracking
+        // counts goes by what they left behind, and says 2.
+        try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(refname) %(ahead-behind:main) %(ahead-behind:side)"});
+        try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(refname) %(upstream:track)"});
+    }
+    for ([_][2][]const u8{ .{ "--format=%(ahead-behind:side)", "2 1\n" }, .{ "--format=%(upstream:track)", "[ahead 3, behind 1]\n" } }) |asked| {
+        const listed = try git.run(io, &.{ "for-each-ref", asked[0], "refs/heads/main" });
+        defer gpa.free(listed);
+        try std.testing.expectEqualStrings(asked[1], listed);
+    }
+}
+
+/// `format` of `main`, worked out in a mebibyte.
+fn ofMain(io: Io, gpa: Allocator, git: *testgit.Repo, format: []const u8) ![]u8 {
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const room = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(room);
+    var bounded: std.heap.FixedBufferAllocator = .init(room);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try filter.listRefs(bounded.allocator(), io, &out.writer, &repo, .{ .filter = .{ .patterns = &.{"refs/heads/main"} }, .format = format });
+    return out.toOwnedSlice();
+}
+
+const across = [_]struct { format: []const u8, sound: []const u8 }{
+    .{ .format = "%(ahead-behind:side)", .sound = "1 1\n" },
+    .{ .format = "%(is-base:side)", .sound = "(side)\n" },
+};
+
+test "ahead-behind ends where a commit-graph dates a commit before its parent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try lying_graph.forked(0, .dates);
+    defer git.deinit();
+    const sound = try ofMain(io, gpa, &git, across[0].format);
+    defer gpa.free(sound);
+    try std.testing.expectEqualStrings(across[0].sound, sound);
+    // side's corrected date is its own again: the fork is counted as main's
+    // before side is taken.
+    try lying_graph.lie(&git, "side", .corrected_date, 0);
+    gpa.free(try ofMain(io, gpa, &git, across[0].format));
+}
+
+test "ahead-behind and is-base end where a commit-graph makes a commit its own ancestor" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Its own parent, and its child's child.
+    for ([_]struct { rev: []const u8, parent: []const u8 }{
+        .{ .rev = "main", .parent = "main" },
+        .{ .rev = "main~2", .parent = "main" },
+    }) |case| {
+        var git = try lying_graph.forked(3, .levels);
+        defer git.deinit();
+        try lying_graph.lie(&git, case.rev, .parent, try lying_graph.positionOf(&git, case.parent));
+        for (across) |asked| {
+            errdefer std.debug.print("{s}, {s} its own ancestor\n", .{ asked.format, case.rev });
+            gpa.free(try ofMain(io, gpa, &git, asked.format));
+        }
+    }
+}
+
+test "ahead-behind and is-base can be canceled while they work out a history's generations" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const commits = 300;
+    var git = try lying_graph.forked(commits, .levels);
+    defer git.deinit();
+    for (across) |asked| {
+        errdefer std.debug.print("{s}\n", .{asked.format});
+        var counter = cancel.counted(io);
+        const listed = try ofMain(counter.io(), gpa, &git, asked.format);
+        defer gpa.free(listed);
+        try std.testing.expectEqualStrings(asked.sound, listed);
+        try std.testing.expect(cancel.points(&counter) > commits);
+        try cancel.expectCanceled(io, commits / 2, 0, ofMain, .{ gpa, &git, asked.format });
+    }
 }
 
 test "a listing asks history once for all its refs, and through the commit-graph where there is one" {

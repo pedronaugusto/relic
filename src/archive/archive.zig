@@ -1092,7 +1092,10 @@ fn peel(gpa: Allocator, io: Io, db: *odb_mod.Odb, treeish: Oid, now: i64) Error!
             .tag => {
                 const found = try db.read(io, tree);
                 defer db.allocator().free(found.bytes);
-                var t = object.Tag.parse(gpa, db.objectFormat(), found.bytes) catch return error.NotATree;
+                var t = object.Tag.parse(gpa, db.objectFormat(), found.bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.NotATree,
+                };
                 defer t.deinit();
                 tree = t.target;
             },

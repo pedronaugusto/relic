@@ -38,7 +38,10 @@ pub const max_path = 4096;
 /// The locks as they are now, in `arena`.
 pub fn read(arena: Allocator, io: Io, git_dir: Io.Dir) Error![]const locks.Lock {
     const bytes = (try fs.readFileAlloc(arena, io, git_dir, name, max_list)) orelse return &.{};
-    const page = locks.parseListPage(arena, .init(bytes)) catch return error.LfsStoreFailed;
+    const page = locks.parseListPage(arena, .init(bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.LfsStoreFailed,
+    };
     return page.locks;
 }
 

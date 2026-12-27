@@ -160,8 +160,9 @@ pub const DiffWriter = struct {
 /// The repository of the submodule at `path`, as git's `open_submodule`
 /// finds it: its working tree's `.git`, else the one `.gitmodules` names
 /// it by in `modules`; `null` when there is none, or it does not open. A
-/// cancel is returned, not taken for a submodule that is not there.
-fn open(gpa: Allocator, io: Io, repo: *Repository, path: []const u8) Io.Cancelable!?Repository {
+/// cancel and memory that runs out are returned, not taken for a submodule
+/// that is not there.
+fn open(gpa: Allocator, io: Io, repo: *Repository, path: []const u8) (Io.Cancelable || Allocator.Error)!?Repository {
     const wt = repo.workDirectory() orelse return null;
     if (gitlink.isRepository(gpa, io, wt, path) catch |err| return orNull(Repository, err)) {
         return submodule.openRepository(gpa, io, repo, .{ .path = path, .name = path }, null) catch |err| orNull(Repository, err);
@@ -175,9 +176,13 @@ fn open(gpa: Allocator, io: Io, repo: *Repository, path: []const u8) Io.Cancelab
 }
 
 /// `null` for a failure that means no submodule or no commit to show, as
-/// git's lookups read it; a cancel as itself.
-fn orNull(comptime T: type, err: anyerror) Io.Cancelable!?T {
-    return if (err == error.Canceled) error.Canceled else null;
+/// git's lookups read it; a cancel and memory that runs out as themselves.
+fn orNull(comptime T: type, err: anyerror) (Io.Cancelable || Allocator.Error)!?T {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
 }
 
 /// The two commits as the submodule has them, and their merge bases.
@@ -236,7 +241,7 @@ fn header(a: Allocator, io: Io, repo: *Repository, sub: ?*Repository, w: *Io.Wri
 
 /// git's `lookup_commit_reference`: `oid`, a tag peeled, as a commit the
 /// submodule holds; `null` where it holds none.
-fn commitOf(io: Io, sub: *Repository, oid: Oid) Io.Cancelable!?Oid {
+fn commitOf(io: Io, sub: *Repository, oid: Oid) (Io.Cancelable || Allocator.Error)!?Oid {
     return sub.objectDatabase().peelTo(io, oid, .commit) catch |err| orNull(Oid, err);
 }
 

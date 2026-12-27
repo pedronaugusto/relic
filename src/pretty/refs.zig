@@ -576,7 +576,12 @@ fn maybeBool(text: []const u8) ?bool {
 // the listing
 // ---------------------------------------------------------------------------
 
-const CommitNode = struct { parents: []const Oid, date: i64 };
+const CommitNode = struct {
+    parents: []const Oid,
+    date: i64,
+    /// The commit-graph's corrected commit date, where it has one.
+    generation: ?u64,
+};
 
 /// A remote a branch names, and whether its configuration named it.
 const RemoteChoice = struct { name: []const u8, explicit: bool };
@@ -680,6 +685,8 @@ pub const Listing = struct {
     worktree_map: ?std.StringHashMapUnmanaged([]const u8) = null,
     describers: std.ArrayList(?*describe_mod.Describer) = .empty,
     commits: Oid.Map(CommitNode) = .empty,
+    /// What `correctedDate` has found.
+    corrected: Oid.Map(u64) = .empty,
     /// What the commits kept in `commits` are read through, once the first
     /// has opened it.
     reader: ?walk_commit.Reader = null,
@@ -1305,7 +1312,7 @@ pub const Listing = struct {
         var n: usize = 0;
         for (l.atoms.items) |atom| {
             if (atom.kind != .@"ahead-behind") continue;
-            if (n >= have.len) counts[n] = if (tip) |t| try l.apart(t, atom.base.?) else null;
+            if (n >= have.len) counts[n] = if (tip) |t| try l.aheadBehind(t, atom.base.?) else null;
             n += 1;
         }
         item.counts = counts;
@@ -1369,9 +1376,104 @@ pub const Listing = struct {
         return l.peelToCommit(resolved);
     }
 
-    /// How many commits `tip` is ahead of `base`, and how many behind: each
-    /// one's own past their merge bases, as `git rev-list --left-right
-    /// --count` has them. With the other tip hidden instead, a walk stops
+    /// git's `ahead_behind`: how many commits `tip` reaches that `base` does
+    /// not, and how many the other way, whatever the commits' dates. A
+    /// commit is taken after everything that leads to it, so what reaches it
+    /// is known by then. A commit-graph that dates one before its parents
+    /// makes the counts wrong, and no more.
+    fn aheadBehind(l: *Listing, tip: Oid, base: Oid) ErrorNamespace.Error![2]usize {
+        if (tip.eql(base)) return .{ 0, 0 };
+        const Reached = struct {
+            tip: bool,
+            base: bool,
+            queued: bool = true,
+
+            fn byOne(r: @This()) bool {
+                return r.tip != r.base;
+            }
+        };
+        const Queued = struct {
+            oid: Oid,
+            generation: u64,
+
+            fn newerFirst(_: void, x: @This(), y: @This()) std.math.Order {
+                return std.math.order(y.generation, x.generation);
+            }
+        };
+        var reached: Oid.Map(Reached) = .empty;
+        defer reached.deinit(l.gpa);
+        var queue: std.PriorityQueue(Queued, void, Queued.newerFirst) = .empty;
+        defer queue.deinit(l.gpa);
+        try reached.put(l.gpa, tip, .{ .tip = true, .base = false });
+        try reached.put(l.gpa, base, .{ .tip = false, .base = true });
+        for ([_]Oid{ tip, base }) |oid| try queue.push(l.gpa, .{ .oid = oid, .generation = try l.correctedDate(oid) });
+        // The queued commits only one of the two is known to reach: below
+        // the last of them both reach all.
+        var apart_yet: usize = 2;
+        var counts: [2]usize = .{ 0, 0 };
+        while (apart_yet != 0) {
+            try l.io.checkCancel();
+            const next = queue.pop().?.oid;
+            const taken = reached.getPtr(next).?;
+            taken.queued = false;
+            const by = taken.*;
+            if (by.byOne()) {
+                apart_yet -= 1;
+                counts[@intFromBool(by.base)] += 1;
+            }
+            for (try l.parentsOf(next)) |parent| {
+                const found = try reached.getOrPut(l.gpa, parent);
+                if (!found.found_existing) {
+                    found.value_ptr.* = .{ .tip = by.tip, .base = by.base };
+                    if (by.byOne()) apart_yet += 1;
+                    try queue.push(l.gpa, .{ .oid = parent, .generation = try l.correctedDate(parent) });
+                    continue;
+                }
+                const waits = found.value_ptr.queued and found.value_ptr.byOne();
+                found.value_ptr.tip = found.value_ptr.tip or by.tip;
+                found.value_ptr.base = found.value_ptr.base or by.base;
+                if (waits and !found.value_ptr.byOne()) apart_yet -= 1;
+            }
+        }
+        return counts;
+    }
+
+    /// A commit's date, or one more than the greatest of its parents' where
+    /// that is later: the commit-graph's, or worked out as git does where no
+    /// graph gives it. A parent that the commit itself leads to, which only a
+    /// file that lies has, is left out.
+    fn correctedDate(l: *Listing, oid: Oid) ErrorNamespace.Error!u64 {
+        var stack: std.ArrayList(Oid) = .empty;
+        defer stack.deinit(l.gpa);
+        // Those whose parents are asked first: until one is done, it leads
+        // to whatever is above it in the stack.
+        var begun: Oid.Set = .empty;
+        defer begun.deinit(l.gpa);
+        try stack.append(l.gpa, oid);
+        while (stack.last()) |top| {
+            try l.io.checkCancel();
+            const node = try l.commitNode(top);
+            const known = l.corrected.contains(top);
+            var date: u64 = @intCast(@max(node.date, 0));
+            const waiting = stack.items.len;
+            if (node.generation) |given| date = given else if (!known) {
+                try begun.put(l.gpa, top, {});
+                for (node.parents) |parent| {
+                    if (l.corrected.get(parent)) |theirs| date = @max(date, theirs +| 1) else if (!begun.contains(parent)) try stack.append(l.gpa, parent);
+                }
+            }
+            if (stack.items.len != waiting) continue;
+            if (!known) try l.corrected.put(l.a(), top, date);
+            _ = stack.pop();
+        }
+        return l.corrected.get(oid).?;
+    }
+
+    /// git's `stat_tracking_info`: how many commits `tip` is ahead of
+    /// `base`, and how many behind, each one's own past their merge bases,
+    /// as `git rev-list --left-right --count` has them. That walk ends by
+    /// the commits' dates, and can count one both have where a date is later
+    /// than those of the commits that lead to it. With the other tip hidden instead, a walk stops
     /// before the mark reaches what both have, where the other side's dates
     /// are old.
     fn apart(l: *Listing, tip: Oid, base: Oid) ErrorNamespace.Error![2]usize {
@@ -1426,6 +1528,7 @@ pub const Listing = struct {
         }
         var branch_point: ?Oid = null;
         while (queue.items.len != 0) {
+            try l.io.checkCancel();
             // newest generation, then newest date, then first in
             var top: usize = 0;
             for (queue.items, 0..) |e, i| {
@@ -1462,7 +1565,7 @@ pub const Listing = struct {
         if (l.reader == null) l.reader = try walk_commit.Reader.open(l.io, l.repo.objectDatabase(), .database);
         const followed = try l.reader.?.read(l.gpa, l.io, oid);
         defer l.gpa.free(followed.parents);
-        const node: CommitNode = .{ .parents = try l.a().dupe(Oid, followed.parents), .date = followed.time };
+        const node: CommitNode = .{ .parents = try l.a().dupe(Oid, followed.parents), .date = followed.time, .generation = followed.generation };
         try l.commits.put(l.a(), oid, node);
         return node;
     }
@@ -1476,25 +1579,29 @@ pub const Listing = struct {
     }
 
     /// A commit's topological level, as git computes one where no
-    /// commit-graph gives it.
+    /// commit-graph gives it. A parent the commit itself leads to is left
+    /// out, as in `correctedDate`.
     fn generation(l: *Listing, cache: *Oid.Map(u64), oid: Oid) ErrorNamespace.Error!u64 {
         if (cache.get(oid)) |g| return g;
         var stack: std.ArrayList(Oid) = .empty;
         defer stack.deinit(l.gpa);
+        var begun: Oid.Set = .empty;
+        defer begun.deinit(l.gpa);
         try stack.append(l.gpa, oid);
-        while (stack.items.len != 0) {
-            const top = stack.items[stack.items.len - 1];
+        while (stack.last()) |top| {
+            try l.io.checkCancel();
             if (cache.contains(top)) {
                 _ = stack.pop();
                 continue;
             }
+            try begun.put(l.gpa, top, {});
             const parents = try l.parentsOf(top);
             var max: u64 = 0;
             var ready = true;
             for (parents) |p| {
                 if (cache.get(p)) |g| {
                     max = @max(max, g);
-                } else {
+                } else if (!begun.contains(p)) {
                     ready = false;
                     try stack.append(l.gpa, p);
                 }

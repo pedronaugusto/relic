@@ -26,6 +26,7 @@ const http_backend = core.http_backend;
 const lfs = @import("lfs.zig");
 const lfsapi = @import("api.zig");
 const server = @import("server.zig");
+const lock_store = @import("server/lock_store.zig");
 const lt = @import("transfer_test.zig");
 
 const users = [_][2][]const u8{ .{ "ada", "secret" }, .{ "bob", "hunter2" } };
@@ -609,4 +610,25 @@ test "a lock's path has a bound, and one longer than a system opens is refused" 
         defer gpa.free(text);
         try expect.equal(case[1], response.status);
     }
+}
+
+test "a list of locks that cannot be read for want of memory is not a broken one" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "lfs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lfs/locks.json", .data = "[{\"id\":\"1\",\"path\":\"a/b\",\"owner\":{\"name\":\"One\"},\"locked_at\":\"2024-01-02T03:04:05Z\"}]" });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var failing: std.testing.FailingAllocator = .init(arena.allocator(), .{ .fail_index = at });
+        const found = lock_store.read(failing.allocator(), io, tmp.dir) catch |err| {
+            try expect.equal(error.OutOfMemory, err);
+            continue;
+        };
+        try expect.equal(1, found.len);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(at > 1);
 }

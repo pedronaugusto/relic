@@ -28,14 +28,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A merge stopped before it is in the index puts back the files it had changed, as git's does; they were left as the merge wrote them.
 - A merge canceled right after its commit is made is no longer in progress: concluding it committed it a second time.
 - `commit.notes.mergeAbort` and `commit.notes.mergeCommit` canceled as they remove the merge's files remove all of them; what was left refused the next notes merge.
-- Memory that runs out as an object, a ref or a file is read is `error.OutOfMemory` in `describe`, `name-rev`, `bisect`, `for-each-ref`, `clean`, `rerere`, `archive`, bundles, notes, submodules, packing refs and a clone, fetch or push served; it was taken for one that is not there.
+- Memory that runs out as an object, a ref or a file is read is `error.OutOfMemory` in `describe`, `name-rev`, `bisect`, `for-each-ref`, `clean`, `rerere`, `archive`, `format-patch`, bundles, notes, submodules, `safe.directory`, a template's configuration, an LFS server's locks, packing refs and a clone, fetch or push served; it was taken for one that is not there.
 - A directory in the place of `config`, `config.worktree`, the index, `info/exclude` or `core.excludesFile` is `error.IsDir`, as git stops there; it was read as no file.
 - A directory in the place of a pack's `.pack` file is passed over, as git does; it failed the reading of any object that no other pack held.
 - A loose object or a pack entry that states more than its bytes can inflate to is refused before it has memory.
 - What hooks run at once say goes on from where the program's standard error stands; it was written over the start of a file that is there.
 - `worktree.addAll` refuses a repository inside the working tree whose objects are named with the other hash, as git does: `error.ObjectFormatMismatch`, its path in `AddOptions.refusal`, and nothing is staged.
 - `worktree.addAll` with `ignore_errors` passes over a repository inside the working tree that has no commit checked out, as `git add --ignore-errors` does: its path is in `error_report`, and the rest is staged.
-- `%(ahead-behind:<rev>)` and `%(upstream:track)` count each side from the merge bases, whatever the commits' dates, as `git status` does.
+- `%(ahead-behind:<rev>)` counts what each side alone reaches, whatever the commits' dates, and `%(upstream:track)` counts from the merge bases, both as git's.
+- `%(is-base:<rev>)`, `rev_walk.last_modified` and a bisection end where a damaged commit-graph makes a commit its own ancestor; they went on for ever, `%(is-base:<rev>)` until memory ran out. It can be canceled now while it walks, as the others can.
 - On Windows relic's credential cache daemon serves a client that connects just as one of its waits runs out; it could lose it.
 - On Windows a loose object is synced unless `core.fsyncObjectFiles` is `false`, and a set `core.fsync` starts with loose objects, as git has both there. They were left unsynced.
 - The objects a merge is made again with for `log --remerge-diff` are not synced under `core.fsync`, as git passes over them: they are thrown away.

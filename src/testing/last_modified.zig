@@ -16,6 +16,8 @@ const pathspec = @import("../patterns/pathspec.zig");
 const last_modified = @import("../rev_walk/last_modified.zig");
 const diff = @import("../diff/diff.zig");
 const hash = @import("../hash/hash.zig");
+const cancel = @import("cancel.zig");
+const lying_graph = @import("lying_graph.zig");
 
 /// Two lines of history that fork and merge twice, with nested folders, a
 /// merge that brings a side's folder changes, a clock that runs backwards,
@@ -187,6 +189,24 @@ test "last_modified's result holds its paths, however many commits were walked f
         bytes.* = result.arena.promote(gpa).queryCapacity();
     }
     try expect.equal(held[0], held[1]);
+}
+
+test "last_modified ends where a commit-graph makes a commit its own ancestor" {
+    var git = try lying_graph.forked(3, .levels);
+    defer git.deinit();
+    // The file every commit has the same goes round.
+    try lying_graph.lie(&git, "main~2", .parent, try lying_graph.positionOf(&git, "main"));
+    const Asked = struct {
+        fn run(io: Io, r: *testgit.Repo) !void {
+            const gpa = std.testing.allocator;
+            var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+            defer repo.deinit(io);
+            var result = try last_modified.lastModified(gpa, io, &repo, .{ .revision = "main" }, .{});
+            defer result.deinit();
+            try expect.equal(@as(usize, 1), result.entries.len);
+        }
+    };
+    try cancel.expectEnds(std.testing.io, 10_000, Asked.run, .{&git});
 }
 
 test "last_modified refuses a wildcard pathspec with a depth, as git does" {

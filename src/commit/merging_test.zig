@@ -12,6 +12,8 @@ const suite = @import("../testing/helpers.zig");
 const testgit = @import("../testing/git.zig");
 const program = @import("../process.zig").program;
 const three_way = @import("../merge/three_way.zig");
+const put_back = @import("../merge/put_back.zig");
+const Repository = @import("../repo/repo.zig").Repository;
 const rebase = @import("../rebase/rebase.zig");
 const merging = @import("merging.zig");
 const sequencer = @import("sequencer.zig");
@@ -638,4 +640,73 @@ test "a merge that fails before its index is written puts its files back, and na
     }
     try expect.failure(error.FileNotFound, dir.access(io, "new", .{}));
     try expect.equal(false, try merging.inProgress(io, &repo));
+}
+
+/// `topic` brings a submodule under a directory of its own, and has one
+/// where `main` has the file `was`.
+fn submodulesScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    try repo.writeFile(io, "was", "a file\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    try repo.exec(io, &.{ "rm", "-q", "was" });
+    for ([_][]const u8{ "libs/deep/one", "was" }) |path| {
+        var buf: [96]u8 = undefined;
+        try repo.exec(io, &.{ "update-index", "--add", "--cacheinfo", try std.mem.print(&buf, "160000,1234567890123456789012345678901234567890,{s}", .{path}) });
+    }
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "m", "m\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "main" });
+}
+
+test "a stopped merge takes the directories it made for submodules away again, and the file one replaced comes back" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, submodulesScript);
+    defer pair.deinit();
+    // The one write between the files and the index has a directory in its way.
+    try pair.ours.writeFile(io, ".git/AUTO_MERGE/in-the-way", "");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const topic = try merging.resolve(gpa, io, &repo, "topic");
+    var left: three_way.NotPutBack = .init(gpa);
+    defer left.deinit();
+    if (merging.start(gpa, io, &repo, topic, .{ .who = who, .grants = .none, .not_put_back = &left })) |made| {
+        var outcome = made;
+        outcome.deinit();
+        return error.NothingStoppedIt;
+    } else |err| {
+        errdefer std.debug.print("stopped by {t}, {d} left\n", .{ err, left.paths.items.len });
+        try expect.equal(0, left.paths.items.len);
+    }
+    try expect.failure(error.FileNotFound, pair.ours.dir.access(io, "libs", .{}));
+    const holds = try pair.ours.dir.readFileAlloc(io, "was", gpa, .unlimited);
+    defer gpa.free(holds);
+    try expect.equalSlices(u8, "a file\n", holds);
+}
+
+test "a submodule's directory with something in it by the time the merge is stopped stays, and is named" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "libs/full/kept", "someone's\n");
+    try git.dir.createDirPath(io, "libs/empty");
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var touched: put_back.Touched = .init(gpa);
+    defer touched.deinit();
+    for ([_][]const u8{ "libs/full", "libs/empty", "libs/never" }) |path| try touched.note(path, .no_submodule);
+    var left: three_way.NotPutBack = .init(gpa);
+    defer left.deinit();
+    touched.putBack(io, &repo, &index, .none, &left);
+    try expect.equal(1, left.paths.items.len);
+    try expect.equalSlices(u8, "libs/full", left.paths.items[0]);
+    try git.dir.access(io, "libs/full/kept", .{});
+    try expect.failure(error.FileNotFound, git.dir.access(io, "libs/empty", .{}));
 }

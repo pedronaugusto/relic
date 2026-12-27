@@ -505,7 +505,7 @@ fn cwdUnder(a: Allocator, io: Io, wt: Io.Dir) (Io.Cancelable || Allocator.Error)
     };
     if (std.mem.eql(u8, cwd, top)) return "";
     if (cwd.len > top.len and std.mem.startsWith(u8, cwd, top) and std.Io.Dir.path.isSep(cwd[top.len])) {
-        const rest = a.dupe(u8, cwd[top.len + 1 ..]) catch return null;
+        const rest = try a.dupe(u8, cwd[top.len + 1 ..]);
         if (std.Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, rest, std.Io.Dir.path.sep, '/');
         return rest;
     }
@@ -625,3 +625,22 @@ const Remover = struct {
         if (!gone.*) for (dels.items) |d| try r.report(d, .removed);
     }
 };
+
+test "a current directory that cannot be told for want of memory is no answer that it is elsewhere" {
+    const io = std.testing.io;
+    const above = try Io.Dir.cwd().openDir(io, "..", .{});
+    defer above.close(io);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var failing: std.testing.FailingAllocator = .init(arena.allocator(), .{ .fail_index = at });
+        const found = cwdUnder(failing.allocator(), io, above) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expect(found != null and found.?.len != 0);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(at > 1);
+}

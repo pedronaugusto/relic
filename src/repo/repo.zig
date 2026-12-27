@@ -1653,7 +1653,10 @@ pub const Repository = struct {
     pub fn templateUsable(gpa: Allocator, io: Io, template: Io.Dir) ErrorNamespace.Error!bool {
         const text = (try fs.readFileAlloc(gpa, io, template, "config", config_mod.max_file_bytes)) orelse return true;
         defer gpa.free(text);
-        var config = config_mod.Config.parseText(gpa, text, .local) catch return false;
+        var config = config_mod.Config.parseText(gpa, text, .local) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
         defer config.deinit();
         if (!config.has("core.repositoryformatversion")) return true;
         const version = config.getInt(c_int, "core.repositoryformatversion", 0) catch return false;
