@@ -2,8 +2,11 @@
 //! executor runs them: a layer whose state is the counts, so each test
 //! holds its own. Await every submitted task before reading them.
 const std = @import("std");
+const builtin = @import("builtin");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const reactor = @import("reactor");
+const input = @import("../wire/input.zig");
 const Io = std.Io;
 const shakedown = @import("shakedown");
 const hash = @import("../hash/hash.zig");
@@ -235,8 +238,11 @@ pub const Heard = struct {
     pub fn read(h: *Heard) (Io.net.Stream.Reader.Error || error{StreamTooLong})!void {
         const stream = h.stream.get();
         while (h.len < h.bytes.len) {
-            var data: [1][]u8 = .{h.bytes[h.len..]};
-            const n = stream.read(h.io, &data) catch |err| {
+            // The sending side may still be open: by a read of std's, about
+            // one exchange in 3,000 never ended on Windows, and one in
+            // 28,000 on macOS. So read, none in 139,567 on the one, and none
+            // in 5,406,672 on the other.
+            const n = input.readUnix(h.io, stream, h.bytes[h.len..]) catch |err| {
                 if (err != error.ConnectionResetByPeer and err != error.SocketUnconnected) return err;
                 h.reset = true;
                 return;
@@ -263,6 +269,71 @@ pub const Heard = struct {
         return h.bytes[0..h.len];
     }
 };
+
+/// An `Io` that counts the reads of a socket: all of std's, those of them
+/// begun with nothing there yet, neither bytes nor the end, each of which
+/// waits, and on Windows the receives the driver refused for that instead.
+pub const EarlyReads = shakedown.Layer(struct {
+    reads: usize = 0,
+    early: usize = 0,
+    refused: usize = 0,
+    /// Set at the first `early` or `refused`.
+    empty: Io.Event = .unset,
+}, .{ .operate = countEarly });
+
+fn countEarly(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+    const l = EarlyReads.of(userdata);
+    if (operation == .net_read) {
+        l.state.reads += 1;
+        reactor.wait(l.base, .{ .readable = operation.net_read.socket_handle }, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => {
+                l.state.early += 1;
+                l.state.empty.set(l.base);
+            },
+            error.Unsupported, error.Unexpected => {},
+        };
+    }
+    const result = try l.base.vtable.operate(l.base.userdata, operation);
+    if (builtin.target.os.tag == .windows) if (result == .device_io_control and result.device_io_control.u.Status == .DEVICE_NOT_READY) {
+        l.state.refused += 1;
+        l.state.empty.set(l.base);
+    };
+    return result;
+}
+
+/// Returns once a read through `layer` has found nothing there, so what comes
+/// next comes late, however late that read began; `error.Timeout` when none
+/// does. On macOS `input.readUnix` waits outside the `Io`, before any read,
+/// and is given a while instead.
+pub fn untilEmpty(layer: *EarlyReads, io: Io) Io.Event.WaitTimeoutError!void {
+    if (builtin.target.os.tag.isDarwin()) {
+        const a_while: aegis.units.Duration(.millisecond, u32) = .literal("50ms");
+        return io.sleep(a_while.toIoDuration(), .awake);
+    }
+    const limit: aegis.units.Duration(.second, i64) = .fromRaw(30);
+    try layer.state.empty.waitTimeout(io, .{ .duration = .{ .raw = limit.toIoDuration(), .clock = .awake } });
+}
+
+/// No read counted by `layer`, over a socket `untilEmpty` saw empty, waited,
+/// and one was made: on Windows one the driver refused, elsewhere one
+/// of std's.
+pub fn expectNoneWaited(layer: *const EarlyReads) !void {
+    try expect.equal(@as(usize, 0), layer.state.early);
+    try std.testing.expect(0 != if (builtin.target.os.tag == .windows) layer.state.refused else layer.state.reads);
+}
+
+/// One client of `server`, told `answer` once its read through `layer` found
+/// nothing there, and let go a while after that.
+pub fn answerThenClose(server: *Io.net.Server, io: Io, layer: *EarlyReads, answer: []const u8) anyerror!void {
+    const client = try server.accept(io);
+    defer client.close(io);
+    try untilEmpty(layer, io);
+    var w = client.writer(io, &.{});
+    try w.interface.writeAll(answer);
+    const a_while: aegis.units.Duration(.millisecond, u32) = .literal("50ms");
+    try io.sleep(a_while.toIoDuration(), .awake);
+}
 
 /// The bytes the calls named `call` moved, by `faults`' trace, which must
 /// keep every record.

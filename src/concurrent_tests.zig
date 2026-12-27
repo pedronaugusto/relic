@@ -82,6 +82,7 @@ test {
     _ = @import("wire/credential/cache.zig");
     _ = @import("wire/credential/cache/daemon.zig");
     _ = @import("wire/dumb_http.zig");
+    _ = @import("wire/input.zig");
 }
 
 // The suites that drive those paths.

@@ -259,24 +259,22 @@ pub const Daemon = struct {
         defer text.deinit(d.gpa);
         {
             var into = aegis.SecretBytes.Writer.init(&text, d.gpa);
-            // No buffer of the reader's: each read lands in `text`'s own
-            // storage, wiped as it grows and when it is let go.
-            var r = input.socket(stream, d.io, &.{});
-            const asked: aegis.io.ReadEnd = .fromStream(&r);
             // One byte past the most a request may be says it is longer.
             // The request ends where git's daemon stops reading it, else at
-            // the client's shutdown.
+            // the client's shutdown, all that ends one of git's client's.
+            // Each read lands in `text`'s own storage, wiped as it grows and
+            // when it is let go.
             while (into.interface.end <= max_request) {
                 if (cache.requestEnded(into.interface.buffered())) break;
-                _ = asked.reader().stream(&into.interface, Io.Limit.limited(max_request + 1 - into.interface.end)) catch |err| switch (err) {
-                    error.EndOfStream => break,
-                    error.ReadFailed => switch (asked.settle(error.ReadFailed)) {
-                        error.Canceled => return error.Canceled,
-                        error.ReadFailed => return .served,
-                    },
-                    // The writer fails only for want of memory.
-                    error.WriteFailed => return error.OutOfMemory,
+                // The writer fails only for want of memory.
+                const room = into.interface.writableSliceGreedy(1) catch return error.OutOfMemory;
+                const most = @min(room.len, max_request + 1 - into.interface.end);
+                const n = input.readUnix(d.io, stream, room[0..most]) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => return .served,
                 };
+                if (n == 0) break;
+                into.interface.advance(n);
             } else return .served;
             into.interface.flush() catch return error.OutOfMemory;
         }
@@ -691,13 +689,22 @@ test "a cancel that stops the read of a request is the daemon's end, not a clien
     var w = client.writer(io, &buf);
     try w.interface.writeAll("action=get\nprotocol=https\nhost=example.com\n\n");
     try w.interface.flush();
-    const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .net_read, .n = 1 } }, .fault = .cancel, .times = 1 }};
-    const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
-    defer faults.deinit();
-    // `serveOne` reads and answers; the listening socket is not its.
-    var d: Daemon = .{ .gpa = gpa, .io = faults.io(), .server = undefined, .socket_path = &.{} };
-    defer d.entries.deinit(gpa);
-    try expect.failure(error.Canceled, d.serveOne(served));
+    // What `input.readUnix` asks of the `Io` before it has a byte: on Windows
+    // the driver, twice, that the socket never block and for what is there;
+    // elsewhere a read. Each is canceled before it takes anything.
+    const windows = builtin.target.os.tag == .windows;
+    const call: shakedown.IoCall = if (windows) .device_io_control else .net_read;
+    for (1..if (windows) 3 else 2) |n| {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = call, .n = @intCast(n) } }, .fault = .cancel, .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        // `serveOne` reads and answers; the listening socket is not its.
+        var d: Daemon = .{ .gpa = gpa, .io = faults.io(), .server = undefined, .socket_path = &.{} };
+        defer d.entries.deinit(gpa);
+        const result = d.serveOne(served);
+        try expect.equal(@as(usize, 1), faults.fired().len);
+        try expect.failure(error.Canceled, result);
+    }
 }
 
 test "a request is whole where git's daemon stops reading it: a blank line, a line with no =, or a first or second line that is no action or timeout" {
@@ -730,6 +737,34 @@ test "a request that ends itself is served while its client's sending side stays
     var d: Daemon = .{ .gpa = gpa, .io = io, .server = undefined, .socket_path = &.{} };
     defer d.entries.deinit(gpa);
     try std.testing.expectEqual(Daemon.Served.served, try d.serveOne(served));
+}
+
+test "no read of a request waits where such a read can miss the end" {
+    if (!input.unix_read_misses_end) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const served = try listener.accept(io);
+    defer served.close(io);
+    var layer: testing_io.EarlyReads = .init(io, .{});
+    var d: Daemon = .{ .gpa = gpa, .io = layer.io(), .server = undefined, .socket_path = &.{} };
+    defer d.entries.deinit(gpa);
+    var serving = try io.concurrent(Daemon.serveOne, .{ &d, served });
+    defer _ = serving.cancel(io) catch {};
+    // As git's client asks: its shutdown alone ends the request, a while
+    // after the last of it.
+    try testing_io.untilEmpty(&layer, io);
+    var w = client.writer(io, &.{});
+    try w.interface.writeAll("action=get\ntimeout=60\nprotocol=https\nhost=example.com\n");
+    const a_while: aegis.units.Duration(.millisecond, u32) = .literal("50ms");
+    try io.sleep(a_while.toIoDuration(), .awake);
+    try client.shutdown(io, .send);
+    try std.testing.expectEqual(Daemon.Served.served, try serving.await(io));
+    try testing_io.expectNoneWaited(&layer);
 }
 
 /// An `Io` in which a socket's directory is made, open to everyone or to its

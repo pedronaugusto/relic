@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.sequencer.abort` takes back a commit whose pick was canceled right after it was made; it took the commit for someone else's and left it.
 - A merge, a commit and `commit.sequencer` return `error.OutOfMemory` when there is no memory to read `CHERRY_PICK_HEAD` or `REVERT_HEAD`, and no longer go on as if neither were there.
 - An index, a commit or a tag that cannot be written for want of memory is `error.OutOfMemory`, not `error.WriteFailed`.
+- relic's credential cache daemon always answers git's client on macOS and Windows. Now and then it missed the end of a request, and that client and every later one waited for good.
 
 ## [0.32.0] - 2026-12-26
 
