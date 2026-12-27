@@ -4,6 +4,22 @@ Relic implements repository formats and operations as a Zig library. Public
 namespaces publish concerns; implementation files own state and import the
 implementations beneath them directly.
 
+## Purpose
+
+- For a program that holds a git repository in its own process: an editor, a
+  review tool, a forge, a build or package tool, an application that keeps its
+  history as git. Not for a person at a shell.
+- Best at: changing a repository exactly as git does, so git and the program can
+  work on the same one, and losing no work: nothing unread is overwritten, a
+  write is whole or absent after a crash, a refusal has a name.
+- Whole for that: every change to a repository's state that takes more than one
+  file or ref to be right, and every answer about it that a caller could only
+  get by knowing git's rules. Where that is missing, the program starts git or
+  writes git's files by hand.
+- Left to others: drawing and asking; what two public calls make in a few lines;
+  one-off tools for a person; other storage than git's own; authentication that
+  needs a system library.
+
 ## Owners and layers
 
 Hash and object representations underpin codecs and the object database. The
