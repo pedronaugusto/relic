@@ -250,11 +250,82 @@ test "addAll stages a repository inside the working tree as the gitlink git add 
     try testing.expectEqualStrings(theirs_tree, ours_tree.hex(&hex));
 }
 
-test "a repository inside the working tree with no commit stops addAll, as it stops git add -A" {
+test "a repository of the other hash inside the working tree stops addAll, as it stops git add -A, and is passed over where errors are" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { ours: []const u8, inner: []const u8, recorded: []const u8 };
+    const cases = [_]Case{
+        .{ .ours = "--object-format=sha1", .inner = "--object-format=sha256", .recorded = "160000 " ++ @as([40]u8, @splat('1')) ++ "\tsub\n" },
+        .{ .ours = "--object-format=sha256", .inner = "--object-format=sha1", .recorded = "160000 " ++ @as([64]u8, @splat('1')) ++ "\tsub\n" },
+    };
+    // The index has nothing for it, or a submodule there already.
+    for (cases) |case| for ([_]bool{ false, true }) |tracked| {
+        var git = try testgit.Repo.init(gpa, io, &.{case.ours});
+        defer git.deinit();
+        git.report_failures = false;
+        if (tracked) gpa.free(try git.runInput(io, &.{ "update-index", "--index-info" }, case.recorded));
+        try git.writeFile(io, "t.txt", "a file beside it\n");
+        try git.exec(io, &.{ "init", "-q", case.inner, "sub" });
+        try git.exec(io, &.{ "-C", "sub", "commit", "-q", "--allow-empty", "-m", "sub" });
+        const before = try git.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(before);
+
+        var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false });
+        defer repo.deinit(io);
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        const wt = repo.workDirectory().?;
+        const inputs: worktree.Inputs = .{ .index = &index, .db = repo.objectDatabase() };
+
+        // Status names it as git does: untracked, or a submodule moved.
+        var status = try worktree.status(gpa, io, wt, inputs, .{ .rules = state.rules(), .head_tree = null, .untracked = .normal, .programs = null });
+        defer status.deinit();
+        const found = for (status.entries) |entry| {
+            if (std.mem.startsWith(u8, entry.path, "sub")) break entry;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(if (tracked) "sub" else "sub/", found.path);
+        try expect.equal(@as(worktree.Change, if (tracked) .modified else .untracked), found.unstaged);
+        if (tracked) try testing.expect(found.submodule.?.new_commits);
+        const said = try git.run(io, &.{ "status", "--porcelain" });
+        defer gpa.free(said);
+        try testing.expect(std.mem.find(u8, said, if (tracked) "M sub\n" else "?? sub/\n") != null);
+
+        var refusal: worktree.Refusal = .{};
+        try expect.failure(error.ObjectFormatMismatch, worktree.addAll(gpa, io, wt, inputs, .{ .rules = state.rules(), .refusal = &refusal, .programs = null }));
+        try testing.expectEqualStrings("sub", refusal.path());
+        try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
+        const after = try git.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(after);
+        try testing.expectEqualStrings(before, after);
+        try expect.failure(error.GitFailed, git.exec(io, &.{ "add", "-A" }));
+
+        var report: worktree.AddErrorReport = .init(gpa);
+        defer report.deinit();
+        const outcome = try worktree.addAll(gpa, io, wt, inputs, .{ .rules = state.rules(), .ignore_errors = true, .error_report = &report, .programs = null });
+        try expect.equal(@as(u32, 1), outcome.skipped_errors);
+        try expect.equal(@as(usize, 1), report.failures.items.len);
+        try testing.expectEqualStrings("sub", report.failures.items[0].path);
+        try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
+        const ours = try git.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(ours);
+        try git.dir.deleteFile(io, ".git/index");
+        if (tracked) gpa.free(try git.runInput(io, &.{ "update-index", "--index-info" }, case.recorded));
+        try expect.failure(error.GitFailed, git.exec(io, &.{ "add", "-A", "--ignore-errors" }));
+        const theirs = try git.run(io, &.{ "ls-files", "-s" });
+        defer gpa.free(theirs);
+        try testing.expectEqualStrings(theirs, ours);
+    };
+}
+
+test "a repository inside the working tree with no commit stops addAll, as it stops git add -A, and is passed over where errors are" {
     const gpa = testing.allocator;
     const io = testing.io;
     var git = try testgit.Repo.init(gpa, io, &.{});
     defer git.deinit();
+    // One the walk meets before it and one after.
+    try git.writeFile(io, "a.txt", "a file before it\n");
     try git.writeFile(io, "t.txt", "tracked\n");
     try git.writeFile(io, "empty/e.txt", "in a repository with no commit\n");
     try git.exec(io, &.{ "-C", "empty", "init", "-q" });
@@ -275,4 +346,28 @@ test "a repository inside the working tree with no commit stops addAll, as it st
 
     git.report_failures = false;
     try expect.failure(error.GitFailed, git.exec(io, &.{ "add", "-A" }));
+    const nothing = try git.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(nothing);
+    try testing.expectEqualStrings("", nothing);
+
+    var report: worktree.AddErrorReport = .init(gpa);
+    defer report.deinit();
+    const outcome = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{
+        .rules = state.rules(),
+        .ignore_errors = true,
+        .error_report = &report,
+        .programs = null,
+    });
+    try expect.equal(@as(u32, 1), outcome.skipped_errors);
+    try expect.equal(@as(usize, 1), report.failures.items.len);
+    try testing.expectEqualStrings("empty", report.failures.items[0].path);
+    try index.write(io, repo.gitDirectory(), "index", .{ .lock = repo.indexLock() });
+    const ours = try git.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(ours);
+    try git.dir.deleteFile(io, ".git/index");
+    try expect.failure(error.GitFailed, git.exec(io, &.{ "add", "-A", "--ignore-errors" }));
+    const theirs = try git.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(theirs);
+    try testing.expectEqualStrings(theirs, ours);
+    for ([_][]const u8{ "\ta.txt\n", "\tt.txt\n" }) |name| try testing.expect(std.mem.find(u8, ours, name) != null);
 }

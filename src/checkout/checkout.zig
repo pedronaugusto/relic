@@ -286,8 +286,10 @@ pub const AddOptions = struct {
     /// `git add -A` does; `git add .` without `-A` does not.
     stage_deletions: bool = true,
     /// Skip files that cannot be read or hashed and keep staging the rest,
-    /// as `git add --ignore-errors` does. `error_report` records each path
-    /// and error; `AddOutcome.skipped_errors` counts them. Without this,
+    /// as `git add --ignore-errors` does, a repository inside the working
+    /// tree that has no commit checked out or names its objects with the
+    /// other hash among them. `error_report` records each path and error;
+    /// `AddOutcome.skipped_errors` counts them. Without this,
     /// the first such error stops the walk; a filter process that breaks
     /// the protocol stops it all the same. `ignoreErrorsConfigured` is
     /// what `git add` takes when its command line does not say.
@@ -308,9 +310,10 @@ pub const AddOptions = struct {
     /// Where filters passed over are reported.
     filter_report: ?*filter.Report = null,
     /// Where the path is written when a repository inside the working tree
-    /// stops the walk with `error.NoCommitCheckedOut`, or the link or the
-    /// submodule one of `paths` is past, with `error.UnsafePath`, or the
-    /// first of `paths` that names nothing, with `error.PathspecUnmatched`.
+    /// stops the walk with `error.NoCommitCheckedOut` or
+    /// `error.ObjectFormatMismatch`, or the link or the submodule one of
+    /// `paths` is past, with `error.UnsafePath`, or the first of `paths`
+    /// that names nothing, with `error.PathspecUnmatched`.
     refusal: ?*Refusal = null,
 };
 
@@ -425,7 +428,9 @@ pub const SparseInputs = struct { index: *Index, db: *Odb, patterns: *const spar
 /// A repository inside the working tree that the index has nothing for is
 /// staged as git stages it, as a gitlink to the commit it has checked out,
 /// and counted in `AddOutcome.nested_repositories`; one with no commit
-/// checked out is `error.NoCommitCheckedOut`, where git's `add` stops too.
+/// checked out is `error.NoCommitCheckedOut`, where git's `add` stops too,
+/// and one whose objects are named with the other hash
+/// `error.ObjectFormatMismatch`, a submodule the index has among them.
 /// A conflicted submodule whose directory is there is staged and refused the
 /// same way.
 pub fn addAll(
@@ -891,7 +896,10 @@ const Walker = struct {
                 if (!w.scope.names(path, true)) return;
                 try w.markSeen(path);
                 if (unwatched(entry.*)) return;
-                const checked_out = (try gitlink.head(w.gpa, w.io, w.wt.get(), path)) orelse {
+                const checked_out = (w.checkedOut(path) catch |err| switch (err) {
+                    error.ObjectFormatMismatch => return w.skipFile(path, err),
+                    else => |e| return e,
+                }) orelse {
                     w.outcome.unchanged += 1;
                     return;
                 };
@@ -942,11 +950,14 @@ const Walker = struct {
             w.outcome.unsafe_paths += 1;
             return;
         };
-        const checked_out = (try gitlink.head(w.gpa, w.io, w.wt.get(), path)) orelse {
-            if (w.options.refusal) |r| r.set(null, path);
-            return error.NoCommitCheckedOut;
-        };
         try w.markSeen(path);
+        const checked_out = (w.checkedOut(path) catch |err| switch (err) {
+            error.ObjectFormatMismatch => return w.skipFile(path, err),
+            else => |e| return e,
+        }) orelse {
+            if (w.options.refusal) |r| r.set(null, path);
+            return w.skipFile(path, error.NoCommitCheckedOut);
+        };
         var added: index_mod.Entry = .{
             .path = try w.arena.allocator().dupe(u8, path),
             .oid = checked_out,
@@ -956,6 +967,16 @@ const Walker = struct {
         try w.fresh.append(w.gpa, added);
         w.outcome.added += 1;
         w.outcome.nested_repositories += 1;
+    }
+
+    /// The commit the repository at `path` has checked out, for a gitlink to
+    /// record, or `null` where it has none. One named with another hash than
+    /// this repository's objects is refused: no index can hold it.
+    fn checkedOut(w: *Walker, path: []const u8) Error!?Oid {
+        const commit = (try gitlink.head(w.gpa, w.io, w.wt.get(), path)) orelse return null;
+        if (commit.kind == w.db.objectFormat()) return commit;
+        if (w.options.refusal) |r| r.set(null, path);
+        return error.ObjectFormatMismatch;
     }
 
     /// Remember that a path is still in the working tree, so the deletion

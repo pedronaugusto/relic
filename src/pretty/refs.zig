@@ -1305,7 +1305,7 @@ pub const Listing = struct {
         var n: usize = 0;
         for (l.atoms.items) |atom| {
             if (atom.kind != .@"ahead-behind") continue;
-            if (n >= have.len) counts[n] = if (tip) |t| .{ try l.countOnly(t, atom.base.?), try l.countOnly(atom.base.?, t) } else null;
+            if (n >= have.len) counts[n] = if (tip) |t| try l.apart(t, atom.base.?) else null;
             n += 1;
         }
         item.counts = counts;
@@ -1369,12 +1369,24 @@ pub const Listing = struct {
         return l.peelToCommit(resolved);
     }
 
-    /// How many commits `tip` reaches that `base` does not.
-    fn countOnly(l: *Listing, tip: Oid, base: Oid) ErrorNamespace.Error!usize {
+    /// How many commits `tip` is ahead of `base`, and how many behind: each
+    /// one's own past their merge bases, as `git rev-list --left-right
+    /// --count` has them. With the other tip hidden instead, a walk stops
+    /// before the mark reaches what both have, where the other side's dates
+    /// are old.
+    fn apart(l: *Listing, tip: Oid, base: Oid) ErrorNamespace.Error![2]usize {
+        if (tip.eql(base)) return .{ 0, 0 };
+        const bases = try rev_walk.mergeBases(l.gpa, l.io, l.repo.objectDatabase(), .{ .a = tip, .b = base }, .{});
+        defer l.gpa.free(bases);
+        return .{ try l.countPast(tip, bases), try l.countPast(base, bases) };
+    }
+
+    /// How many commits `tip` reaches that none of `bases` does.
+    fn countPast(l: *Listing, tip: Oid, bases: []const Oid) ErrorNamespace.Error!usize {
         var walk = rev_walk.Walk.init(l.gpa, l.repo.objectDatabase());
         defer walk.deinit();
+        for (bases) |base| try walk.hide(base);
         try walk.push(tip);
-        try walk.hide(base);
         return walk.count(l.io);
     }
 
@@ -2219,8 +2231,7 @@ pub const Listing = struct {
         }) orelse return null;
         defer l.gpa.free(ours_ref.name);
         const ours = (try l.peelToCommit(ours_ref.oid)) orelse return null;
-        if (ours.eql(theirs)) return .{ 0, 0 };
-        return .{ try l.countOnly(ours, theirs), try l.countOnly(theirs, ours) };
+        return try l.apart(ours, theirs);
     }
 
     // -- the detached HEAD ----------------------------------------------

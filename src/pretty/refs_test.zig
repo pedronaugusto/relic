@@ -663,6 +663,42 @@ test "ahead-behind and is-base answer as git's do" {
     try compare(gpa, io, git, .for_each_ref, &.{ "refs/heads", "--format=%(refname)%(is-base:feature)%(is-base:main) %(is-base:old)" });
 }
 
+test "ahead and behind are git's where one side's commits are dated long before the fork" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    const Made = struct { branch: []const u8, mark: usize, from: usize, date: u64 };
+    var made: [10]Made = undefined;
+    made[0..3].* = .{
+        .{ .branch = "main", .mark = 1, .from = 0, .date = 1_700_000_800 },
+        .{ .branch = "main", .mark = 2, .from = 1, .date = 1_700_000_900 },
+        .{ .branch = "main", .mark = 3, .from = 2, .date = 1_700_001_000 },
+    };
+    for (made[3..], 1..) |*each, n| each.* = .{ .branch = "side", .mark = 3 + n, .from = if (n == 1) 2 else 2 + n, .date = 100_000_000 + n };
+    for (made) |each| {
+        try stream.print(gpa, "commit refs/heads/{s}\nmark :{d}\ncommitter A <a@b> {d} +0000\ndata 0\n", .{ each.branch, each.mark, each.date });
+        if (each.from != 0) try stream.print(gpa, "from :{d}\n", .{each.from});
+        try stream.append(gpa, '\n');
+    }
+    try stream.appendSlice(gpa, "done\n");
+    gpa.free(try git.runInput(io, &.{ "fast-import", "--quiet", "--done" }, stream.items));
+    try git.exec(io, &.{ "branch", "-q", "--set-upstream-to=side", "main" });
+    try git.exec(io, &.{ "branch", "-q", "--set-upstream-to=main", "side" });
+    for ([_]bool{ false, true }) |with_graph| {
+        if (with_graph) try git.exec(io, &.{ "commit-graph", "write", "--reachable" });
+        try compare(gpa, io, &git, .for_each_ref, &.{"--format=%(refname) %(ahead-behind:main) %(ahead-behind:side) %(upstream:track)"});
+    }
+    const counted = try git.line(io, &.{ "rev-list", "--left-right", "--count", "main...side" });
+    defer gpa.free(counted);
+    try std.testing.expectEqualStrings("1\t7", counted);
+    const listed = try git.run(io, &.{ "for-each-ref", "--format=%(ahead-behind:side)", "refs/heads/main" });
+    defer gpa.free(listed);
+    try std.testing.expectEqualStrings("1 7\n", listed);
+}
+
 test "a listing asks history once for all its refs, and through the commit-graph where there is one" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

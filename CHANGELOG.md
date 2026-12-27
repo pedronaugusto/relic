@@ -33,6 +33,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A directory in the place of a pack's `.pack` file is passed over, as git does; it failed the reading of any object that no other pack held.
 - A loose object or a pack entry that states more than its bytes can inflate to is refused before it has memory.
 - What hooks run at once say goes on from where the program's standard error stands; it was written over the start of a file that is there.
+- `worktree.addAll` refuses a repository inside the working tree whose objects are named with the other hash, as git does: `error.ObjectFormatMismatch`, its path in `AddOptions.refusal`, and nothing is staged.
+- `worktree.addAll` with `ignore_errors` passes over a repository inside the working tree that has no commit checked out, as `git add --ignore-errors` does: its path is in `error_report`, and the rest is staged.
+- `%(ahead-behind:<rev>)` and `%(upstream:track)` count each side from the merge bases, whatever the commits' dates, as `git status` does.
 - On Windows relic's credential cache daemon serves a client that connects just as one of its waits runs out; it could lose it.
 - On Windows a loose object is synced unless `core.fsyncObjectFiles` is `false`, and a set `core.fsync` starts with loose objects, as git has both there. They were left unsynced.
 - The objects a merge is made again with for `log --remerge-diff` are not synced under `core.fsync`, as git passes over them: they are thrown away.
