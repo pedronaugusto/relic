@@ -123,6 +123,14 @@ pub const Repo = struct {
         try argv.appendSlice(r.gpa, extra_args);
         try argv.append(r.gpa, ".");
         try r.exec(io, argv.items);
+        // As `isolate` has it for git: a flush of the disk for every loose
+        // object is dear, and no test but those of `fsync.zig` asks for it.
+        if (builtin.target.os.tag == .windows) try r.setConfig(io, "core.fsyncObjectFiles", "false");
+    }
+
+    /// What is synced as nothing sets it, where `init` turned that off.
+    pub fn syncByDefault(r: *Repo, io: Io) !void {
+        if (builtin.target.os.tag == .windows) try r.exec(io, &.{ "config", "--unset", "core.fsyncObjectFiles" });
     }
 
     /// A twin of `source`: its working tree and `.git` copied to the byte
@@ -487,7 +495,8 @@ pub const fixture_date: i64 = 1_700_000_000;
 /// `GIT_*` variable and every entry of `personal_variables` removed, the
 /// proxies `unreachableProxies` names in their place, `HOME` set to
 /// `home`, the global config read from `home` alone, the system config not
-/// read at all, no terminal prompt, no repository looked for
+/// read at all, no terminal prompt, nothing synced (as git's own tests have
+/// it, `t/test-lib.sh`), no repository looked for
 /// above `testsRoot` (`noRepositoryAboveTests`), and git's author and
 /// committer dates fixed at `fixture_date`, and the tests' locale in place
 /// of the person's (`fixLocale`). What else the map holds — `PATH`, a test's
@@ -516,6 +525,7 @@ pub fn isolate(map: *Environ.Map, home: []const u8) !void {
     try map.put("GIT_CONFIG_GLOBAL", try std.mem.print(&global_buf, "{s}" ++ sep ++ ".gitconfig", .{home}));
     try map.put("GIT_CONFIG_NOSYSTEM", "1");
     try map.put("GIT_TERMINAL_PROMPT", "0");
+    try map.put("GIT_TEST_FSYNC", "0");
     try noRepositoryAboveTests(map);
     try fixLocale(map);
     try setDate(map, fixture_date);

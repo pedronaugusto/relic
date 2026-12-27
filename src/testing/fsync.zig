@@ -5,6 +5,8 @@ const std = @import("std");
 const expect = @import("shakedown").expect;
 const seam = @import("airlock.testing");
 const testing = std.testing;
+/// Whether git syncs loose objects where nothing says so.
+const loose_by_default = @import("builtin").target.os.tag == .windows;
 const Io = std.Io;
 const testgit = @import("git.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -198,6 +200,35 @@ test "core.fsyncObjectFiles syncs loose objects by the method, batched only wher
     }
 }
 
+test "a loose object is synced where nothing is set as git syncs it, on Windows alone, and core.fsyncObjectFiles says otherwise" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]struct { fsync: ?[]const u8 = null, object_files: ?[]const u8 = null, files: u32 }{
+        .{ .files = @intFromBool(loose_by_default) },
+        .{ .fsync = "none", .files = @intFromBool(loose_by_default) },
+        .{ .object_files = "false", .files = 0 },
+        .{ .object_files = "true", .files = 1 },
+        // Named by what a set `core.fsync` starts from on Windows.
+        .{ .fsync = "reference", .object_files = "false", .files = @intFromBool(loose_by_default) },
+        .{ .fsync = "-loose-object", .object_files = "false", .files = 0 },
+    }) |case| {
+        errdefer std.debug.print("core.fsync={?s} core.fsyncObjectFiles={?s}\n", .{ case.fsync, case.object_files });
+        var target = try testgit.Repo.init(gpa, io, &.{"--bare"});
+        defer target.deinit();
+        try target.syncByDefault(io);
+        if (case.fsync) |value| try target.setConfig(io, "core.fsync", value);
+        if (case.object_files) |value| try target.setConfig(io, "core.fsyncObjectFiles", value);
+        const h = try seam.Seam.create(gpa, io, .{});
+        defer h.destroy();
+        const seam_io = h.io();
+        var repo = try repo_mod.Repository.open(gpa, seam_io, target.dir, .{});
+        defer repo.deinit(seam_io);
+        const before = h.syncs();
+        _ = try repo.objectDatabase().write(seam_io, .blob, "loose\n");
+        try expect.equal(case.files, h.syncs() - before);
+    }
+}
+
 test "a refreshed core.sharedRepository reaches every writer" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -360,7 +391,7 @@ test "whatever writes a ref, the names of the objects written before it are sync
     const gpa = testing.allocator;
     const io = testing.io;
     for ([_]struct { fsync: ?[]const u8, method: []const u8, synced: bool }{
-        .{ .fsync = null, .method = "fsync", .synced = false },
+        .{ .fsync = null, .method = "fsync", .synced = loose_by_default },
         .{ .fsync = "added", .method = "fsync", .synced = true },
         .{ .fsync = "committed", .method = "batch", .synced = true },
         .{ .fsync = "all", .method = "writeout-only", .synced = false },
@@ -368,6 +399,7 @@ test "whatever writes a ref, the names of the objects written before it are sync
         for (std.enums.values(Route)) |route| {
             var target = try testgit.Repo.init(gpa, io, &.{});
             defer target.deinit();
+            try target.syncByDefault(io);
             if (case.fsync) |value| try target.setConfig(io, "core.fsync", value);
             try target.setConfig(io, "core.fsyncMethod", case.method);
             const h = try seam.Seam.create(gpa, io, .{});

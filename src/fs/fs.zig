@@ -144,15 +144,25 @@ pub const Fsync = struct {
     /// `core.fsyncMethod`.
     pub const Method = enum { fsync, writeout_only, batch };
 
-    /// git's `FSYNC_COMPONENTS_DEFAULT`: packs, their metadata and the
-    /// commit-graph; what `core.fsync` is read against.
-    pub const git_default: Fsync = .{ .components = .initMany(&.{ .pack, .pack_metadata, .commit_graph }) };
+    /// git's when nothing is set: packs, their metadata and the
+    /// commit-graph (`FSYNC_COMPONENTS_DEFAULT`), and on Windows the loose
+    /// objects, by a `core.fsyncObjectFiles` that is on unless it is set off.
+    pub const git_default: Fsync = gitDefault(builtin.target.os.tag);
     /// relic's when nothing is set: git's, and the references and the index
     /// besides, which git leaves unsynced and whose loss is the one the
     /// field reports (an empty ref, a truncated index).
-    pub const default: Fsync = .{ .components = .initMany(&.{ .pack, .pack_metadata, .commit_graph, .index, .reference }) };
+    pub const default: Fsync = .{
+        .components = git_default.components.unionWith(.initMany(&.{ .index, .reference })),
+        .object_files = git_default.object_files,
+    };
     /// Nothing synced.
     pub const off: Fsync = .{ .components = .empty };
+
+    /// `git_default` on `os`: git's `compat/mingw.c` sets
+    /// `fsync_object_files` as it starts.
+    fn gitDefault(os: std.Target.Os.Tag) Fsync {
+        return .{ .components = .initMany(&.{ .pack, .pack_metadata, .commit_graph }), .object_files = os == .windows };
+    }
 
     /// The names `core.fsync` takes, each with what it stands for.
     const names = [_]struct { []const u8, []const Component }{
@@ -169,7 +179,7 @@ pub const Fsync = struct {
         .{ "all", &.{ .loose_object, .pack, .reference, .index, .pack_metadata, .commit_graph } },
     };
 
-    /// `core.fsync`'s value over git's default, as git's
+    /// `core.fsync`'s value over git's default for the system, as git's
     /// `parse_fsync_components` reads it: comma-separated names, a `-`
     /// before one taking it away from the default (never from what the value
     /// itself adds), `none` (as the last word) starting from
@@ -177,7 +187,14 @@ pub const Fsync = struct {
     /// its length (`pack` is `pack` and `pack-metadata`); one that begins no
     /// name is ignored, as git ignores it after a warning.
     pub fn parseComponents(value: []const u8) std.EnumSet(Component) {
-        var current = git_default.components;
+        return componentsOn(builtin.target.os.tag, value);
+    }
+
+    fn componentsOn(os: std.Target.Os.Tag, value: []const u8) std.EnumSet(Component) {
+        // `FSYNC_COMPONENTS_PLATFORM_DEFAULT`, where the value starts: with
+        // the loose objects on Windows.
+        var current = gitDefault(os).components;
+        if (os == .windows) current.insert(.loose_object);
         var positive: std.EnumSet(Component) = .empty;
         var negative: std.EnumSet(Component) = .empty;
         var rest = value;
@@ -246,20 +263,34 @@ test "core.fsync is read as git reads it" {
             return .initMany(items);
         }
     }.of;
-    try testing.expect(Fsync.parseComponents("").eql(Fsync.git_default.components));
-    try testing.expect(Fsync.parseComponents("reference").eql(set(&.{ .pack, .pack_metadata, .commit_graph, .reference })));
-    try testing.expect(Fsync.parseComponents("-pack-metadata, index").eql(set(&.{ .pack, .commit_graph, .index })));
+    const linux = struct {
+        fn of(value: []const u8) std.EnumSet(C) {
+            return Fsync.componentsOn(.linux, value);
+        }
+    };
+    try testing.expect(linux.of("").eql(Fsync.gitDefault(.linux).components));
+    try testing.expect(linux.of("reference").eql(set(&.{ .pack, .pack_metadata, .commit_graph, .reference })));
+    try testing.expect(linux.of("-pack-metadata, index").eql(set(&.{ .pack, .commit_graph, .index })));
     // `pack` begins `pack-metadata` too; `commit` begins `commit-graph` and `committed`.
-    try testing.expect(Fsync.parseComponents("-pack").eql(set(&.{.commit_graph})));
-    try testing.expect(Fsync.parseComponents("-pack,commit").eql(set(&.{ .commit_graph, .loose_object, .pack, .reference })));
-    try testing.expect(Fsync.parseComponents("none").eql(set(&.{})));
-    try testing.expect(Fsync.parseComponents("reference,none").eql(set(&.{.reference})));
+    try testing.expect(linux.of("-pack").eql(set(&.{.commit_graph})));
+    try testing.expect(linux.of("-pack,commit").eql(set(&.{ .commit_graph, .loose_object, .pack, .reference })));
+    try testing.expect(linux.of("none").eql(set(&.{})));
+    try testing.expect(linux.of("reference,none").eql(set(&.{.reference})));
     // `none` before another word is a word that begins no name.
-    try testing.expect(Fsync.parseComponents("none,reference").eql(set(&.{ .pack, .pack_metadata, .commit_graph, .reference })));
+    try testing.expect(linux.of("none,reference").eql(set(&.{ .pack, .pack_metadata, .commit_graph, .reference })));
     // A `-` takes from the default, never from what the value adds.
-    try testing.expect(Fsync.parseComponents("all,-loose-object").eql(.full));
-    try testing.expect(Fsync.parseComponents("-commit-graph,index").eql(set(&.{ .pack, .pack_metadata, .index })));
-    try testing.expect(Fsync.parseComponents("bogus").eql(Fsync.git_default.components));
+    try testing.expect(linux.of("all,-loose-object").eql(.full));
+    try testing.expect(linux.of("-commit-graph,index").eql(set(&.{ .pack, .pack_metadata, .index })));
+    try testing.expect(linux.of("bogus").eql(Fsync.gitDefault(.linux).components));
+    // On Windows loose objects are in what a value starts from, and synced
+    // without one: `none` and `-loose-object` leave that to
+    // `core.fsyncObjectFiles`.
+    try testing.expect(Fsync.componentsOn(.windows, "").eql(set(&.{ .loose_object, .pack, .pack_metadata, .commit_graph })));
+    try testing.expect(Fsync.componentsOn(.windows, "-loose-object").eql(Fsync.gitDefault(.windows).components));
+    try testing.expect(Fsync.componentsOn(.windows, "none").eql(set(&.{})));
+    try expect.equal(Sync.per_file, Fsync.gitDefault(.windows).sync(.loose_object));
+    try expect.equal(Sync.none, Fsync.gitDefault(.linux).sync(.loose_object));
+    try expect.equal(Sync.none, Fsync.gitDefault(.macos).sync(.loose_object));
     try expect.equal(Fsync.Method.writeout_only, Fsync.parseMethod("writeout-only").?);
     try expect.equal(@as(?Fsync.Method, null), Fsync.parseMethod("Fsync"));
     const batch: Fsync = .{ .components = set(&.{ .loose_object, .reference }), .method = .batch };
@@ -269,7 +300,7 @@ test "core.fsync is read as git reads it" {
     try expect.equal(Sync.ordered, (Fsync{ .components = set(&.{.pack}), .method = .writeout_only }).sync(.pack));
     // core.fsyncObjectFiles syncs loose objects by the method, batched only
     // when core.fsync names them, as git's close_loose_object does.
-    const objects: Fsync = .{ .components = Fsync.git_default.components, .object_files = true };
+    const objects: Fsync = Fsync.gitDefault(.windows);
     try expect.equal(Sync.per_file, objects.sync(.loose_object));
     try expect.equal(Sync.ordered, (Fsync{ .components = objects.components, .method = .writeout_only, .object_files = true }).sync(.loose_object));
     try expect.equal(Sync.per_file, (Fsync{ .components = objects.components, .method = .batch, .object_files = true }).sync(.loose_object));

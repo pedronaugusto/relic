@@ -669,7 +669,7 @@ test "an object found where another writer put it is synced as one written, and 
         if (blobName(text).raw()[0] == blobName(bytes).raw()[0]) break text;
     };
     for ([_]struct { fsync: fs.Fsync, syncs: u32 }{
-        .{ .fsync = .default, .syncs = 0 },
+        .{ .fsync = .{ .components = fs.Fsync.default.components }, .syncs = 0 },
         .{ .fsync = .{ .components = .initOne(.loose_object) }, .syncs = 2 },
         .{ .fsync = .{ .components = .initOne(.loose_object), .method = .batch }, .syncs = 2 },
     }) |case| {

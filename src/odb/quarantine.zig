@@ -278,7 +278,7 @@ test "what a quarantine held is durable under the repository's own names once it
     for ([_]Case{
         .{ .fsync = .off, .syncs = 0 },
         // The pack directory.
-        .{ .fsync = .default, .syncs = 1 },
+        .{ .fsync = .{ .components = fs.Fsync.default.components }, .syncs = 1 },
         // The loose object's directory, and the one that is made in.
         .{ .fsync = .{ .components = .initOne(.loose_object) }, .syncs = 2 },
     }) |case| {

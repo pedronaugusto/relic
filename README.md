@@ -182,7 +182,8 @@ std.debug.assert(std.mem.eql(u8, copy.written(), "pub fn main() void {\n    work
 ### After a power cut
 
 **By default an index, a ref or an autostash can name an object that is gone.**
-Loose objects are not synced unless `core.fsync` says so, in git as in relic.
+Loose objects are not synced unless `core.fsync` says so, in git as in relic;
+on Windows both sync them unless `core.fsyncObjectFiles` is `false`.
 With `core.fsync=added` or `all` each object's bytes are synced before its name
 appears, and the names before an index, a ref, `FETCH_HEAD`, an autostash or
 fast-import's marks that name the object are written. A loose object a write
@@ -383,17 +384,18 @@ which happened. On a miss the object database re-scans the pack directory once
 and tries again, because a `git gc` may have packed the object away between
 the two.
 
-**Durability is a policy with three values, and airlock does the syncing.**
+**Durability is a policy with four values, and airlock does the syncing.**
 `repo.fs.Sync.none` syncs nothing, which is what a loose object gets when
-`core.fsync` is unset. `batch` orders each file's
+`core.fsync` is unset, except on Windows. `ordered` orders a file's bytes before
+its name appears and promises no more. `batch` orders each file's
 bytes before its name appears and leaves the end of the batch to make them
 durable: `Odb.syncBatch` flushes the directories loose objects were written to
 or found in, once each, and `objects` above them, and a written pack flushes its
 directory. `per_file` makes each file
 durable before its name appears, as git does with `core.fsync`; a lock's
 directory is flushed too when it is asked to (`LockFile.Options.sync_directory`).
-A lock's own descriptor is synced before the rename in both, which is the step
-that prevents an empty ref or a truncated index. Every sync, rename and
+A lock's own descriptor is synced before the rename in the last three, which is
+the step that prevents an empty ref or a truncated index. Every sync, rename and
 replacement goes through
 [airlock](https://github.com/pedronaugusto/airlock), which says what the
 filesystem reached and refuses a level it cannot keep; on macOS `F_FULLFSYNC` is
@@ -457,7 +459,9 @@ at all, the client certificate and the passphrase its helpers give, the
 proxy with the answer curl or Go would give it, and git-lfs's timeouts.
 uplink keeps connections, goes through proxies with TLS to the server inside
 the tunnel, and answers client-certificate requests, which the standard
-library's client cannot. relic's API names no uplink type.
+library's client cannot. The `relic` module names no uplink type;
+`relic_net.http_backend` and `relic_lfs.server`, which serve on uplink's
+server, hand out its handler.
 
 **Warp decodes loose objects, packs and binary patches.** Its decoder checks the zlib
 checksum, decodes into caller-owned output, and leaves the following stream in
@@ -1030,8 +1034,8 @@ Every test runs under `std.testing.allocator` and `std.testing.io`, against
 real directories. CI runs in tiers. Every push runs the source checks and the
 Debug suite on Linux, and compiles every other target; the run that lands a
 change on main adds the Debug suite on macOS and Windows; a release adds
-ReleaseSafe on all three platforms, ReleaseFast on Linux, ReleaseSmall as a
-compile check, and ThreadSanitizer on Linux. Each parity corpus seed has its
+ReleaseSafe on all three platforms, ReleaseFast on Linux and ReleaseSmall as a
+compile check; ThreadSanitizer runs every night, on Linux. Each parity corpus seed has its
 own named test, and the hosted jobs split the suite test by test, balanced by
 the durations the last run recorded. A test that stalls is reported by name.
 The package's own benchmarks are in `bench/`: `bay bench` builds them,

@@ -29,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A directory in the place of a pack's `.pack` file is passed over, as git does; it failed the reading of any object that no other pack held.
 - A loose object or a pack entry that states more than its bytes can inflate to is refused before it has memory.
 - On Windows relic's credential cache daemon serves a client that connects just as one of its waits runs out; it could lose it.
+- On Windows a loose object is synced unless `core.fsyncObjectFiles` is `false`, and a set `core.fsync` starts with loose objects, as git has both there. They were left unsynced.
 
 ## [0.32.1] - 2026-12-27
 
