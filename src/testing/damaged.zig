@@ -349,3 +349,62 @@ test "a directory in the place of config.worktree or core.excludesFile stops rel
         try git.dir.deleteDir(io, path);
     }
 }
+
+const Without = enum { absent, directory, skipped };
+
+test "a file is taken in by the .gitattributes the index has where the working tree has none" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var apart: usize = 0;
+    for (std.enums.values(Without)) |how| for ([_][]const u8{ "", "sub/" }) |under| {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        const attrs_path = try arena.print("{s}.gitattributes", .{under});
+        const path = try arena.print("{s}x.txt", .{under});
+        try git.writeFile(io, attrs_path, "x.txt text\n");
+        try git.writeFile(io, path, "a\nb\n");
+        try git.exec(io, &.{ "add", "-A" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+        if (how == .skipped) try git.exec(io, &.{ "update-index", "--skip-worktree", attrs_path });
+        try git.dir.deleteFile(io, attrs_path);
+        if (how == .directory) try git.dir.createDir(io, attrs_path, .default_dir);
+        try git.writeFile(io, path, "a\r\nb\r\nc\r\n");
+        var repo = try Repository.open(gpa, io, git.dir, .{ .discover = false });
+        defer repo.deinit(io);
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        _ = try worktree.addAll(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null, .stage_deletions = false });
+        const ours = try arena.print("{f}", .{index.find(path).?.oid});
+        try git.exec(io, &.{ "add", "--", path });
+        const theirs = std.mem.trim(u8, try kept(arena, try git.run(io, &.{ "rev-parse", try arena.print(":{s}", .{path}) })), "\r\n");
+        if (std.mem.eql(u8, ours, theirs)) continue;
+        apart += 1;
+        std.debug.print("apart: {t} at \"{s}\": relic {s}, git {s}\n", .{ how, under, ours, theirs });
+    };
+    try expect.equal(0, apart);
+}
+
+test "a .gitignore that is skip-worktree and not there is read from the index" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "sub/.gitignore", "*.log\n");
+    try git.writeFile(io, "sub/x", "x\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    try git.exec(io, &.{ "update-index", "--skip-worktree", "sub/.gitignore" });
+    try git.dir.deleteFile(io, "sub/.gitignore");
+    try git.writeFile(io, "sub/a.log", "log\n");
+    var theirs = try git.capture(io, Question.status.typed());
+    defer theirs.deinit(gpa);
+    try testing.expectEqualStrings(try said(.status, arena, theirs.stdout), try answer(.status, arena, io, git.dir));
+}

@@ -2201,6 +2201,7 @@ pub const Repository = struct {
             .file_mode = repo.data().settings.file_mode,
             .symlinks = repo.data().settings.symlinks,
             .protect = repo.data().settings.protect,
+            .behind = null,
         };
     }
 

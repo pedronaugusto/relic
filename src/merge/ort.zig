@@ -988,7 +988,10 @@ const Merge = struct {
                     try m.loaded_attr_dirs.put(m.arena, try m.arena.dupe(u8, base), {});
                     if (base.len == 0 and m.options.renormalize != null and m.options.attributes_from_merge) {
                         try m.addMergedAttributes(attrs);
-                    } else try attrs.addDirectory(m.io, dir, base, depth);
+                    } else {
+                        // A merge asks an index of its own, which has none.
+                        try attrs.addDirectory(m.io, .{ .wt = .of(dir), .behind = null }, base, depth);
+                    }
                 }
                 const slash = std.mem.findScalarPos(u8, path, if (at == 0) 0 else at + 1, '/') orelse break;
                 at = slash;

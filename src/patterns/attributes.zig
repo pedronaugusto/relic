@@ -31,20 +31,113 @@ const encoding = @import("../text.zig").encoding;
 const decimal = @import("../text.zig").decimal;
 const fs = @import("../fs/fs.zig");
 const sorting = @import("../sorting.zig");
+const Oid = @import("../hash/hash.zig").Oid;
 
 /// Errors from loading attributes.
-pub const Error = Allocator.Error || aegis.own.ReadFileError;
+pub const Error = Allocator.Error || aegis.own.ReadFileError || CopyError;
+
+/// The index's copy of a `.gitattributes` or a `.gitignore` (`Behind`) could
+/// not be read, by the names the object database gives.
+pub const CopyError = error{
+    CorruptLooseObject,
+    CorruptPackEntry,
+    ObjectNameMismatch,
+    ObjectTooLarge,
+    PromisorFetchFailed,
+    /// Any other damage: of a pack's own tables, of the tree a sparse
+    /// directory stands for, or of the replace refs.
+    MalformedObject,
+};
+
+/// Where a directory's `.gitattributes` and `.gitignore` are read.
+pub const From = struct {
+    /// The working tree, which its caller keeps and closes.
+    wt: aegis.own.Unowned(Io.Dir),
+    /// The index behind the working tree, for what is not there; `null`
+    /// where git's command reads no index: one that goes through commits, a
+    /// merge's own reading, and a checkout, which has the tree's files
+    /// first (`worktree.engine.addTreeAttributes`).
+    behind: ?Behind,
+};
+
+/// The index's copies of `.gitattributes` and `.gitignore`, which git reads
+/// where the working tree's cannot be opened: a `.gitattributes` always
+/// (`GIT_ATTR_CHECKIN`), a `.gitignore` where its entry is skip-worktree.
+/// `index.behind` makes one of an index and its objects, which outlive it.
+pub const Behind = struct {
+    pub const Error = ErrorNamespace.Error;
+
+    index: *const anyopaque,
+    /// The objects the index names.
+    objects: *anyopaque,
+    vtable: *const VTable,
+    /// What the operation is making of the index, where that is not in
+    /// `index` yet.
+    changes: ?*const Changes = null,
+
+    pub const VTable = struct {
+        /// The index's copy at `path`: the entry's, our side's of a
+        /// conflict, or the one in the sparse directory that stands for it.
+        /// `null` for none.
+        find: *const fn (index: *const anyopaque, objects: *anyopaque, io: Io, path: []const u8) ErrorNamespace.Error!?Copy,
+        /// The bytes of `copy`, in `gpa`. `null` where it is no blob, or not
+        /// in the database, which git passes over too; a damaged one is an
+        /// error, as git stops there.
+        read: *const fn (objects: *anyopaque, gpa: Allocator, io: Io, copy: Copy) ErrorNamespace.Error!?[]u8,
+    };
+
+    /// The entries an operation is changing, by the caller's own record of
+    /// them: a node in what holds it.
+    pub const Changes = struct {
+        /// What becomes of the entry at `path`; `null` where it stays.
+        find: *const fn (node: *const Changes, io: Io, path: []const u8) ErrorNamespace.Error!?Change,
+    };
+    /// What becomes of one entry.
+    pub const Change = union(enum) { gone, blob: Oid };
+
+    /// The index's copy of one file.
+    pub const Copy = struct {
+        oid: Oid,
+        /// The entry is skip-worktree, as every file of a sparse directory
+        /// is.
+        skip_worktree: bool,
+    };
+
+    /// The same index, with `changes` being made of it.
+    pub fn changedBy(b: Behind, changes: *const Changes) Behind {
+        var out = b;
+        out.changes = changes;
+        return out;
+    }
+
+    /// The copy at `path`, as the operation's changes leave it, or as the
+    /// index has it (`VTable.find`).
+    pub fn find(b: Behind, io: Io, path: []const u8) Self.Error!?Copy {
+        if (b.changes) |changes| if (try changes.find(changes, io, path)) |change| return switch (change) {
+            .gone => null,
+            .blob => |oid| .{ .oid = oid, .skip_worktree = false },
+        };
+        return b.vtable.find(b.index, b.objects, io, path);
+    }
+
+    /// The bytes of `copy`, in `gpa` (`VTable.read`).
+    pub fn read(b: Behind, gpa: Allocator, io: Io, copy: Copy) Self.Error!?[]u8 {
+        return b.vtable.read(b.objects, gpa, io, copy);
+    }
+};
 
 /// A file read as absent, and why (`Attrs.skipped`).
 pub const Skipped = struct {
     /// Borrowed from the attributes.
     source: []const u8,
-    /// Closed to this process, a link that leads round to itself, or
-    /// `error.StreamTooLong` past `Attrs.max_file_size`.
+    /// Closed to this process, a link that leads round to itself,
+    /// `error.StreamTooLong` past `Attrs.max_file_size`, or
+    /// `error.ObjectNotFound` for the index's copy of one, which is not in
+    /// the database.
     reason: Reason,
 
     /// What a file is passed over for.
-    pub const Reason = Self.Error || fs.StatError;
+    pub const Reason = Self.Error || fs.StatError || error{ObjectNotFound};
 };
 
 /// What one attribute is set to.
@@ -317,7 +410,8 @@ pub const Attrs = struct {
     }
 
     /// Load the `.gitattributes` of every directory from the root of the
-    /// working tree down to the one holding `path`, so that a lookup of
+    /// working tree down to the one holding `path`, the index's where the
+    /// working tree has none (`From.behind`), so that a lookup of
     /// `path` sees every file git would consult. This is for a caller that
     /// is not walking the tree — a checkout goes path by path — and is
     /// cheapest over paths in sorted order: only the directories that
@@ -325,7 +419,7 @@ pub const Attrs = struct {
     /// caller loaded itself is not read again. `leave` gives back what this
     /// loaded; until then a file read once is not read again, so a caller
     /// that keeps `attrs` past an operation leaves before the next.
-    pub fn enter(attrs: *Attrs, io: Io, wt: Io.Dir, path: []const u8) Self.Error!void {
+    pub fn enter(attrs: *Attrs, io: Io, from: From, path: []const u8) Self.Error!void {
         if (attrs.from_tree) return;
         const dir = std.Io.Dir.path.dirnamePosix(path) orelse "";
         if (attrs.entered_any and std.mem.eql(u8, attrs.entered_dir.items, dir)) return;
@@ -347,7 +441,7 @@ pub const Attrs = struct {
             // `d + 1`; the shared ones stay.
             attrs.dropEntered(common + 2);
         } else {
-            try attrs.enterOne(io, wt, "", 0);
+            try attrs.enterOne(io, from, "", 0);
         }
         var depth: u32 = common;
         var at: usize = kept_len;
@@ -355,7 +449,7 @@ pub const Attrs = struct {
             if (at != 0 and dir[at] == '/') at += 1;
             const end = std.mem.findScalarPos(u8, dir, at, '/') orelse dir.len;
             depth += 1;
-            try attrs.enterOne(io, wt, dir[0..end], depth);
+            try attrs.enterOne(io, from, dir[0..end], depth);
             at = end;
         }
         attrs.entered_dir.clearRetainingCapacity();
@@ -378,12 +472,12 @@ pub const Attrs = struct {
         if (std.mem.eql(u8, name, ".gitattributes")) attrs.leave();
     }
 
-    fn enterOne(attrs: *Attrs, io: Io, wt: Io.Dir, base: []const u8, depth: u32) ErrorNamespace.Error!void {
+    fn enterOne(attrs: *Attrs, io: Io, from: From, base: []const u8, depth: u32) ErrorNamespace.Error!void {
         for (attrs.levels.items) |level| {
             if (level.precedence == depth + 1 and std.mem.eql(u8, level.base, base)) return;
         }
         const before = attrs.levels.items.len;
-        try attrs.loadDirectory(io, wt, base, depth);
+        try attrs.loadDirectory(io, from, base, depth);
         if (attrs.levels.items.len > before) attrs.levels.items[before].entered = true;
     }
 
@@ -408,13 +502,14 @@ pub const Attrs = struct {
     ) Self.Error!void {
         if (attributes_file) |path| {
             if (attributes_dir) |dir| {
-                try attrs.addFileIfPresent(io, dir, path, "", path, global_precedence, .follow);
+                _ = try attrs.addFileIfPresent(io, dir, path, "", path, global_precedence, .follow);
             }
         }
-        try attrs.addFileIfPresent(io, common_dir, "info/attributes", "", "info/attributes", info_precedence, .follow);
+        _ = try attrs.addFileIfPresent(io, common_dir, "info/attributes", "", "info/attributes", info_precedence, .follow);
     }
 
-    /// Load `<base>/.gitattributes`, if it is there, for a caller walking
+    /// Load `<base>/.gitattributes`, if it is there, or the index's
+    /// (`From.behind`), for a caller walking
     /// the working tree, which gives it back with `popTo`. What `enter`
     /// loaded for paths asked about before goes (`leave`): it may be older
     /// than the files the walk reads. Nothing is read where every
@@ -422,17 +517,31 @@ pub const Attrs = struct {
     ///
     /// `depth` is how far `base` is below the root of the working tree;
     /// deeper wins, so the precedence rises with it.
-    pub fn addDirectory(attrs: *Attrs, io: Io, wt: Io.Dir, base: []const u8, depth: u32) Self.Error!void {
+    pub fn addDirectory(attrs: *Attrs, io: Io, from: From, base: []const u8, depth: u32) Self.Error!void {
         if (attrs.from_tree) return;
         attrs.leave();
-        try attrs.loadDirectory(io, wt, base, depth);
+        try attrs.loadDirectory(io, from, base, depth);
     }
 
-    fn loadDirectory(attrs: *Attrs, io: Io, wt: Io.Dir, base: []const u8, depth: u32) ErrorNamespace.Error!void {
-        if (base.len == 0) return attrs.addFileIfPresent(io, wt, ".gitattributes", base, ".gitattributes", depth + 1, .no_follow);
-        const path = try attrs.gpa.print("{s}/.gitattributes", .{base});
-        defer attrs.gpa.free(path);
-        try attrs.addFileIfPresent(io, wt, path, base, path, depth + 1, .no_follow);
+    fn loadDirectory(attrs: *Attrs, io: Io, from: From, base: []const u8, depth: u32) ErrorNamespace.Error!void {
+        const name = ".gitattributes";
+        const joined: ?[]u8 = if (base.len == 0) null else try attrs.gpa.print("{s}/" ++ name, .{base});
+        defer if (joined) |path| attrs.gpa.free(path);
+        const path = joined orelse name;
+        if (try attrs.addFileIfPresent(io, from.wt.get(), path, base, path, depth + 1, .no_follow)) return;
+        const behind = from.behind orelse return;
+        const copy = (try behind.find(io, path)) orelse return;
+        var storage: std.heap.ArenaAllocator = .init(attrs.gpa);
+        errdefer storage.deinit();
+        const bytes = (try behind.read(storage.allocator(), io, copy)) orelse {
+            try attrs.skip(path, error.ObjectNotFound);
+            return storage.deinit();
+        };
+        if (bytes.len >= max_file_size) {
+            try attrs.skip(path, error.StreamTooLong);
+            return storage.deinit();
+        }
+        try attrs.addLevel(&storage, bytes, .{ .base = base, .source = path, .precedence = depth + 1, .form = .blob });
     }
 
     /// git's `ATTR_MAX_FILE_SIZE`: a larger attributes file is passed over,
@@ -444,6 +553,9 @@ pub const Attrs = struct {
     /// in part or broken in two.
     pub const max_line_length = 2048;
 
+    /// Whether the file was opened, whatever it says: one that is not
+    /// there, cannot be read or is too large was not, as git's
+    /// `read_attr_from_file` counts them; a directory was.
     fn addFileIfPresent(
         attrs: *Attrs,
         io: Io,
@@ -453,16 +565,19 @@ pub const Attrs = struct {
         source: []const u8,
         precedence: u32,
         links: enum { follow, no_follow },
-    ) ErrorNamespace.Error!void {
+    ) ErrorNamespace.Error!bool {
         // A `.gitattributes` in the working tree is read only as a file,
         // never through a symbolic link, as git's `READ_ATTR_NOFOLLOW` reads
         // it: a link would have the tree's attributes come from anywhere.
         if (links == .no_follow) {
             const found = (fs.statAt(io, dir, path) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                else => return attrs.skip(source, err),
-            }) orelse return;
-            if (found.kind != .file) return;
+                else => {
+                    try attrs.skip(source, err);
+                    return false;
+                },
+            }) orelse return false;
+            if (found.kind != .file) return found.kind != .sym_link;
         }
         var storage: std.heap.ArenaAllocator = .init(attrs.gpa);
         errdefer storage.deinit();
@@ -473,8 +588,12 @@ pub const Attrs = struct {
             },
             else => |e| return e,
         };
-        const bytes = read orelse return storage.deinit();
+        const bytes = read orelse {
+            storage.deinit();
+            return false;
+        };
         try attrs.addLevel(&storage, bytes, .{ .base = base, .source = source, .precedence = precedence });
+        return true;
     }
 
     /// How git reads an attributes text: a file line by line (a UTF-8 BOM
@@ -1431,9 +1550,9 @@ test "a level takes its macros and its storage with it, and a lookup keeps what 
             // As a caller going path by path loads them, and as a walk does.
             const walks = round % 2 == 1;
             if (walks) {
-                try attrs.addDirectory(io, repo.dir, "", 0);
-                try attrs.addDirectory(io, repo.dir, "sub", 1);
-            } else try attrs.enter(io, repo.dir, "sub/f");
+                try attrs.addDirectory(io, .{ .wt = .of(repo.dir), .behind = null }, "", 0);
+                try attrs.addDirectory(io, .{ .wt = .of(repo.dir), .behind = null }, "sub", 1);
+            } else try attrs.enter(io, .{ .wt = .of(repo.dir), .behind = null }, "sub/f");
             _ = arena.reset(.retain_capacity);
             const names = [_][]const u8{ "a.dat", "sub/a.dat", "sub/a.txt" };
             var applied: [names.len]Attributes = undefined;
@@ -1490,10 +1609,10 @@ test "an attributes file closed to the process counts as absent, and is named on
         var attrs: Attrs = try .init(gpa, .{});
         defer attrs.deinit();
         try attrs.loadGlobal(io, common, "own", repo.dir);
-        try attrs.enter(io, repo.dir, "sub/x.txt");
+        try attrs.enter(io, .{ .wt = .of(repo.dir), .behind = null }, "sub/x.txt");
         // Read again, as each operation reads them, it is still one file.
-        try attrs.addDirectory(io, repo.dir, "", 0);
-        try attrs.addDirectory(io, repo.dir, "sub", 1);
+        try attrs.addDirectory(io, .{ .wt = .of(repo.dir), .behind = null }, "", 0);
+        try attrs.addDirectory(io, .{ .wt = .of(repo.dir), .behind = null }, "sub", 1);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const found = try attrs.lookup(arena.allocator(), "sub/x.txt", .file);
@@ -1522,16 +1641,16 @@ test "a checkpoint restored drops what was added after it, though levels from be
     defer attrs.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    try attrs.enter(io, repo.dir, "one/f");
+    try attrs.enter(io, .{ .wt = .of(repo.dir), .behind = null }, "one/f");
     const before = attrs.checkpoint();
     try attrs.addText("[attr]mine from=tree\n* mine\n", .{ .base = "", .source = ".gitattributes", .precedence = 1, .form = .blob });
-    try attrs.enter(io, repo.dir, "two/f");
+    try attrs.enter(io, .{ .wt = .of(repo.dir), .behind = null }, "two/f");
     attrs.restore(before);
     try expect.equal(@as(usize, 1), attrs.macros.items.len);
     try std.testing.expect((try attrs.lookup(arena.allocator(), "f", .file)).get("from") == null);
     for ([_][]const u8{ "two", "one" }) |dir| {
         const path = try arena.allocator().print("{s}/f", .{dir});
-        try attrs.enter(io, repo.dir, path);
+        try attrs.enter(io, .{ .wt = .of(repo.dir), .behind = null }, path);
         try std.testing.expectEqualStrings(dir, (try attrs.lookup(arena.allocator(), path, .file)).value("from").?);
     }
 }

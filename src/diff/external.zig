@@ -29,6 +29,7 @@ const fs = @import("../fs/fs.zig");
 const attributes = @import("../patterns.zig").attributes;
 const checkout = @import("../checkout/checkout.zig");
 const convert = @import("../checkout/convert.zig");
+const rule_files = @import("../index/rule_files.zig");
 const driver_mod = @import("driver.zig");
 const input = @import("input.zig");
 
@@ -188,7 +189,7 @@ fn lends(ext: *const External, a: Allocator, io: Io, s: Side) Self.Error!bool {
     // A path no checkout would write is no working-tree file to lend.
     const path = checkout.readable(s.path, t.rules.protect) catch return false;
     const found = (try fs.statAt(io, t.wt.get(), path.bytes)) orelse return false;
-    if (t.rules.attrs) |attrs| try attrs.enter(io, t.wt.get(), path.bytes);
+    if (t.rules.attrs) |attrs| try attrs.enter(io, .{ .wt = t.wt, .behind = rule_files.behind(t.index, t.db) }, path.bytes);
     return t.matches(a, entry.*, path, found);
 }
 
@@ -203,7 +204,7 @@ fn blobBytes(ext: *const External, a: Allocator, io: Io, spec: Run, s: Side) Sel
     const blob = try a.dupe(u8, found.bytes);
     const wt = ext.worktree orelse return blob;
     const attrs = spec.attrs orelse return blob;
-    try attrs.enter(io, wt.dir.get(), s.path);
+    try attrs.enter(io, .{ .wt = wt.dir, .behind = if (wt.lends) |t| rule_files.behind(t.index, t.db) else null }, s.path);
     const applied = try attrs.lookup(a, s.path, .file);
     var content = try wt.conv.toWorktree(a, .{ .path = s.path, .blob = blob, .applied = applied }, .{ .blob = s.oid });
     return switch (content) {

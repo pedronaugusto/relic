@@ -33,6 +33,7 @@ const hash = @import("hash/hash.zig");
 const object = @import("object/object.zig");
 const repo_mod = @import("repo/repo.zig");
 const index_mod = @import("index/index.zig");
+const rule_files = @import("index/rule_files.zig");
 const sparse_checkout = @import("worktree/sparse_checkout.zig");
 const odb_mod = @import("odb/odb.zig");
 const LockedAllocator = @import("locked_allocator.zig").LockedAllocator;
@@ -1036,13 +1037,24 @@ const Item = struct {
 const Repos = struct {
     list: std.ArrayList(*Repository) = .empty,
     attrs: std.ArrayList(?attributes.Attrs) = .empty,
+    /// Each one's index, where the grep is of it or the working tree: under
+    /// a tree git reads none, nor any attributes from one.
+    indexes: std.ArrayList(index_mod.Index) = .empty,
 
     /// Each repository's attributes, where it has a working tree.
-    fn loadAttrs(r: *Repos, a: Allocator, io: Io) Error!void {
+    fn loadAttrs(r: *Repos, a: Allocator, io: Io, from: Source) Error!void {
         try r.attrs.ensureUnusedCapacity(a, r.list.items.len);
         for (r.list.items) |repo| {
             r.attrs.appendAssumeCapacity(if (repo.workDirectory() != null) try repo.loadAttrs(io) else null);
         }
+        if (from == .tree) return;
+        try r.indexes.ensureUnusedCapacity(a, r.list.items.len);
+        for (r.list.items) |repo| r.indexes.appendAssumeCapacity(try repo.openIndex(io));
+    }
+
+    fn behind(r: *const Repos, at: usize) ?attributes.Behind {
+        if (r.indexes.items.len == 0) return null;
+        return rule_files.behind(&r.indexes.items[at], r.list.items[at].objectDatabase());
     }
 
     fn deinit(r: *Repos, io: Io) void {
@@ -1050,6 +1062,7 @@ const Repos = struct {
             x.leave();
             x.deinit();
         };
+        for (r.indexes.items) |*index| index.deinit();
         if (r.list.items.len > 1) for (r.list.items[1..]) |sub| sub.deinit(io);
     }
 };
@@ -1217,7 +1230,7 @@ fn applyAttributes(a: Allocator, gpa: Allocator, io: Io, repos: *Repos, items: [
         var state: ?attributes.State = null;
         const repo = repos.list.items[item.owner];
         if (repos.attrs.items[item.owner]) |*at| {
-            if (repo.workDirectory()) |w| try at.enter(io, w, item.path);
+            if (repo.workDirectory()) |w| try at.enter(io, .{ .wt = .of(w), .behind = repos.behind(item.owner) }, item.path);
             state = (try at.lookup(a, item.path, .file)).get("diff");
         }
         const driver = driver_mod.Driver.of(config, state);
@@ -1467,7 +1480,7 @@ pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: O
     };
     try collector.source(options.source);
 
-    try repos.loadAttrs(a, io);
+    try repos.loadAttrs(a, io, options.source);
     var rules: std.array_hash_map.String(*driver_mod.Rule) = .empty;
     defer for (rules.values()) |rule| rule.deinit();
     const functions = fmt.funcname or fmt.funcbody;

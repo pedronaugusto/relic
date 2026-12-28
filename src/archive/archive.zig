@@ -881,7 +881,8 @@ const Walk = struct {
 
     fn lookup(wk: *Walk, a: Allocator, path: []const u8, is_dir: bool) Error!attributes.Attributes {
         if (wk.options.worktree_attributes) {
-            if (wk.repo.workDirectory()) |wt| try wk.attrs.enter(wk.io, wt, path);
+            // git's archive reads no index for these.
+            if (wk.repo.workDirectory()) |wt| try wk.attrs.enter(wk.io, .{ .wt = .of(wt), .behind = null }, path);
         }
         return wk.attrs.lookup(a, path, if (is_dir) .dir else .file);
     }

@@ -56,6 +56,7 @@ const abbrev = @import("../odb/abbrev.zig");
 const todo = @import("../commit/todo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const index_mod = @import("../index/index.zig");
+const rule_files = @import("../index/rule_files.zig");
 const merging = @import("../commit/merging.zig");
 const stash = @import("../commit/stash.zig");
 const sequencer = @import("../commit/sequencer.zig");
@@ -817,10 +818,12 @@ fn upstreamHas(r: *Run, w: *Walker, left: []const Oid, right: []const Oid) Error
     if (r.options.reapply_cherry_picks or left.len == 0 or right.len == 0) return same;
     // A file the attributes call drivers is one by its names alone, as
     // git's patch ids take it.
+    var index = try r.repo.openIndex(r.io);
+    defer index.deinit();
     var attrs = try r.repo.loadAttrs(r.io);
     defer attrs.deinit();
     defer attrs.leave();
-    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = r.repo.configuration() };
+    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .behind = rule_files.behind(&index, r.repo.objectDatabase()), .config = r.repo.configuration() };
     var ids: patch_id.Ids = .init(r.arena, drivers);
     for (left) |oid| {
         if (try changeOf(w, oid)) |change| try ids.add(r.gpa, r.io, r.repo.objectDatabase(), change);
@@ -2092,10 +2095,12 @@ fn writePatch(r: *Run, commit_oid: Oid) Error!void {
     // is empty.
     if (parents.len > 1) return r.state("patch", "");
     const parent_tree: ?Oid = if (parents.len != 0) try r.repo.commitTree(r.io, parents[0]) else null;
+    var index = try r.repo.openIndex(r.io);
+    defer index.deinit();
     var attrs = try r.repo.loadAttrs(r.io);
     defer attrs.deinit();
     defer attrs.leave();
-    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = r.repo.configuration() };
+    const drivers: driver.Drivers = .{ .attrs = &attrs, .work_dir = if (r.repo.workDirectory()) |work_tree| .of(work_tree) else null, .behind = rule_files.behind(&index, r.repo.objectDatabase()), .config = r.repo.configuration() };
     var changes = try diff.tree(r.gpa, r.io, r.repo.objectDatabase(), .{ .old = parent_tree, .new = commit.tree }, .{ .renames = .{ .drivers = drivers } });
     defer changes.deinit();
     var out: std.Io.Writer.Allocating = .init(r.arena);

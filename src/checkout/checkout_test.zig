@@ -728,7 +728,7 @@ test "status agrees with git on every path" {
     try h.repo.exec(io, &.{ "add", ".gitignore" });
 
     try h.reload(gpa, io);
-    try ignore.addDirectory(&h.rules, io, h.repo.dir, "");
+    try ignore.addDirectory(&h.rules, io, .{ .wt = .of(h.repo.dir), .behind = null }, "");
     const head_tree_text = try h.repo.line(io, &.{ "rev-parse", "HEAD^{tree}" });
     defer gpa.free(head_tree_text);
 
@@ -779,9 +779,9 @@ test "list is the index's paths plus the untracked ones" {
     try h.repo.writeFile(io, "x.log", "d\n");
 
     try h.reload(gpa, io);
-    try ignore.addDirectory(&h.rules, io, h.repo.dir, "");
+    try ignore.addDirectory(&h.rules, io, .{ .wt = .of(h.repo.dir), .behind = null }, "");
 
-    var listing = try worktree.list(gpa, io, h.repo.dir, &h.index, h.worktreeRules());
+    var listing = try worktree.list(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, h.worktreeRules());
     defer listing.deinit();
 
     const expected = try h.repo.run(io, &.{ "ls-files", "--cached", "--others", "--exclude-standard" });
@@ -864,7 +864,7 @@ test "a conflicted path is neither staged as deleted nor untracked, to status an
     defer gpa.free(theirs);
     try std.testing.expectEqualStrings(theirs, ours.items);
 
-    var listing = try worktree.list(gpa, io, h.repo.dir, &h.index, h.worktreeRules());
+    var listing = try worktree.list(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, h.worktreeRules());
     defer listing.deinit();
     const tracked = try joined(gpa, listing.tracked());
     defer gpa.free(tracked);
@@ -1752,7 +1752,7 @@ test "an untracked file in an ignored directory the index has files in is ignore
     defer gpa.free(porcelain);
     try std.testing.expectEqualStrings("", porcelain);
     try expect.equal(@as(usize, 0), result.entries.len);
-    var listing = try worktree.list(gpa, io, h.repo.dir, &h.index, h.worktreeRules());
+    var listing = try worktree.list(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, h.worktreeRules());
     defer listing.deinit();
     try expect.equal(@as(usize, 0), listing.untracked().len);
     const out = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
@@ -2751,7 +2751,7 @@ test "a working tree is read as deep as core.maxTreeDepth lets a tree be, and no
     const rules: worktree.Rules = .folder(null, null, .{ .without = &.{} });
     const inputs: worktree.Inputs = .{ .index = &index, .db = repo.objectDatabase() };
     {
-        var listed = try worktree.list(gpa, io, git.dir, &index, rules);
+        var listed = try worktree.list(gpa, io, git.dir, inputs, rules);
         defer listed.deinit();
         try expect.equal(1, listed.paths.len);
         try std.testing.expectEqualStrings(path, listed.paths[0]);
@@ -2792,7 +2792,7 @@ test "status and listing refuse a directory they could not read" {
     defer faults.deinit();
     const refused = faults.io();
     try expect.failure(error.AccessDenied, worktree.status(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .{ .rules = .folder(null, null, .{ .without = &.{} }), .head_tree = null, .programs = null }));
-    try expect.failure(error.AccessDenied, worktree.list(gpa, refused, folder.dir, &staged, .folder(null, null, .{ .without = &.{} })));
+    try expect.failure(error.AccessDenied, worktree.list(gpa, refused, folder.dir, .{ .index = &staged, .db = &db }, .folder(null, null, .{ .without = &.{} })));
 }
 
 test "checkout writes files with git's modes, trimmed by the umask as git's are" {
@@ -3152,7 +3152,7 @@ fn expectCheckAttr(gpa: std.mem.Allocator, io: Io, h: *Harness, path: []const u8
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    try h.attrs.enter(io, h.repo.dir, path);
+    try h.attrs.enter(io, .{ .wt = .of(h.repo.dir), .behind = null }, path);
     const found = try h.attrs.lookup(a, path, .file);
     var ours: std.ArrayList([]const u8) = .empty;
     for (found.items) |item| {
@@ -3454,7 +3454,7 @@ test "attr.tree reads the attributes from a tree in place of the working tree's,
         var ours: std.ArrayList(u8) = .empty;
         defer ours.deinit(gpa);
         for (paths) |path| {
-            try attrs.enter(io, git.dir, path);
+            try attrs.enter(io, .{ .wt = .of(git.dir), .behind = null }, path);
             const found = try attrs.lookup(arena.allocator(), path, .file);
             for ([_][]const u8{ "text", "eol", "diff", "foo", "binary" }) |name| {
                 const shown: []const u8 = if (found.get(name)) |state| switch (state) {
@@ -3545,7 +3545,7 @@ test "an add and a status read the .gitattributes there are now, not those a loo
     defer state.deinit(io);
 
     // As a diff's driver looks a path up, and leaves its directories in.
-    try state.attributes.enter(io, git.dir, "sub/g.x");
+    try state.attributes.enter(io, .{ .wt = .of(git.dir), .behind = null }, "sub/g.x");
     try git.writeFile(io, ".gitattributes", "* text=auto\n");
     try git.writeFile(io, "sub/.gitattributes", "");
     try git.writeFile(io, "f", "one\r\ntwo\r\n");

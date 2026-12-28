@@ -178,6 +178,7 @@ pub const Store = struct {
         const outcome = try worktree.addAll(store.gpa, io, wt, .{ .index = &staged, .db = &store.db }, .{
             .rules = rules,
             .new_blobs = .auto,
+            .indexed_db = source_db,
             .programs = options.programs,
             .filter_report = options.filter_report,
             .refusal = options.refusal,

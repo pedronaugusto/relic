@@ -204,6 +204,10 @@ pub const Drivers = struct {
     /// a path, which its owner keeps open; `null` reads only what `attrs`
     /// holds.
     work_dir: ?aegis.own.Unowned(Io.Dir) = null,
+    /// The index behind that tree, where git's command has read it
+    /// (`attributes.Behind`): a diff of the working tree or the index, and
+    /// blame. `git diff` of two commits, `log` and `show` read none.
+    behind: ?attributes.Behind = null,
     /// Where `diff.<driver>.*` is read.
     config: ?*const config_mod.Config = null,
 
@@ -216,7 +220,7 @@ pub const Drivers = struct {
         const s = side orelse return .{ .named = "default" };
         if (s.mode != .file and s.mode != .exec) return .{ .named = "default" };
         const attrs = d.attrs orelse return Driver.of(d.config, null);
-        if (d.work_dir) |wt| try attrs.enter(io, wt.get(), s.path);
+        if (d.work_dir) |wt| try attrs.enter(io, .{ .wt = wt, .behind = d.behind }, s.path);
         return Driver.of(d.config, (try attrs.lookup(a, s.path, .file)).get("diff"));
     }
 
@@ -226,7 +230,7 @@ pub const Drivers = struct {
     /// `default`.
     pub fn ofPath(d: Drivers, a: Allocator, io: Io, path: []const u8) attributes.Error!?Driver {
         const attrs = d.attrs orelse return null;
-        if (d.work_dir) |wt| try attrs.enter(io, wt.get(), path);
+        if (d.work_dir) |wt| try attrs.enter(io, .{ .wt = wt, .behind = d.behind }, path);
         const state = (try attrs.lookup(a, path, .file)).get("diff") orelse return null;
         return switch (state) {
             .set => .text,

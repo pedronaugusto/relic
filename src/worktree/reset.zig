@@ -178,7 +178,7 @@ pub fn toTree(
     for (plan.rewrite.items) |path| {
         const want = plan.wanted.get(path).?;
         try makeWay(io, wt, path, want.mode, options.mode);
-        try write_attrs.enter(io, wt, path);
+        try write_attrs.enter(io, rules.from(wt), path);
         const written = try worktree.writeEntry(gpa, io, wt, .{ .db = db, .conv = &conv, .path = path, .mode = want.mode, .oid = want.oid, .rules = rules });
         try stats.put(arena, path, written.stat);
     }

@@ -845,7 +845,7 @@ fn writeChanged(w: Writer, writes: Writes, stats: *std.StringHashMapUnmanaged(fs
                 }
             }
         }
-        try w.attrs.enter(w.io, wt, path);
+        try w.attrs.enter(w.io, w.rules.from(wt), path);
         const written = try worktree.writeEntry(w.gpa, w.io, wt, .{ .db = w.db, .conv = w.conv, .path = path, .mode = want.mode, .oid = want.oid, .rules = w.rules });
         try stats.put(w.arena, path, written.stat);
         written_count += 1;

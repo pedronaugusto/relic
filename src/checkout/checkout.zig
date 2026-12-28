@@ -39,6 +39,7 @@ const fs = @import("../fs/fs.zig");
 const input = @import("input.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const FoldedNames = @import("../index/folded_names.zig").FoldedNames;
+const rule_files = @import("../index/rule_files.zig");
 const pack_mod = @import("../odb/pack.zig");
 const gitlink = @import("../discover.zig").gitlink;
 const native = @import("native.zig");
@@ -155,6 +156,12 @@ pub const Rules = struct {
     /// `core.ignoreStat`: an entry an add or a write takes the stat of is
     /// marked `assume_valid`, which nothing compares against the disk.
     ignore_stat: bool,
+    /// The index whose `.gitattributes` and `.gitignore` stand in for those
+    /// the working tree has not. What is given an index beside these rules
+    /// takes that one, whatever this says; this is for `writeEntry` and
+    /// `writeBytes`, which are given none. `over` sets it; with `null` only
+    /// the working tree's own are read.
+    behind: ?attributes.Behind,
     /// `--recurse-submodules` and `submodule.recurse`: what moves the
     /// submodules whose gitlinks are written or removed. Without one a
     /// gitlink is written as an empty directory.
@@ -179,7 +186,20 @@ pub const Rules = struct {
             .symlinks = builtin.target.os.tag != .windows,
             .hide_dot_files = .dot_git_only,
             .ignore_stat = false,
+            .behind = null,
         };
+    }
+
+    /// Where the files these rules are kept in are read.
+    pub fn from(r: Rules, wt: Io.Dir) attributes.From {
+        return .{ .wt = .of(wt), .behind = r.behind };
+    }
+
+    /// These rules, with `index` behind the working tree.
+    pub fn over(r: Rules, index: *const Index, db: *Odb) Rules {
+        var out = r;
+        out.behind = rule_files.behind(index, db);
+        return out;
     }
 
     /// Put the stat an add or a write found into `entry`: git's
@@ -305,6 +325,10 @@ pub const AddOptions = struct {
     /// ignored file or an empty directory given by its name is something,
     /// though it is not staged.
     paths: ?*const pathspec.Pathspec = null,
+    /// Where the objects the index names are, for the `.gitattributes` and
+    /// `.gitignore` read from it, where that is not the database new ones go
+    /// to.
+    indexed_db: ?*Odb = null,
     /// The permission to run the filter programs `rules.filters` names.
     programs: ?program.Programs,
     /// Where filters passed over are reported.
@@ -517,6 +541,7 @@ fn addFrom(
         .streamed = &streamed,
         .scope = scope,
     };
+    walker.options.rules.behind = rule_files.behind(index, options.indexed_db orelse db).changedBy(&walker.changes);
     if (scope.single()) |path| try walker.walkTo(path) else try walker.walk("", 0);
     try walker.takeSpelledOtherwise();
     if (scope == .named) if (options.paths) |paths| {
@@ -753,6 +778,8 @@ const Walker = struct {
     /// New blobs this pass has written loose, for `NewBlobs.auto`.
     loose_new: u32 = 0,
     scope: AddScope,
+    /// The entries whose removal this pass stages.
+    changes: attributes.Behind.Changes = .{ .find = takenOut },
 
     /// The walk from `top`, a directory or one file: what a walk of the
     /// whole tree does on reaching it, under the rules of every directory on
@@ -765,8 +792,8 @@ const Walker = struct {
         var at: usize = 0;
         while (true) : (depth += 1) {
             const dir_path = top[0..at -| 1];
-            if (w.options.rules.ignore) |rules| try ignore.addDirectory(rules, w.io, w.wt.get(), dir_path);
-            if (w.options.rules.attrs) |attrs| try attrs.addDirectory(w.io, w.wt.get(), dir_path, depth);
+            if (w.options.rules.ignore) |rules| try ignore.addDirectory(rules, w.io, w.options.rules.from(w.wt.get()), dir_path);
+            if (w.options.rules.attrs) |attrs| try attrs.addDirectory(w.io, w.options.rules.from(w.wt.get()), dir_path, depth);
             const slash = std.mem.findScalarPos(u8, top, at, '/');
             const path = if (slash) |s| top[0..s] else top;
             const found = (try fs.statAt(w.io, w.wt.get(), path)) orelse return;
@@ -819,7 +846,7 @@ const Walker = struct {
             switch (found.kind) {
                 .directory => if (entry.mode == .gitlink) try w.enterDirectory(entry.path, 0, found),
                 .sym_link, .file => {
-                    if (rules.attrs) |attrs| try attrs.enter(w.io, w.wt.get(), entry.path);
+                    if (rules.attrs) |attrs| try attrs.enter(w.io, rules.from(w.wt.get()), entry.path);
                     try w.stageFile(entry.path, found);
                 },
                 else => {},
@@ -841,9 +868,9 @@ const Walker = struct {
         const dir = opened.borrow().*;
 
         const ignore_mark = if (w.options.rules.ignore) |rules| rules.mark() else null;
-        if (w.options.rules.ignore) |rules| try rules.addDirectory(w.io, dir, dir_path);
+        if (w.options.rules.ignore) |rules| try ignore.addOpened(rules, w.io, dir, dir_path, w.options.rules.behind);
         defer if (ignore_mark) |at| w.options.rules.ignore.?.popTo(at);
-        if (w.options.rules.attrs) |attrs| try attrs.addDirectory(w.io, w.wt.get(), dir_path, depth);
+        if (w.options.rules.attrs) |attrs| try attrs.addDirectory(w.io, w.options.rules.from(w.wt.get()), dir_path, depth);
         defer if (w.options.rules.attrs) |attrs| attrs.popTo(depth + 1);
 
         // The entries are collected first so the directory handle is not held
@@ -985,6 +1012,22 @@ const Walker = struct {
     fn markSeen(w: *Walker, path: []const u8) Error!void {
         const owned = try w.arena.allocator().dupe(u8, path);
         try w.seen.put(w.gpa, owned, {});
+    }
+
+    /// A `.gitattributes` or `.gitignore` this pass takes out of the index,
+    /// or makes a link in it, says nothing of what is added with it, as git
+    /// has it out of the index by then.
+    fn takenOut(node: *const attributes.Behind.Changes, io: Io, path: []const u8) attributes.Error!?attributes.Behind.Change {
+        const w: *const Walker = @alignCast(@fieldParentPtr("changes", node)); // takenOut is installed only on a Walker's node
+        const entry: *const index_mod.Entry = w.index.find(path) orelse unmergedEntry(w.index, path) orelse return null;
+        if (unwatched(entry.*) or !w.scope.names(path, false)) return null;
+        const found = fs.statAt(io, w.wt.get(), path) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            // There, and closed to this process: it stays as it is.
+            else => return null,
+        };
+        if (found) |there| if (there.kind != .directory) return if (there.kind == .sym_link) .gone else null;
+        return if (w.options.stage_deletions) .gone else null;
     }
 
     /// The paths of the entries, at any stage, whose file the walk was to
@@ -1848,6 +1891,7 @@ fn recordUnstaged(
         .monitored = index.fsmonitor_token != null and index.fsmonitor_refreshed,
         .folded = .init(gpa, index, options.rules.ignore_case),
     };
+    scan.options.rules = options.rules.over(index, db);
     defer scan.folded.deinit();
     defer scan.seen.deinit(gpa);
     if (scan.monitored and options.untracked == .no) {
@@ -2045,9 +2089,9 @@ const StatusScan = struct {
         const dir = opened.borrow().*;
 
         const ignore_mark = if (s.options.rules.ignore) |rules| rules.mark() else null;
-        if (s.options.rules.ignore) |rules| try rules.addDirectory(s.io, dir, dir_path);
+        if (s.options.rules.ignore) |rules| try ignore.addOpened(rules, s.io, dir, dir_path, s.options.rules.behind);
         defer if (ignore_mark) |at| s.options.rules.ignore.?.popTo(at);
-        if (s.options.rules.attrs) |attrs| try attrs.addDirectory(s.io, s.wt.get(), dir_path, depth);
+        if (s.options.rules.attrs) |attrs| try attrs.addDirectory(s.io, s.options.rules.from(s.wt.get()), dir_path, depth);
         defer if (s.options.rules.attrs) |attrs| attrs.popTo(depth + 1);
 
         var scan = try dir_scan.Scan.init(s.gpa, s.io, dir, .{ .precompose = s.options.rules.precompose_unicode });
@@ -2173,7 +2217,7 @@ const StatusScan = struct {
             }
             try s.seen.put(s.gpa, entry.path, {});
             if (s.monitored and entry.fsmonitor_valid) continue;
-            if (s.options.rules.attrs) |attrs| try attrs.enter(s.io, s.wt.get(), entry.path);
+            if (s.options.rules.attrs) |attrs| try attrs.enter(s.io, s.options.rules.from(s.wt.get()), entry.path);
             try s.settle(entry, try readable(path, s.options.rules.protect), found);
         }
     }
@@ -2247,7 +2291,7 @@ const StatusScan = struct {
     fn classify(s: *StatusScan, path: []const u8, depth: u32, ignored: *std.ArrayList([]const u8)) Error!bool {
         if (depth > s.db.maxTreeDepth()) return error.TreeTooDeep;
         const ignore_mark = if (s.options.rules.ignore) |rules| rules.mark() else null;
-        if (s.options.rules.ignore) |rules| try ignore.addDirectory(rules, s.io, s.wt.get(), path);
+        if (s.options.rules.ignore) |rules| try ignore.addDirectory(rules, s.io, s.options.rules.from(s.wt.get()), path);
         defer if (ignore_mark) |at| s.options.rules.ignore.?.popTo(at);
 
         var names = try s.readNames(path);
@@ -3008,7 +3052,7 @@ fn verifyForced(
     defer arena_instance.deinit();
     // the caller's rules go back to the caller as they were
     const ignore_mark = if (options.rules.ignore) |rules| rules.mark() else null;
-    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, wt) else null;
+    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, .{ .wt = .of(wt), .behind = if (inputs.db) |db| rule_files.behind(inputs.index, db) else options.rules.behind }) else null;
     defer if (ignores) |*checker| {
         options.rules.ignore.?.* = checker.toStack();
         options.rules.ignore.?.popTo(ignore_mark.?);
@@ -3787,7 +3831,7 @@ pub fn addResolved(
         for (unmerged.items) |path| {
             const found = (try fs.statAt(io, wt, path)) orelse continue;
             if (found.kind != .file) continue;
-            if (try hasConflictMarkers(arena, io, wt, path, try markerSize(arena, io, wt, options.rules, path))) try unresolved.append(arena, path);
+            if (try hasConflictMarkers(arena, io, wt, path, try markerSize(arena, io, wt, options.rules.over(inputs.index, inputs.db), path))) try unresolved.append(arena, path);
         }
     }
     if (unresolved.items.len != 0) return .{ .staged = &.{}, .unresolved = unresolved.items, .arena = arena_state };
@@ -3809,7 +3853,7 @@ fn isUnder(path: []const u8, top: []const u8) bool {
 /// scan.
 fn markerSize(arena: Allocator, io: Io, wt: Io.Dir, rules: Rules, path: []const u8) Self.Error!u32 {
     const attrs = rules.attrs orelse return 7;
-    try attrs.enter(io, wt, path);
+    try attrs.enter(io, rules.from(wt), path);
     return (try attrs.lookup(arena, path, .file)).conflictMarkerSize();
 }
 
@@ -3938,6 +3982,17 @@ pub fn writePaths(
     return writePathsWhere(gpa, io, wt, inputs, options, null);
 }
 
+/// The `.gitattributes` among the writes the index follows.
+const StagedWrites = struct {
+    now: std.StringHashMapUnmanaged(attributes.Behind.Change) = .empty,
+    node: attributes.Behind.Changes = .{ .find = find },
+
+    fn find(node: *const attributes.Behind.Changes, _: Io, path: []const u8) attributes.Error!?attributes.Behind.Change {
+        const s: *const StagedWrites = @alignCast(@fieldParentPtr("node", node)); // find is installed only on a StagedWrites' node
+        return s.now.get(path);
+    }
+};
+
 /// What became of one write that goes only where nothing stands.
 const Landed = union(enum) {
     /// Something stood at the path when its turn came, and was left alone.
@@ -3994,6 +4049,16 @@ fn writePathsWhere(
     var changes: IndexChanges = .{ .gpa = gpa, .index = index, .rules = options.rules };
     defer changes.deinit();
 
+    // A path's own index is what git reads by then: the writes' entries are
+    // in it before the first file is written.
+    var staged: StagedWrites = .{};
+    defer staged.now.deinit(gpa);
+    for (writes) |w| if (w.index and std.mem.eql(u8, std.Io.Dir.path.basenamePosix(w.path), ".gitattributes")) {
+        try staged.now.put(gpa, w.path, if (w.blob) |b| .{ .blob = b.oid } else .gone);
+    };
+    var writes_options = options;
+    writes_options.rules.behind = rule_files.behind(index, db).changedBy(&staged.node);
+
     const writing: PathsWrite = .{
         .gpa = gpa,
         .io = io,
@@ -4002,7 +4067,7 @@ fn writePathsWhere(
         .db = db,
         .conv = &conv,
         .force = inputs.force,
-        .options = options,
+        .options = writes_options,
         .outcome = &outcome,
         .landed = landed,
     };
@@ -4037,7 +4102,7 @@ fn findReplaced(gpa: Allocator, io: Io, wt: Io.Dir, inputs: PathInputs, options:
     for (inputs.writes) |w| try updates.put(arena, w.path, if (w.blob) |b| .{ .mode = b.mode, .oid = b.oid } else null);
     // the caller's rules go back to the caller as they were
     const ignore_mark = if (options.rules.ignore) |rules| rules.mark() else null;
-    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, wt) else null;
+    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, .{ .wt = .of(wt), .behind = rule_files.behind(inputs.index, inputs.db) }) else null;
     defer if (ignores) |*checker| {
         options.rules.ignore.?.* = checker.toStack();
         options.rules.ignore.?.popTo(ignore_mark.?);
@@ -4217,7 +4282,7 @@ fn writePathFile(
     const a = scratch.allocator();
     const executable = want.mode == .exec;
     const applied: ?attributes.Attributes = if (rules.attrs) |attrs| blk: {
-        try attrs.enter(io, wt, path);
+        try attrs.enter(io, rules.from(wt), path);
         break :blk try attrs.lookup(a, path, .file);
     } else null;
     var blob = try FileBlob.open(gpa, io, db, conv, path, want.oid, applied);
@@ -4285,7 +4350,7 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
             defer scratch.deinit();
             const a = scratch.allocator();
             const applied: attributes.Attributes = if (rules.attrs) |attrs| blk: {
-                try attrs.enter(io, wt, path);
+                try attrs.enter(io, rules.from(wt), path);
                 break :blk try attrs.lookup(a, path, .file);
             } else .{ .items = &.{} };
             const executable = mode == .exec;
@@ -4364,7 +4429,7 @@ pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions
             defer scratch.deinit();
             const a = scratch.allocator();
             const applied: attributes.Attributes = if (rules.attrs) |attrs| blk: {
-                try attrs.enter(io, wt, path);
+                try attrs.enter(io, rules.from(wt), path);
                 break :blk try attrs.lookup(a, path, .file);
             } else .{ .items = &.{} };
             const smudged = try conv.toWorktree(a, .{ .path = path, .blob = bytes, .applied = applied }, .{});
@@ -4717,7 +4782,7 @@ pub fn verifyUpdates(
     // `.gitignore` files read along the way, which the update may change;
     // one that cannot be read counts as absent
     const ignore_mark = if (options.rules.ignore) |rules| rules.mark() else null;
-    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, wt) else null;
+    var ignores: ?ignore.Checker = if (options.rules.ignore) |rules| .init(rules.*, .{ .wt = .of(wt), .behind = if (inputs.db) |db| rule_files.behind(inputs.index, db) else options.rules.behind }) else null;
     defer if (ignores) |*checker| {
         options.rules.ignore.?.* = checker.toStack();
         options.rules.ignore.?.popTo(ignore_mark.?);
@@ -4982,10 +5047,11 @@ fn foundDiffers(
     path: safe_path.Checked,
     found: fs.Entry,
     inputs: CompareInputs,
-    rules: Rules,
+    given: Rules,
 ) Error!bool {
     const index = inputs.index;
     const entry = inputs.entry;
+    const rules = if (inputs.db) |db| given.over(index, db) else given;
     if (found.kind == .directory) return true;
     if (modeOnDisk(found, entry.mode, rules) != entry.mode) return true;
     if (!index.isRacy(entry) and entry.matchesStat(found.stat, rules.statCompare())) {
@@ -5028,7 +5094,7 @@ fn foundDiffers(
     // alone does not read. What this enters, it leaves; a caller already
     // going path by path keeps what it entered.
     const entered = attrs.entered_any;
-    try attrs.enter(io, wt, entry.path);
+    try attrs.enter(io, rules.from(wt), entry.path);
     defer if (!entered) attrs.leave();
     const applied = try attrs.lookup(a, entry.path, .file);
     if (try namedInPieces(found, .{ .session = &conv, .path = entry.path, .applied = applied })) return !try namedAs(io, wt, path, entry);
@@ -5263,6 +5329,7 @@ pub fn applySparse(
     if (index.sparse) try sparse_index.expand(gpa, io, index, inputs.db, inputs.patterns);
 
     var update: SparseUpdate = .{ .gpa = gpa, .arena = arena.allocator(), .io = io, .wt = .of(wt), .index = index, .db = inputs.db, .options = options };
+    update.options.rules = options.rules.over(index, inputs.db);
     try update.choose(inputs.patterns, null);
     try update.keepChanged();
     if (update.returning.items.len != 0) try update.bringBack();
@@ -5310,6 +5377,7 @@ pub fn followPatterns(
     try sparse_index.expand(gpa, io, index, inputs.db, null);
 
     var update: SparseUpdate = .{ .gpa = gpa, .arena = arena, .io = io, .wt = .of(wt), .index = index, .db = inputs.db, .options = options, .moved = true };
+    update.options.rules = options.rules.over(index, inputs.db);
     try update.choose(inputs.patterns, inputs.except);
     try update.keepDiffering();
     if (update.returning.items.len != 0) try update.bringBack();
@@ -5460,7 +5528,7 @@ const SparseUpdate = struct {
         }
         if (found.kind != .file) return true;
         const applied: ?attributes.Attributes = if (rules.attrs) |attrs| blk: {
-            try attrs.enter(io, wt, entry.path);
+            try attrs.enter(io, rules.from(wt), entry.path);
             break :blk try attrs.lookup(a, entry.path, .file);
         } else null;
         const conversion: ?Conversion = if (applied) |each| .{ .session = conv, .path = entry.path, .applied = each } else null;
@@ -5554,7 +5622,7 @@ const SparseUpdate = struct {
         for (entries.items) |entry| {
             if (entry.mode == .file or entry.mode == .exec) {
                 _ = scratch.reset(.retain_capacity);
-                try attrs.enter(u.io, u.wt.get(), entry.path);
+                try attrs.enter(u.io, u.options.rules.from(u.wt.get()), entry.path);
                 conv.verifyToWorktree(entry.path, try attrs.lookup(scratch.allocator(), entry.path, .file)) catch |err| {
                     if (!u.moved or err == error.OutOfMemory or err == error.Canceled) return err;
                     try u.despite.append(u.arena, entry.path);
@@ -5671,9 +5739,10 @@ pub fn list(
     gpa: Allocator,
     io: Io,
     wt: Io.Dir,
-    index: *Index,
+    inputs: Inputs,
     rules: Rules,
 ) Self.Error!Listing {
+    const index = inputs.index;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -5693,7 +5762,7 @@ pub fn list(
         .wt = .of(wt),
         .index = index,
         .folded = .init(gpa, index, rules.ignore_case),
-        .rules = rules,
+        .rules = rules.over(index, inputs.db),
         .out = &paths,
     };
     defer scan.folded.deinit();
@@ -5728,7 +5797,7 @@ const ListScan = struct {
         const dir = opened.borrow().*;
 
         const ignore_mark = if (s.rules.ignore) |rules| rules.mark() else null;
-        if (s.rules.ignore) |rules| try rules.addDirectory(s.io, dir, dir_path);
+        if (s.rules.ignore) |rules| try ignore.addOpened(rules, s.io, dir, dir_path, s.rules.behind);
         defer if (ignore_mark) |at| s.rules.ignore.?.popTo(at);
 
         var scan = try dir_scan.Scan.init(s.gpa, s.io, dir, .{ .precompose = s.rules.precompose_unicode });

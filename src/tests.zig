@@ -221,6 +221,7 @@ test {
         _ = @import("testing/interrupted.zig");
         _ = @import("testing/out_of_memory.zig");
         _ = @import("testing/damaged.zig");
+        _ = @import("testing/behind_files.zig");
         _ = @import("testing/compare.zig");
         _ = @import("testing/compare/state.zig");
         _ = @import("testing/compare/kept.zig");

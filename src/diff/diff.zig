@@ -1299,12 +1299,16 @@ pub const WhitespaceRule = struct {
     /// a path, which its owner keeps open; `null` reads only what `attrs`
     /// holds.
     work_dir: ?aegis.own.Unowned(Io.Dir) = null,
+    /// The index behind that tree, for a diff that reads it: of the working
+    /// tree or of the index (`attributes.Behind`). git's diff of two commits
+    /// reads none.
+    behind: ?attributes.Behind = null,
     configured: u32 = whitespace.default_rule,
 
     /// The rule for `path`. `a` holds the lookup.
     pub fn of(rule: WhitespaceRule, a: Allocator, io: Io, path: []const u8) (attributes.Error || error{ConflictingWhitespaceRules})!u32 {
         const attrs = rule.attrs orelse return rule.configured;
-        if (rule.work_dir) |wt| try attrs.enter(io, wt.get(), path);
+        if (rule.work_dir) |wt| try attrs.enter(io, .{ .wt = wt, .behind = rule.behind }, path);
         const attribute: whitespace.Attribute = if ((try attrs.lookup(a, path, .file)).get("whitespace")) |state| switch (state) {
             .set => .set,
             .unset => .unset,

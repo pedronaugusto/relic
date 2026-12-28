@@ -33,9 +33,11 @@ const Io = std.Io;
 const repo_mod = @import("repo/repo.zig");
 const index_mod = @import("index/index.zig");
 const ignore = @import("patterns.zig").ignore;
+const attributes = @import("patterns.zig").attributes;
 const pathspec_mod = @import("patterns.zig").pathspec;
 const sparse_index = @import("index/sparse_index.zig");
 const FoldedNames = @import("index/folded_names.zig").FoldedNames;
+const rule_files = @import("index/rule_files.zig");
 const gitlink = @import("discover.zig").gitlink;
 const dir_scan = @import("checkout/dir_scan.zig");
 const c_quote = @import("text.zig").c_quote;
@@ -176,6 +178,7 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
         .io = io,
         .wt = .of(wt),
         .index = &index,
+        .behind = rule_files.behind(&index, repo.objectDatabase()),
         .folded = &folded,
         .rules = &rules,
         .standard = standard,
@@ -255,6 +258,8 @@ const Walk = struct {
     /// The working tree, the caller's.
     wt: aegis.own.Unowned(Io.Dir),
     index: *Index,
+    /// The index, where a `.gitignore` left out of the working tree is read.
+    behind: attributes.Behind,
     /// The index's names under `core.ignoreCase`.
     folded: *FoldedNames,
     /// The ignore files and `-e`'s patterns, ranked as git ranks them.
@@ -290,7 +295,7 @@ const Walk = struct {
         // Inside an excluded directory everything is excluded, and its own
         // ignore file is not read: git's `prep_exclude`.
         const ignore_mark = w.rules.mark();
-        if (w.standard and !excluded) try w.rules.addDirectory(w.io, dir, base);
+        if (w.standard and !excluded) try ignore.addOpened(w.rules, w.io, dir, base, w.behind);
         defer w.rules.popTo(ignore_mark);
 
         var names: std.ArrayList(Named) = .empty;

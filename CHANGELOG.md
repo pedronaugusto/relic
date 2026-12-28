@@ -13,9 +13,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `index.WriteOptions.Racy.changed` may return `error.OutOfMemory`. Migration: none where you set it; add the name to a switch without an `else` where you call it.
 - `repo.rev_parse.Error` gains `MalformedPackedRefs` and `ReplaceRefsUnreadable`: with a damaged `packed-refs`, a name no longer reads as one that names nothing. Migration: add the names to a switch without an `else`.
   - `rev_walk.last_modified.Error` and `rev_walk.path_walk.Error` gain `MalformedPackedRefs` with it.
+- `worktree.attributes.Attrs.enter`, `worktree.attributes.Attrs.addDirectory` and `worktree.ignore.addDirectory` take a `worktree.attributes.From`, the working tree and the index behind it. Migration: `.{ .wt = .of(dir), .behind = relic.index.behind(&index, db) }`, or `.behind = null` where no index is read.
+- `worktree.engine.Rules` gains `behind`, which has no default: the index whose `.gitattributes` and `.gitignore` `writeEntry` and `writeBytes` go by where the working tree has none. Migration: `rules.over(&index, db)`, or `.behind = null` in rules built by hand.
+  - `worktree.attributes.Error`, `worktree.ignore.FileError` and `worktree.ignore.Error` gain `worktree.attributes.CopyError`, for a damaged copy in the index. Migration: add an `else` or the names to a switch over them.
+  - So do the errors of what reads attributes: `worktree.attributes.Skipped.Reason` and `worktree.attributes.Skipped.reason`, `diff.WhitespaceRule.of`, `diff.driver.Drivers.of`, `diff.driver.Drivers.ofPath`, `diff.driver.Drivers.algorithm`, `diff.driver.Drivers.isBinary`, `diff.numstat`, `diff.NumstatError`, `diff.stat.files` and `diff.stat.Error`. Migration: the same.
+- `worktree.ignore.Checker` is relic's own and is made with a `worktree.attributes.From`. Migration: as for `addDirectory`.
+- `worktree.list`, which is `worktree.engine.list`, takes a `worktree.Inputs`. Migration: `.{ .index = &index, .db = db }` for `&index`.
 
 ### Added
 
+- `diff.driver.Drivers.behind` and `diff.WhitespaceRule.behind` give a diff of the working tree or the index the `.gitattributes` the index has.
 - `commit.merging.Options.not_put_back`, and `submodule.MergeOptions.not_put_back` for a merge inside a submodule, lists the files a stopped merge could not put back, a `merge.three_way.NotPutBack`.
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
 
@@ -26,6 +33,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A `.gitattributes` that is gone from the working tree, or cannot be opened, is read from the index, as git reads it by default, and so is a `.gitignore` that `skip-worktree` leaves out. An add, a stash or a checkout of paths stored or wrote other bytes than git, and status, a clean and `worktree.list` named other files.
 - A merge stopped before it is in the index puts back the files it had changed, as git's does; they were left as the merge wrote them.
 - A merge canceled right after its commit is made is no longer in progress: concluding it committed it a second time.
 - `commit.notes.mergeAbort` and `commit.notes.mergeCommit` canceled as they remove the merge's files remove all of them; what was left refused the next notes merge.

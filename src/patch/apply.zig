@@ -738,6 +738,10 @@ fn useIndex(st: *State) Error!void {
     }
     const index = st.index.?;
     try sparse_index.expand(index.gpa, st.io, index, st.repo.objectDatabase(), null);
+    // What was read before, for the whitespace rules, was read with no index,
+    // as git has none yet while it parses the patch.
+    if (st.rules.attrs) |attrs| attrs.leave();
+    st.rules = st.rules.over(index, st.repo.objectDatabase());
 }
 
 /// Check every patch against what it applies to. Whether any failed;
@@ -1567,7 +1571,7 @@ fn readOldData(st: *State, raw_path: []const u8, found: fs.Entry, crlf_in_old: b
             var scratch: std.heap.ArenaAllocator = .init(st.gpa);
             defer scratch.deinit();
             const attrs = st.rules.attrs.?;
-            try attrs.enter(st.io, wt, path);
+            try attrs.enter(st.io, st.rules.from(wt), path);
             const applied = try attrs.lookup(scratch.allocator(), path, .file);
             const converted = try st.conv.toGit(scratch.allocator(), .{ .path = path, .bytes = bytes, .applied = applied }, .{ .storing = .hash_only, .keep_crlf = crlf_in_old });
             try out.appendSlice(st.gpa, converted.bytes);
@@ -1635,7 +1639,7 @@ fn threeWayMerge(st: *State, img: *Image, path: []const u8, base: Oid, ours: Oid
     }
     var applied: ?attributes.Attributes = null;
     if (st.rules.attrs) |attrs| if (st.workTree()) |wt| {
-        try attrs.enter(st.io, wt, path);
+        try attrs.enter(st.io, st.rules.from(wt), path);
         applied = try attrs.lookup(st.a, path, .file);
     };
     const drivers: blob_merge.Drivers = try .read(st.a, st.repo.configuration());
@@ -2317,7 +2321,7 @@ fn verifyConversions(st: *State, list: []const *Entry) Error!void {
             else => {},
         }
         const path = p.new_name.?;
-        try attrs.enter(st.io, st.workTree().?, path);
+        try attrs.enter(st.io, st.rules.from(st.workTree().?), path);
         try st.conv.verifyToWorktree(path, try attrs.lookup(st.a, path, .file));
     }
 }

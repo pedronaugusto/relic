@@ -194,7 +194,7 @@ test "list names a repository inside the working tree once, as git ls-files --ot
     var state = try repo.loadWorktree(io, .{ .filters = .none });
     defer state.deinit(io);
     const rules = state.rules();
-    var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, rules);
+    var listing = try worktree.list(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, rules);
     defer listing.deinit();
 
     const out = try git.run(io, &.{ "ls-files", "--others", "--exclude-standard" });

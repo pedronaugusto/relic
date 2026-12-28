@@ -35,6 +35,7 @@ const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
 const index_mod = @import("../index/index.zig");
+const rule_files = @import("../index/rule_files.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const worktree = @import("../checkout/checkout.zig");
 const fs = @import("../fs/fs.zig");
@@ -695,6 +696,8 @@ fn writeCommitPatch(s: *Session, parents: []const Oid, tree: Oid) Error!void {
     const parent_tree: ?Oid = if (parents.len == 0) null else try s.repo.commitTree(s.io, parents[0]);
     var changes = try diff.tree(s.gpa, s.io, db, .{ .old = parent_tree, .new = tree }, .{});
     defer changes.deinit();
+    var index = try s.repo.openIndex(s.io);
+    defer index.deinit();
     var attrs = try s.repo.loadAttrs(s.io);
     defer attrs.deinit();
     defer attrs.leave();
@@ -702,7 +705,7 @@ fn writeCommitPatch(s: *Session, parents: []const Oid, tree: Oid) Error!void {
     diff.unified(s.gpa, s.io, &out.writer, .{
         .db = db,
         .changes = changes.items,
-        .drivers = .{ .attrs = &attrs, .work_dir = if (s.repo.workDirectory()) |work_tree| .of(work_tree) else null, .config = s.repo.configuration() },
+        .drivers = .{ .attrs = &attrs, .work_dir = if (s.repo.workDirectory()) |work_tree| .of(work_tree) else null, .behind = rule_files.behind(&index, db), .config = s.repo.configuration() },
     }, .{
         .full_index = true,
         .binary_patches = true,

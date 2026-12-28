@@ -512,7 +512,7 @@ test "an unpopulated submodule stays recorded, and a removed one is staged as re
         const tree = try worktree.writeTree(gpa, io, &index, repo.objectDatabase());
         try testing.expect(tree.eql((try repo.headTree(io)).?));
 
-        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, state.rules());
+        var listing = try worktree.list(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, state.rules());
         defer listing.deinit();
         const others = try c.git.run(io, &.{ "ls-files", "-o" });
         defer gpa.free(others);
@@ -2487,7 +2487,7 @@ fn expectAddAgrees(gpa: Allocator, io: Io, git: *testgit.Repo) !void {
     var state = try repo.loadWorktree(io, .{ .filters = .none });
     defer state.deinit(io);
     {
-        var listing = try worktree.list(gpa, io, repo.workDirectory().?, &index, state.rules());
+        var listing = try worktree.list(gpa, io, repo.workDirectory().?, .{ .index = &index, .db = repo.objectDatabase() }, state.rules());
         defer listing.deinit();
         const ours = try std.mem.join(gpa, "\n", listing.untracked());
         defer gpa.free(ours);

@@ -41,6 +41,7 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const index_mod = @import("../index/index.zig");
+const rule_files = @import("../index/rule_files.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const convert = @import("../checkout/convert.zig");
@@ -209,7 +210,7 @@ const Run = struct {
     /// `.gitattributes` of the working tree's directories down to it too.
     fn attributesOf(r: *Run, path: []const u8) Error!attributes.Attributes {
         const attrs = r.rules.attrs orelse return .{ .items = &.{} };
-        try attrs.enter(r.io, r.wt.get(), path);
+        try attrs.enter(r.io, r.rules.from(r.wt.get()), path);
         return attrs.lookup(r.arena, path, .file);
     }
 
@@ -383,7 +384,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, index: *Index, options: Op
 
     var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
-    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = state.rules() };
+    var r: Run = .{ .gpa = gpa, .arena = arena, .io = io, .repo = repo, .wt = .of(wt), .rules = state.rules().over(index, repo.objectDatabase()) };
     const autoupdate = options.autoupdate orelse (try repo.configuration().getBool("rerere.autoupdate", false));
 
     try r.hold();
@@ -953,6 +954,7 @@ pub fn forget(gpa: Allocator, io: Io, repo: *Repository, pathspec: []const []con
     var rr = try readMergeRr(&r);
     var index = try repo.openIndex(io);
     defer index.deinit();
+    r.rules.behind = rule_files.behind(&index, repo.objectDatabase());
 
     // `unmerge_index`, then `find_conflict`.
     var conflicts: std.array_hash_map.String(Stages) = .empty;

@@ -71,6 +71,7 @@ const losses = @import("../worktree/losses.zig");
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
 const FoldedNames = @import("../index/folded_names.zig").FoldedNames;
+const rule_files = @import("../index/rule_files.zig");
 const sparse = @import("../patterns.zig").sparse;
 const Index = index_mod.Index;
 
@@ -384,6 +385,7 @@ const Ctx = struct {
         _ = try sparse_checkout.unmarkPresent(ctx.io, repo, &ctx.locked.index);
         try sparse_index.expand(ctx.gpa, ctx.io, &ctx.locked.index, db, null);
         ctx.holds_index = true;
+        ctx.rules.behind = rule_files.behind(&ctx.locked.index, db);
     }
 
     /// Give the index's lock up with nothing written.
@@ -415,13 +417,17 @@ const Ctx = struct {
         return false;
     }
 
+    /// What a file is looked at for: to be compared with its entry, or to be
+    /// stored, under the index git has made for the tree it goes into.
+    const Taking = union(enum) { compared, stored: ?attributes.Behind };
+
     /// The path in the working tree as a tree entry would have it, or
     /// `null` when nothing but a directory, or nothing at all, is there; what
     /// is past a symbolic link is not the working tree's. An entry whose
     /// recorded stat still matches is taken from the index without reading
-    /// the file, which is what git's refreshed index lets it do. With
-    /// `write`, the blob is stored.
-    fn side(ctx: *Ctx, raw_path: []const u8, entry: ?*const index_mod.Entry, write: bool) Error!?merge.Side {
+    /// the file, which is what git's refreshed index lets it do.
+    fn side(ctx: *Ctx, raw_path: []const u8, entry: ?*const index_mod.Entry, how: Taking) Error!?merge.Side {
+        const write = how != .compared;
         const checked = try worktree.readable(raw_path, ctx.rules.protect);
         const path = checked.bytes;
         if (try ctx.takenAbove(path) != null) return null;
@@ -448,7 +454,10 @@ const Ctx = struct {
         const a = scratch.allocator();
         var applied: ?attributes.Attributes = null;
         if (mode != .symlink) {
-            try ctx.state.attributes.enter(ctx.io, ctx.wt.get(), path);
+            try ctx.state.attributes.enter(ctx.io, .{ .wt = ctx.wt, .behind = switch (how) {
+                .compared => ctx.rules.behind,
+                .stored => |behind| behind,
+            } }, path);
             applied = try ctx.state.attributes.lookup(a, path, .file);
         }
         // With nothing to convert it, read in pieces: to be named, and past
@@ -786,7 +795,7 @@ fn findChanges(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), keep
                 continue;
             }
         }
-        const on_disk = try ctx.side(path, entry, false);
+        const on_disk = try ctx.side(path, entry, .compared);
         if (entry != null and !sameSide(on_disk, entrySide(entry))) found.changed = true;
         // An entry that only says a file will be added is in no tree.
         const recorded: ?merge.Side = if (entry) |e| (if (e.intent_to_add) null else entrySide(e)) else null;
@@ -905,13 +914,28 @@ fn requireTracked(arena: Allocator, index: *const Index, paths: []const []const 
 fn untrackedTree(ctx: *Ctx, paths: []const []const u8) Error!Oid {
     var temp: Index = .initEmpty(ctx.gpa, ctx.repo.objectFormat());
     defer temp.deinit();
+    ctx.state.attributes.leave();
+    defer ctx.state.attributes.leave();
     for (paths) |path| {
-        const s = (try ctx.side(path, null, true)) orelse continue;
+        // git gathers them in an index that has nothing else.
+        const s = (try ctx.side(path, null, .{ .stored = null })) orelse continue;
         try temp.add(.{ .path = path, .oid = s.oid, .mode = s.mode });
     }
     try ctx.finishStreamed();
     return worktree.writeTree(ctx.gpa, ctx.io, &temp, ctx.repo.objectDatabase());
 }
+
+/// The files a stash's working tree has not, or has as a link: out of the
+/// index by the time git takes the others in.
+const Gone = struct {
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+    node: attributes.Behind.Changes = .{ .find = find },
+
+    fn find(node: *const attributes.Behind.Changes, _: Io, path: []const u8) attributes.Error!?attributes.Behind.Change {
+        const g: *const Gone = @alignCast(@fieldParentPtr("node", node)); // find is installed only on a Gone's node
+        return if (g.paths.contains(path)) .gone else null;
+    }
+};
 
 /// The tree of a stash's `W` commit: the index, with every tracked file
 /// that is not what the index has taken from the disk.
@@ -919,8 +943,12 @@ fn workTree(ctx: *Ctx, updates: []const Update) Error!Oid {
     var temp: Index = .initEmpty(ctx.gpa, ctx.repo.objectFormat());
     defer temp.deinit();
     try temp.addMany(ctx.locked.index.entries.items);
+    var gone: Gone = .{};
+    for (updates) |u| if (u.side == null or u.side.?.mode == .symlink) try gone.paths.put(ctx.arena, u.path, {});
+    ctx.state.attributes.leave();
+    defer ctx.state.attributes.leave();
     for (updates) |u| {
-        const taken = if (u.side != null) try ctx.side(u.path, ctx.stage0(u.path), true) else null;
+        const taken = if (u.side != null) try ctx.side(u.path, ctx.stage0(u.path), .{ .stored = rule_files.behind(&ctx.locked.index, ctx.repo.objectDatabase()).changedBy(&gone.node) }) else null;
         // Gone, then or since it was found.
         const s = taken orelse {
             _ = temp.remove(u.path);
@@ -1030,7 +1058,7 @@ fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untra
         if (sameSide(entrySide(entry), want)) {
             // Its file is no part of the stash, there or not.
             if (entry) |e| if (worktree.unwatched(e.*)) continue;
-            if (sameSide(try ctx.side(path, entry, false), want)) continue;
+            if (sameSide(try ctx.side(path, entry, .compared), want)) continue;
         }
         if (want == null) if (entry) |e| if (e.mode == .gitlink) {
             try takeSubmodule(ctx, path);
@@ -1405,7 +1433,7 @@ fn refuseLosses(ctx: *Ctx, plan: *Plan, refusal: ?*Refusal) Error!void {
     for ([_][]const worktree.PathWrite{ plan.writes.items, plan.untracked.items }) |writes| for (writes) |write| {
         const blob = write.blob orelse continue;
         if (blob.mode == .gitlink or blob.mode == .symlink) continue;
-        try attrs.enter(ctx.io, wt, write.path);
+        try attrs.enter(ctx.io, ctx.rules.from(wt), write.path);
         ctx.conv.verifyToWorktree(write.path, try attrs.lookup(ctx.arena, write.path, .file)) catch |err| {
             blocked.set(write.path);
             return err;

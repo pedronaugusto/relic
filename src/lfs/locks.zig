@@ -1264,7 +1264,8 @@ pub const Lockables = struct {
 
     /// Whether `path` has the `lockable` attribute.
     pub fn isLockable(l: *Lockables, scratch: Allocator, io: Io, path: []const u8) Self.Error!bool {
-        if (l.work_dir) |wt| try l.attrs.enter(io, wt.get(), path);
+        // git-lfs reads the working tree's own files and asks no index.
+        if (l.work_dir) |wt| try l.attrs.enter(io, .{ .wt = wt, .behind = null }, path);
         const found = try l.attrs.lookup(scratch, path, .file);
         return found.isSet("lockable");
     }

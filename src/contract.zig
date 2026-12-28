@@ -109,7 +109,7 @@ fn checkNamespaces(comptime ns: type, comptime prefix: []const u8, comptime dept
 
 /// Types relic publishes as the family package's own, whose conventions
 /// are that package's.
-const foreign = .{ conduit.Child, fs.OwnedDir, fs.OwnedFile, fs.OwnedStream, fs.OwnedServer, sweep.ignore.Stack, sweep.ignore.Checker };
+const foreign = .{ conduit.Child, fs.OwnedDir, fs.OwnedFile, fs.OwnedStream, fs.OwnedServer, sweep.ignore.Stack };
 
 fn isForeign(comptime T: type) bool {
     inline for (foreign) |F| if (T == F) return true;
