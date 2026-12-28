@@ -106,8 +106,8 @@ line-diff parsing use one grammar each.
 
 Warp owns checksums and DEFLATE compression and decoding, including loose
 objects, packs, binary patches, archives, HTTP gzip and reftable log blocks. Whole-entry
-reads reuse its decoding tables; large received entries use its bounded reader. LFS zstd decoding also uses Warp, with a frame-declared window bounded at
-512 MiB. Parallax owns the grammar of a hunk: relic reads a patch's file headers,
+reads reuse its decoding tables; large received entries use its bounded reader. LFS zstd decoding also uses Warp: a frame that declares a window past 512 MiB is
+refused, and memory is taken for no more of it than the reader of the answer accepts. Parallax owns the grammar of a hunk: relic reads a patch's file headers,
 extended lines and binary patches, and gives the text after them to
 `parallax.patch.scanHunk` in git's dialect, which ends a hunk where its counts do and
 measures the context around its changes without allocating; applying walks a hunk's

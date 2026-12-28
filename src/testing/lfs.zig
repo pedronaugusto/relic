@@ -254,6 +254,10 @@ pub const Server = struct {
         /// Send a whole object compressed when the client asks: zstd when
         /// its `Accept-Encoding` names zstd, else gzip when it names gzip.
         encode: bool = false,
+        /// Send a range in zstd, which its client did not ask for.
+        encode_ranges: bool = false,
+        /// What a download sends after the object it was asked for.
+        trailing: []const u8 = "",
         /// Ask for uploads in chunks, with `Transfer-Encoding: chunked` in
         /// the upload action's headers.
         chunked_uploads: bool = false,
@@ -694,7 +698,8 @@ pub const Server = struct {
         try s.logObject(.GET, oid, "accept-encoding", headers.accept_encoding);
         const fault = s.takeFault(.download);
         if (fault) |f| if (!f.cut) return respondFault(request, f);
-        const bytes = try s.object(arena, oid) orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
+        const held = try s.object(arena, oid) orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
+        const bytes = try std.mem.concat(arena, u8, &.{ held, s.options.trailing });
         if (fault != null) {
             const out = request.server.out;
             try out.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bytes.len});
@@ -713,9 +718,12 @@ pub const Server = struct {
             std.debug.assert(first < end);
             std.debug.assert(end <= bytes.len);
             const content_range = try arena.print("bytes {d}-{d}/{d}", .{ first, end - 1, bytes.len });
-            return request.respond(bytes[first..end], .{ .status = .partial_content, .keep_alive = false, .extra_headers = &.{
+            const rest = bytes[first..end];
+            const in_zstd = s.options.encode_ranges;
+            return request.respond(if (in_zstd) try encodeZstd(arena, rest, s.zstdWindowLog()) else rest, .{ .status = .partial_content, .keep_alive = false, .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "application/octet-stream" },
                 .{ .name = "Content-Range", .value = content_range },
+                .{ .name = "Content-Encoding", .value = if (in_zstd) "zstd" else "identity" },
             } });
         }
         if (s.options.encode and headers.accept_encoding != null) {

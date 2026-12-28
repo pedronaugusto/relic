@@ -34,8 +34,8 @@
         },
 
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.6.0#2415813d9c7daa8e2b1cc7c4c76f315b8987703b",
-            .hash = "warp-0.6.0-JASxFdB1NgCVaotp7RDnGoTenAVdODZKM7bfvLrYqNUc",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.7.0#abb2e54800e64f15b950f2f1ce77369eff24017f",
+            .hash = "warp-0.7.0-JASxFQK8NgAXttZ9_L8HZneBNNF3BCsHe1NvPcIWdl96",
         },
 
         .cloak = .{

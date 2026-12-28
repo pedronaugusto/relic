@@ -24,6 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.credential.Session.authorization` and `transport.credential.Session.hasInitial` may return `error.OutOfMemory`, where they said that there is no credential. Migration: `try` them.
 - `transport.credential.cache.StartError` and `transport.credential_cache_daemon.InProcess.Error` gain `OutOfMemory`, and with them `transport.credential.cache.Starter.start` and `transport.credential.cache.Starter.VTable.start`. Migration: return it from your `Starter` rather than `CacheDaemonNotStarted`; add the name to a switch without an `else`.
 - `rev_walk.bisect.Error` gains `CommitAncestryCycle`. Migration: add the name to a switch without an `else`.
+- `relic_lfs.api.Exchange.reader` and `relic_lfs.api.Engine.decoded` take the most bytes the caller accepts of the decoded body. Migration: pass the size you expect, or the bound you read to.
+- `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
 
 ### Added
 
@@ -32,6 +34,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
 - `worktree.engine.AddOptions.sparse` is `git add --sparse`: what a sparse checkout leaves out is staged too. `worktree.engine.AddOutcome.outside_sparse` counts the new files and repositories left alone.
 - `commit.sequencer.ResetOptions.target_name` is what the reflog says a merge reset moved to, as `git reset --merge topic` says `topic`.
+- `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 
 ### Changed
 
@@ -67,6 +70,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request whose `Authorization` header there is no memory for fails with `error.OutOfMemory`; it was sent without one.
 - The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.
 - `rev_walk.bisect.run` ends with `error.CommitAncestryCycle` where a damaged commit-graph makes a commit its own ancestor and the command calls every commit bad; it went on for ever.
+- A Git LFS answer in zstd is given memory for what relic takes of it, not for the window it asks for, and an object longer than its pointer says is refused without another attempt.
 
 ## [0.32.1] - 2026-12-27
 

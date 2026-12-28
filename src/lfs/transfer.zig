@@ -1586,7 +1586,7 @@ const Partial = struct {
             return .{ .retry = .{ .message = try state.dupe(why) } };
         }
         moved.add(p.from);
-        const body = ex.reader(io) catch |err| switch (err) {
+        const body = ex.reader(io, .fromRaw(size - p.from)) catch |err| switch (err) {
             error.LfsZstdWindowTooLarge => return .{ .fail = "the server's zstd frame asks for a window wider than 512 MiB" },
             else => |e| return e,
         };
@@ -1609,16 +1609,17 @@ const Partial = struct {
                     error.WriteFailed => aegis.assert.never("the limit is the room the writer has"),
                 };
             }
-            if (at + n > size) return .{ .fail = "the server sent more than the object's size" };
+            if (at + n > size) return .{ .fail = too_long };
             p.sha.update(buf[0..n]);
             try p.file.borrow().*.writePositionalAll(io, buf[0..n], at);
             at += n;
             if (broken) {
-                // Broken off: what came is kept for the next attempt.
-                p.keep = at > 0;
+                // Broken off: what came is kept for the next attempt, unless
+                // more than the object was coming.
+                p.keep = at > 0 and !ex.isTooLong();
                 return switch (body.settle(error.ReadFailed)) {
                     error.Canceled => error.Canceled,
-                    error.ReadFailed => .{ .retry = .{ .message = try state.dupe(ex.bodyError()) } },
+                    error.ReadFailed => if (ex.isTooLong()) .{ .fail = too_long } else .{ .retry = .{ .message = try state.dupe(ex.bodyError()) } },
                 };
             }
             if (n < buf.len) break;
@@ -1633,6 +1634,9 @@ const Partial = struct {
         return null;
     }
 };
+
+/// Why an object longer than its pointer says is not taken.
+const too_long = "the server sent more than the object's size";
 
 /// What `requestFrom` asks for.
 const DownloadRequest = struct {

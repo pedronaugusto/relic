@@ -2370,8 +2370,9 @@ pub const Exchange = struct {
     accept: Client.Accept = .none,
     /// A gzip body's decoder, over the client's undecoded bytes.
     inflate: warp.Inflate.Reader = undefined,
-    /// A zstd body's decoder, over the client's undecoded bytes.
-    decompress: warp.zstd.Decompress.Reader = undefined,
+    /// A zstd body's decoder, over the client's undecoded bytes; null for
+    /// any other body.
+    decompress: ?warp.zstd.Decompress.Reader = null,
     body: ?*Io.Reader = null,
 
     /// The answer's status.
@@ -2434,8 +2435,21 @@ pub const Exchange = struct {
     /// up to the same limit. Any other coding is handed over as it came.
     /// The end settles a failed read through the response's own failure,
     /// a cancel as `Canceled`.
-    pub fn reader(ex: *Exchange, io: Io) Self.Error!aegis.io.ReadEnd {
-        return .init(try ex.decoded(io), ex, causeOf);
+    ///
+    /// `most` is what the caller takes of the decoded body. A zstd body is
+    /// given memory for no more, whatever window it asks for, and one that
+    /// holds more fails the read (`isTooLong`); of any other body the caller
+    /// counts what comes. The first call's holds for the exchange.
+    pub fn reader(ex: *Exchange, io: Io, most: aegis.units.Bytes(u64)) Self.Error!aegis.io.ReadEnd {
+        return .init(try ex.decoded(io, most), ex, causeOf);
+    }
+
+    /// Whether a read of the body failed because it holds more than the
+    /// `most` that `reader` was given.
+    pub fn isTooLong(ex: *const Exchange) bool {
+        const decompress = if (ex.decompress) |*d| d else return false;
+        const err = decompress.err() orelse return false;
+        return err == error.OutputTooLarge;
     }
 
     fn causeOf(context: *const anyopaque) ?anyerror {
@@ -2443,25 +2457,26 @@ pub const Exchange = struct {
         return ex.engine.failure(ex);
     }
 
-    fn decoded(ex: *Exchange, io: Io) Self.Error!*Io.Reader {
+    fn decoded(ex: *Exchange, io: Io, most: aegis.units.Bytes(u64)) Self.Error!*Io.Reader {
         if (ex.body) |r| return r;
-        return ex.engine.decoded(ex, io);
+        return ex.engine.decoded(ex, io, most);
     }
 
     /// The body over the client's undecoded bytes, `raw`, and the codings
     /// the answer names: inflated or decompressed where the request asked
-    /// for it.
-    fn decode(ex: *Exchange, raw: *Io.Reader, only: ?Coding) Self.Error!*Io.Reader {
+    /// for it, a zstd body to `most` bytes.
+    fn decode(ex: *Exchange, raw: *Io.Reader, only: ?Coding, most: aegis.units.Bytes(u64)) Self.Error!*Io.Reader {
         if (only == .gzip and (ex.accept == .default or ex.accept == .gzip)) {
             const options: warp.Inflate.Options = .{ .accept = .gzip };
             const buffer = try ex.arena.allocator().alloc(u8, options.windowLen() + 4096);
             ex.inflate = warp.Inflate.Reader.init(raw, buffer, options) catch aegis.assert.never("gzip's default window, and the buffer holds it and a read");
             ex.body = &ex.inflate.interface;
         } else if (only == .zstd) {
-            const window = try zstdWindow(raw);
-            const buffer = try ex.arena.allocator().alloc(u8, window + (1 << 17) + 4096);
-            ex.decompress = .init(raw, buffer, .{});
-            ex.body = &ex.decompress.interface;
+            // No match reaches back past the first byte.
+            const history = @min(try zstdWindow(raw), most.raw());
+            const buffer = try ex.arena.allocator().alloc(u8, history + (1 << 17) + 4096);
+            ex.decompress = .init(raw, buffer, .{ .max_output = most });
+            ex.body = &ex.decompress.?.interface;
         } else ex.body = raw;
         return ex.body.?;
     }
@@ -2500,13 +2515,13 @@ pub const Exchange = struct {
     }
 
     pub fn readAll(ex: *Exchange, io: Io, limit: usize) Self.Error!Unparsed {
-        const body = try ex.reader(io);
+        const body = try ex.reader(io, .fromRaw(limit));
         return .init(body.reader().allocRemaining(ex.arena.allocator(), .limited(limit)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return error.StreamTooLong,
             error.ReadFailed => switch (body.settle(error.ReadFailed)) {
                 error.Canceled => return error.Canceled,
-                error.ReadFailed => return ex.client.fail("reading the answer: {s}", io, .{ex.bodyError()}, error.ConnectionFailed),
+                error.ReadFailed => return if (ex.isTooLong()) error.StreamTooLong else ex.client.fail("reading the answer: {s}", io, .{ex.bodyError()}, error.ConnectionFailed),
             },
         });
     }
@@ -2545,8 +2560,9 @@ pub const Engine = struct {
     authenticateOffers: *const fn (ex: *const Exchange) Exchange.Offers,
     /// Why a read of the answer's body failed, or `null`.
     failure: *const fn (ex: *const Exchange) ?anyerror,
-    /// The answer's body, its codings undone as `Exchange.reader` says.
-    decoded: *const fn (ex: *Exchange, io: Io) Error!*Io.Reader,
+    /// The answer's body, its codings undone and `most` kept to as
+    /// `Exchange.reader` says.
+    decoded: *const fn (ex: *Exchange, io: Io, most: aegis.units.Bytes(u64)) Error!*Io.Reader,
     deinit: *const fn (ex: *Exchange, io: Io) void,
 };
 
@@ -2618,7 +2634,7 @@ const UplinkExchange = struct {
         return held(ex).response.failure();
     }
 
-    fn decoded(ex: *Exchange, io: Io) Error!*Io.Reader {
+    fn decoded(ex: *Exchange, io: Io, most: aegis.units.Bytes(u64)) Error!*Io.Reader {
         const raw = state(ex).response.reader(io);
         const codings = uplink.wire.coding.Codings.of(&state(ex).response.headers) catch uplink.wire.coding.Codings{};
         const only: ?Coding = if (codings.len != 1) null else switch (codings.items[0]) {
@@ -2626,7 +2642,7 @@ const UplinkExchange = struct {
             .zstd => .zstd,
             else => null,
         };
-        return ex.decode(raw, only);
+        return ex.decode(raw, only, most);
     }
 
     fn deinit(ex: *Exchange, io: Io) void {
@@ -2937,6 +2953,7 @@ fn resolveLocation(a: Allocator, base: []const u8, location: []const u8) Error![
 }
 
 const testing = std.testing;
+const expect = shakedown.expect;
 
 fn testSettings(text: []const u8, file_text: ?[]const u8) !struct { config: *Config, settings: Settings } {
     const config = try testing.allocator.create(Config);
@@ -3290,4 +3307,74 @@ test "learned LFS policy writes the shared source without replacing worktree con
     try testing.expectEqualStrings(worktree, after);
     _ = try repo.refreshConfig(io, .{});
     try testing.expectEqualStrings("untouched", repo.configuration().get("fixture.worktree").?);
+}
+
+/// An answer whose body is `encoded`, one zstd frame, over no network.
+const ZstdAnswer = struct {
+    raw: Io.Reader,
+    exchange: Exchange,
+
+    fn init(gpa: Allocator, encoded: []const u8) ZstdAnswer {
+        return .{ .raw = .fixed(encoded), .exchange = .{ .client = undefined, .engine = &fixed, .arena = .init(gpa) } };
+    }
+
+    fn deinit(z: *ZstdAnswer) void {
+        z.exchange.arena.deinit();
+        z.* = undefined;
+    }
+
+    const fixed: Engine = engine: {
+        var e = uplink_engine;
+        e.decoded = decoded;
+        e.failure = failure;
+        break :engine e;
+    };
+
+    fn decoded(ex: *Exchange, _: Io, most: aegis.units.Bytes(u64)) Error!*Io.Reader {
+        const z: *ZstdAnswer = @fieldParentPtr("exchange", ex);
+        return ex.decode(&z.raw, .zstd, most);
+    }
+
+    fn failure(_: *const Exchange) ?anyerror {
+        return null;
+    }
+
+    /// `text`, under 256 bytes, as one frame of one raw block that declares
+    /// a window of `window_log` bits, or its size where that is null.
+    fn frame(comptime text: []const u8, window_log: ?u6) [9 + text.len]u8 {
+        const block: u24 = (text.len << 3) | 1;
+        const shape: [2]u8 = if (window_log) |log| .{ 0x00, @as(u8, log - 10) << 3 } else .{ 0x20, text.len };
+        return .{ 0x28, 0xb5, 0x2f, 0xfd } ++ shape ++ [3]u8{ @truncate(block), @truncate(block >> 8), @truncate(block >> 16) } ++ text[0..text.len].*;
+    }
+};
+
+test "a zstd answer is read to its limit, and takes memory for that and not for the window it asks for" {
+    const io = testing.io;
+    const said = "a reason, said in zstd";
+    // git-lfs's widest window, and none: the frame then states its size.
+    for ([_]?u6{ 29, null }) |window_log| {
+        const encoded = ZstdAnswer.frame(said, window_log);
+        for ([_]usize{ said.len - 1, said.len, 4096 }) |limit| {
+            errdefer std.debug.print("window {?d}, limit {d}\n", .{ window_log, limit });
+            var counting: shakedown.alloc.Counting = .init(testing.allocator);
+            var answer: ZstdAnswer = .init(counting.allocator(), &encoded);
+            defer answer.deinit();
+            const read = answer.exchange.readAll(io, limit);
+            if (limit < said.len) {
+                try expect.failure(error.StreamTooLong, read);
+                try testing.expect(answer.exchange.isTooLong());
+            } else {
+                try testing.expectEqualStrings(said, (try read).readForParse());
+                try testing.expect(!answer.exchange.isTooLong());
+            }
+            // A block, the reader's own buffer and what is read; the arena
+            // rounds up by half at most.
+            try testing.expect(counting.peak_bytes < 2 * ((1 << 17) + 4096 + 4096));
+        }
+    }
+    // Past git-lfs's widest it is refused, however little is taken.
+    const wide = ZstdAnswer.frame(said, 30);
+    var answer: ZstdAnswer = .init(testing.allocator, &wide);
+    defer answer.deinit();
+    try expect.failure(error.LfsZstdWindowTooLarge, answer.exchange.readAll(io, 4096));
 }

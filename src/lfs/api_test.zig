@@ -3,6 +3,7 @@
 //! closes, over an engine that answers as a test says, in the order it says.
 
 const std = @import("std");
+const aegis = @import("aegis");
 const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -100,7 +101,7 @@ const Scripted = struct {
         return null;
     }
 
-    fn decoded(_: *lfsapi.Exchange, _: Io) lfsapi.Error!*Io.Reader {
+    fn decoded(_: *lfsapi.Exchange, _: Io, _: aegis.units.Bytes(u64)) lfsapi.Error!*Io.Reader {
         return error.ConnectionFailed;
     }
 

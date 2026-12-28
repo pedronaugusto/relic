@@ -1835,6 +1835,78 @@ test "a zstd body is decoded with the window its frame asks for, up to git-lfs's
     }
 }
 
+test "an object longer than its pointer says is refused as it comes in zstd, once and with nothing kept, as it is uncoded" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]struct { encode: bool, window_log: ?u6 = null }{
+        .{ .encode = false },
+        // The frame states its size, or a window alone.
+        .{ .encode = true },
+        .{ .encode = true, .window_log = 27 },
+    }, 0..) |case, n| {
+        errdefer std.debug.print("encoded {}, window {?d}\n", .{ case.encode, case.window_log });
+        const fx = try Fixture.init(gpa, io, .{ .encode = case.encode, .trailing = "x" });
+        defer fx.deinit();
+        const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+        defer gpa.free(nobody);
+        fx.server.setZstdWindowLog(case.window_log);
+        // Two blocks of zstd: the byte after the object is a third.
+        const content = try noise(gpa, 256 << 10, 47 + n);
+        defer gpa.free(content);
+        const oid = testlfs.sha256Hex(content);
+        try fx.server.putObject(&oid, content);
+        var d = try committed(fx, "by-relic", nobody, &.{.{ "a.bin", content }});
+        defer d.close(io);
+        try emptyStore(fx, d);
+        if (case.encode) try fx.config(d, "lfs.transfer.httpDownloadEncoding", "zstd");
+        fx.server.clearLog();
+        var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+        defer repo.deinit(io);
+        const server = try openServer(fx, &repo);
+        defer server.deinit(io);
+        var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+        defer fetched.deinit();
+        try expect.equal(@as(usize, 1), fetched.failures());
+        try testing.expectEqualStrings("the server sent more than the object's size", fetched.results[0].message.?);
+        const asked = try fx.server.requests(gpa);
+        defer gpa.free(asked);
+        try expect.equal(@as(usize, 1), std.mem.count(u8, asked, "GET /objects/"));
+        var part_buf: [160]u8 = undefined;
+        try expect.failure(error.FileNotFound, d.access(io, try std.mem.print(&part_buf, ".git/lfs/incomplete/{s}.part", .{&oid}), .{}));
+    }
+}
+
+test "the rest of a download that broke off is taken in zstd too, whole" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{ .encode_ranges = true });
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    fx.server.setZstdWindowLog(27);
+    const content = try noise(gpa, 300 * 1024, 53);
+    defer gpa.free(content);
+    const oid = testlfs.sha256Hex(content);
+    try fx.server.putObject(&oid, content);
+    var d = try committed(fx, "by-relic", nobody, &.{.{ "a.bin", content }});
+    defer d.close(io);
+    try emptyStore(fx, d);
+    fx.server.clearLog();
+    try fx.server.fail(.{ .route = .download, .cut = true });
+    var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+    defer repo.deinit(io);
+    const server = try openServer(fx, &repo);
+    defer server.deinit(io);
+    var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+    defer fetched.deinit();
+    try expectNoFailures(&fetched);
+    var path_buf: [128]u8 = undefined;
+    try expectFile(fx, d, try std.mem.print(&path_buf, ".git/lfs/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid }), content);
+    const asked = try fx.server.requests(gpa);
+    defer gpa.free(asked);
+    try testing.expect(std.mem.find(u8, asked, "range=bytes=153600-307199") != null);
+}
+
 pub fn nowSeconds(io: Io) i64 {
     return Io.Clock.real.now(io).toSeconds();
 }
