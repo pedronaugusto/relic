@@ -29,7 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A merge canceled right after its commit is made is no longer in progress: concluding it committed it a second time.
 - `commit.notes.mergeAbort` and `commit.notes.mergeCommit` canceled as they remove the merge's files remove all of them; what was left refused the next notes merge.
 - Memory that runs out as an object, a ref or a file is read is `error.OutOfMemory` in `describe`, `name-rev`, `bisect`, `for-each-ref`, `clean`, `rerere`, `archive`, `format-patch`, bundles, notes, submodules, `safe.directory`, a template's configuration, an LFS server's locks, packing refs and a clone, fetch or push served; it was taken for one that is not there.
-- A directory in the place of `config`, `config.worktree`, the index, `info/exclude` or `core.excludesFile` is `error.IsDir`, as git stops there; it was read as no file.
+- A directory in the place of `config`, `config.worktree`, the index, `info/exclude` or `core.excludesFile` is `error.IsDir`, as git stops there; it was read as no file. On Windows git takes one of the last two for an empty file, and so does relic.
 - A directory in the place of a pack's `.pack` file is passed over, as git does; it failed the reading of any object that no other pack held.
 - A loose object or a pack entry that states more than its bytes can inflate to is refused before it has memory.
 - What hooks run at once say goes on from where the program's standard error stands; it was written over the start of a file that is there.

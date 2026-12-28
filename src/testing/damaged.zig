@@ -4,7 +4,6 @@
 //! status and a file is compared.
 //! Where relic is meant to answer otherwise is in `on_purpose`.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const Io = std.Io;
@@ -102,10 +101,8 @@ const Named = struct {
     pack_index: []const u8,
 };
 
-/// `directory_size` is what a stat says of an empty directory, null where git
-/// cannot open one.
-fn onPurpose(named: Named, directory_size: ?u64) [7]OnPurpose {
-    const size = directory_size orelse 0;
+/// `size` is what a stat says of an empty directory.
+fn onPurpose(named: Named, size: u64) [7]OnPurpose {
     // Each less than what git asks of such a file with SHA-1 names: a header
     // of 8 bytes and four chunks of 12, the fan-out, a hash; the fan-out and
     // two hashes.
@@ -127,7 +124,7 @@ fn onPurpose(named: Named, directory_size: ?u64) [7]OnPurpose {
         // git takes the size a directory has for a file's: too small, it
         // passes over it as relic does, and else it maps it, which no system
         // lets it, and dies. The size is the filesystem's: 64 bytes on APFS,
-        // 4096 on ext4.
+        // 4096 on ext4, none on Windows.
         .{ .path = ".git/objects/info/commit-graph", .damages = &.{.directory}, .questions = &.{ .head, .log, .status }, .relic = null, .seen = !graph_mapped },
         .{ .path = named.pack_index, .damages = &.{.directory}, .questions = &.{ .head, .log, .status, .file }, .relic = null, .seen = !index_mapped },
     };
@@ -245,10 +242,9 @@ fn packFile(arena: Allocator, io: Io, git: *testgit.Repo, ending: []const u8) ![
     return error.FileNotFound;
 }
 
-/// What a stat says of an empty directory where the repository is; null on
-/// Windows, where git opens none.
-fn emptyDirectorySize(io: Io, dir: Io.Dir) !?u64 {
-    if (builtin.target.os.tag == .windows) return null;
+/// What a stat says of an empty directory where the repository is: git's
+/// reads take it for a file's size, on Windows too, where git opens one.
+fn emptyDirectorySize(io: Io, dir: Io.Dir) !u64 {
     try dir.createDir(io, ".git/empty", .default_dir);
     const found = try dir.statFile(io, ".git/empty", .{});
     try dir.deleteDir(io, ".git/empty");
@@ -335,14 +331,21 @@ test "a directory in the place of config.worktree or core.excludesFile stops rel
     try git.exec(io, &.{ "config", "extensions.worktreeConfig", "true" });
     const top = try git.dir.realPathFileAlloc(io, ".", arena);
     try git.exec(io, &.{ "config", "core.excludesFile", try arena.print("{s}/excludes", .{top}) });
-    for ([_][]const u8{ ".git/config.worktree", "excludes" }) |path| {
+    // git opens the configuration as a stream, which fails for a directory
+    // everywhere; of the excludes it reads the bytes the size says.
+    const has_size = try emptyDirectorySize(io, git.dir) != 0;
+    for ([_][]const u8{ ".git/config.worktree", "excludes" }, [_]bool{ true, has_size }) |path, stops| {
         errdefer std.debug.print("with a directory at {s}\n", .{path});
-        _ = try answer(.status, arena, io, git.dir);
+        const without = try answer(.status, arena, io, git.dir);
         try git.dir.createDir(io, path, .default_dir);
         var theirs = try git.capture(io, Question.status.typed());
         defer theirs.deinit(testing.allocator);
-        try testing.expect(theirs.code != 0);
-        try expect.failure(error.IsDir, answer(.status, arena, io, git.dir));
+        try expect.equal(stops, theirs.code != 0);
+        if (stops) try expect.failure(error.IsDir, answer(.status, arena, io, git.dir)) else {
+            const ours = try answer(.status, arena, io, git.dir);
+            try testing.expectEqualStrings(try said(.status, arena, theirs.stdout), ours);
+            try testing.expectEqualStrings(without, ours);
+        }
         try git.dir.deleteDir(io, path);
     }
 }

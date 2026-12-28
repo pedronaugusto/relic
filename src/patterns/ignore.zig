@@ -45,24 +45,28 @@ pub fn init(gpa: Allocator, options: Options) Stack {
 /// The two levels before any `.gitignore`: the file `core.excludesFile`
 /// names (`excludes_file` in `excludes_dir`), then `info/exclude` in the
 /// common directory. Either being absent adds nothing; most repositories
-/// have neither. A directory in the place of either is `error.IsDir`, where
-/// git stops too. Both are read through a link, as git reads them.
+/// have neither. A directory in the place of either is `error.IsDir`, as git
+/// stops there too; where the system gives a directory no size, as Windows
+/// does, git takes it for an empty file, and it adds nothing. Both are read
+/// through a link, as git reads them.
 pub fn loadGlobal(stack: *Stack, io: Io, common_dir: Io.Dir, excludes_file: ?[]const u8, excludes_dir: ?Io.Dir) FileError!void {
     if (excludes_file) |path| if (excludes_dir) |dir| {
-        try refuseDirectory(io, dir, path);
-        try stack.addFile(io, dir, path, .{ .group = .file, .source = path }, .follow);
+        if (try isFile(io, dir, path)) try stack.addFile(io, dir, path, .{ .group = .file, .source = path }, .follow);
     };
-    try refuseDirectory(io, common_dir, "info/exclude");
-    try stack.addFile(io, common_dir, "info/exclude", .{ .group = .file, .source = "info/exclude" }, .follow);
+    if (try isFile(io, common_dir, "info/exclude")) try stack.addFile(io, common_dir, "info/exclude", .{ .group = .file, .source = "info/exclude" }, .follow);
 }
 
-fn refuseDirectory(io: Io, dir: Io.Dir, path: []const u8) FileError!void {
+/// Whether `path` is to be read. git's `add_patterns` reads as many bytes as
+/// the size says, of a directory too: with none it is done, and else the
+/// read fails.
+fn isFile(io: Io, dir: Io.Dir, path: []const u8) FileError!bool {
     const found = dir.statFile(io, path, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         // What cannot be looked at is left to the read.
-        else => return,
+        else => return true,
     };
-    if (found.kind == .directory) return error.IsDir;
+    if (found.kind != .directory) return true;
+    return if (found.size == 0) false else error.IsDir;
 }
 
 /// `<base>/.gitignore` in the working tree `wt`, when it is there, as a
@@ -113,6 +117,41 @@ test "the global levels rank below every directory's, info/exclude above core.ex
     try addDirectory(&rules, io, wt, "absent");
     try addDirectory(&rules, io, wt, "sub/.gitignore");
     try expect.equal(before, rules.mark());
+}
+
+/// Directories with the size `given`, whatever the system's have.
+const Sized = @import("shakedown").Layer(struct { given: u64 }, .{ .dirStatFile = statSized });
+
+fn statSized(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+    const l = Sized.of(userdata);
+    var found = try l.base.vtable.dirStatFile(l.base.userdata, dir, path, options);
+    if (found.kind == .directory) found.size = l.state.given;
+    return found;
+}
+
+test "a directory in the place of a global level stops where it has a size, and adds nothing where it has none" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "excludes");
+    try tmp.dir.createDirPath(io, "exclude-too/info/exclude");
+    try tmp.dir.createDirPath(io, "common");
+    for ([_][2][]const u8{ .{ "excludes", "common" }, .{ "absent", "exclude-too" } }) |case| {
+        errdefer std.debug.print("{s} and {s}\n", .{ case[0], case[1] });
+        var common = try tmp.dir.openDir(io, case[1], .{});
+        defer common.close(io);
+        for ([_]u64{ 0, 64 }) |size| {
+            var sized: Sized = .init(io, .{ .given = size });
+            var rules = init(gpa, .{});
+            defer rules.deinit();
+            const before = rules.mark();
+            const loaded = loadGlobal(&rules, sized.io(), common, case[0], tmp.dir);
+            if (size == 0) try loaded else try expect.failure(error.IsDir, loaded);
+            try expect.equal(before, rules.mark());
+            try expect.equal(0, rules.skipped().len);
+        }
+    }
 }
 
 test "core.ignoreCase folds ASCII letters, and an unreadable file counts as absent" {
