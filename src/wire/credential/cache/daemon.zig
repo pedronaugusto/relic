@@ -446,10 +446,14 @@ pub const InProcess = struct {
 
     fn start(seam: *cache.Starter, io: Io, socket: []const u8) cache.StartError!void {
         const p: *InProcess = @fieldParentPtr("interface", seam);
-        const d = p.gpa.create(Daemon) catch return error.CacheDaemonNotStarted;
+        const d = try p.gpa.create(Daemon);
         d.* = Daemon.listen(p.gpa, io, socket) catch |err| {
             p.gpa.destroy(d);
-            return if (err == error.Canceled) error.Canceled else error.CacheDaemonNotStarted;
+            return switch (err) {
+                error.Canceled => error.Canceled,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.CacheDaemonNotStarted,
+            };
         };
         {
             var guard = p.daemons.acquire(io) catch |err| {
@@ -458,10 +462,10 @@ pub const InProcess = struct {
                 return err;
             };
             defer guard.deinit(io);
-            guard.value().append(p.gpa, d) catch {
+            guard.value().append(p.gpa, d) catch |err| {
                 d.deinit();
                 p.gpa.destroy(d);
-                return error.CacheDaemonNotStarted;
+                return err;
             };
         }
         p.group.concurrent(io, serve, .{d}) catch {
@@ -538,6 +542,28 @@ test "a daemon that ends lets go of a client it never accepted, whether its time
         } else try d.run();
         try expectLetGo(io, second.borrow().*);
     }
+}
+
+test "a daemon that has no memory to start says so, and is started once there is some" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const socket = try testSocket(gpa, io, tmp.dir);
+    defer gpa.free(socket);
+    for (0..16) |at| {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = at });
+        var daemons: InProcess = .init(failing.allocator(), io);
+        defer daemons.deinit();
+        const started = daemons.starter().start(io, socket);
+        if (!failing.has_induced_failure) {
+            try std.testing.expect(at != 0);
+            break try started;
+        }
+        try expect.failure(error.OutOfMemory, started);
+        failing.fail_index = std.math.maxInt(usize);
+        try daemons.starter().start(io, socket);
+    } else return error.TestUnexpectedResult;
 }
 
 test "a daemon that ended leaves alone the socket of one started since at its path" {

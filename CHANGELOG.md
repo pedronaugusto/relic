@@ -21,6 +21,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.Rules` gains `sparse`, which has no default: the sparse patterns `addAll` goes by. `Repository.loadWorktree` reads them. Migration: `.sparse = null` in rules built by hand, which leaves nothing out.
 - `worktree.ignore.Checker` is relic's own and is made with a `worktree.attributes.From`. Migration: as for `addDirectory`.
 - `worktree.list`, which is `worktree.engine.list`, takes a `worktree.Inputs`. Migration: `.{ .index = &index, .db = db }` for `&index`.
+- `transport.credential.Session.authorization` and `transport.credential.Session.hasInitial` may return `error.OutOfMemory`, where they said that there is no credential. Migration: `try` them.
+- `transport.credential.cache.StartError` and `transport.credential_cache_daemon.InProcess.Error` gain `OutOfMemory`, and with them `transport.credential.cache.Starter.start` and `transport.credential.cache.Starter.VTable.start`. Migration: return it from your `Starter` rather than `CacheDaemonNotStarted`; add the name to a switch without an `else`.
 
 ### Added
 
@@ -61,6 +63,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The objects a merge is made again with for `log --remerge-diff` are not synced under `core.fsync`, as git passes over them: they are thrown away.
 - In a file with many lines alike, `diff.blame`, a diff with no context (`git diff -U0`) with its counts, and a merge's combined diff name the same line as new as git does. They could name another of the like lines, and `blame` its older commit.
 - A stash keeps a file staged as new whose file is gone from the disk, as git's does, and popped without its index brings it back.
+- A request whose `Authorization` header there is no memory for fails with `error.OutOfMemory`; it was sent without one.
+- The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.
 
 ## [0.32.1] - 2026-12-27
 

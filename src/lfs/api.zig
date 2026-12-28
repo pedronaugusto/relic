@@ -1676,9 +1676,9 @@ pub const Client = struct {
         /// none or another task has had it refused since: what the shared
         /// one holds now is another, which this attempt's answer says
         /// nothing about. Holds `Client.shared`.
-        fn current(a: *const Attempt) ?*Cred {
+        fn current(a: *const Attempt) Allocator.Error!?*Cred {
             const cr = a.cred orelse return null;
-            const holds = cr.session.authorization() orelse return null;
+            const holds = try cr.session.authorization() orelse return null;
             return if (std.mem.eql(u8, holds, a.headerValue().?)) cr else null;
         }
     };
@@ -1723,7 +1723,7 @@ pub const Client = struct {
         }
         const cred_url = found.url orelse return attempt;
         const cr = try c.credentialFor(shared, scratch, cred_url);
-        if (cr.session.authorization() == null) {
+        if (try cr.session.authorization() == null) {
             // The server's challenges go to the helpers as `wwwauth[]`,
             // unless git-lfs's `credential.<url>.skipwwwauth` says not.
             const skip = gitLfsBool(try c.settings.urlGet(scratch, "credential", cred_url, "skipwwwauth"), false);
@@ -1743,7 +1743,7 @@ pub const Client = struct {
                 return c.fail("no credential for {s}", io, .{stripQuery(cred_url)}, error.AuthenticationFailed);
             }
         }
-        const h = cr.session.authorization() orelse return error.AuthenticationFailed;
+        const h = try cr.session.authorization() orelse return error.AuthenticationFailed;
         attempt.header = try secretCopy(c.gpa, h);
         attempt.cred = cr;
         return attempt;
@@ -1755,7 +1755,7 @@ pub const Client = struct {
         // The credential is the shared list's.
         var guard = try c.shared.acquire(io);
         defer guard.deinit(io);
-        const cr = attempt.current() orelse return;
+        const cr = try attempt.current() orelse return;
         if (cr.approved) return;
         cr.approved = true;
         try cr.session.setChallenges(&.{});
@@ -1789,7 +1789,7 @@ pub const Client = struct {
         var guard = try c.shared.acquire(io);
         defer guard.deinit(io);
         const shared = guard.value();
-        if (attempt.current()) |cr| {
+        if (try attempt.current()) |cr| {
             cr.approved = false;
             // git-lfs asks a helper that said `continue=1` again, and
             // rejects any other credential.

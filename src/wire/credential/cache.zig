@@ -53,7 +53,7 @@ pub const Starter = struct {
 pub const StartError = error{
     /// git's "cache daemon did not start".
     CacheDaemonNotStarted,
-} || Io.Cancelable;
+} || Allocator.Error || Io.Cancelable;
 
 /// What a client asks.
 pub const Action = enum { get, store, erase, exit };

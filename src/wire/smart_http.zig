@@ -429,7 +429,7 @@ const FilesEngine = struct {
         const state = try a.create(EarlyState);
         state.* = .{ .client = &h.here().client };
         e.request = .{ .context = state, .vtable = &EarlyState.vtable };
-        if (h.credentials.authorization()) |text| {
+        if (try h.credentials.authorization()) |text| {
             // Its own copy, as a 401 to `get` may change the session's.
             var copy = aegis.SecretBytes.init(e.arena.child_allocator, text.len) catch return error.OutOfMemory;
             copy.appendSlice(e.arena.child_allocator, text) catch {
@@ -1131,7 +1131,7 @@ const Http = struct {
         if (proxy_url.user != null) {
             h.proxy_credentials = .{ .gpa = h.gpa, .url = proxy_url };
             const session = &h.proxy_credentials.?;
-            if (!session.hasInitial()) {
+            if (!try session.hasInitial()) {
                 const filled = session.fill(h.io, h.credentialOptions()) catch |err| return h.proxyFailed(err);
                 if (!filled) return h.fail(error.ProxyAuthenticationFailed, "no password for the proxy");
             }
@@ -1344,7 +1344,7 @@ const Http = struct {
         var rate_limited: i64 = 0;
         while (true) {
             h.endRequest();
-            const authorization = h.credentials.authorization();
+            const authorization = try h.credentials.authorization();
             const arena = h.arena.allocator();
             const list = try h.headers(arena, false, authorization, false);
             const at = try h.side(h.origin);
@@ -1628,7 +1628,7 @@ const Http = struct {
                 // asks for no credential then, and refuses the one it sent.
                 try h.keepChallenges(&res.headers);
                 const refused: Refused = .{ .asked = asked, .status = status, .said = try h.serverText(res) };
-                if (h.credentials.authorization() != null and !h.credentials.multistage) return h.credentialRefused(refused);
+                if (try h.credentials.authorization() != null and !h.credentials.multistage) return h.credentialRefused(refused);
                 return h.authFailed(error.AuthenticationFailed, .refused, refused);
             },
             .forbidden => return h.authFailed(error.AuthenticationFailed, .forbidden, .{ .asked = asked, .status = status, .said = try h.serverText(res) }),
@@ -1785,7 +1785,7 @@ const Http = struct {
         try h.postWhole("0000", false);
         h.endRequest();
         const arena = h.arena.allocator();
-        const list = try h.headers(arena, true, h.credentials.authorization(), false);
+        const list = try h.headers(arena, true, try h.credentials.authorization(), false);
         h.streaming = h.here().client.begin(h.io, .{
             .method = .post,
             .url = try h.serviceUrl(arena),
@@ -1809,7 +1809,7 @@ const Http = struct {
         var refusals: u8 = 0;
         while (true) {
             h.endRequest();
-            const authorization = h.credentials.authorization();
+            const authorization = try h.credentials.authorization();
             h.in_flight = h.here().client.send(h.io, .{
                 .method = .post,
                 .url = url,

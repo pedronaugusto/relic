@@ -423,15 +423,13 @@ pub const Session = struct {
     /// The `Authorization` header's value, when a credential is known:
     /// `<authtype> <credential>` from a helper that gave one, else
     /// `Basic` over the username and password.
-    pub fn authorization(s: *Session) ?[]const u8 {
-        s.fromOrigin() catch return null;
+    pub fn authorization(s: *Session) Allocator.Error!?[]const u8 {
+        if (!try s.hasOrigin()) return null;
         if (reveal(&s.header)) |h| return h;
         if (s.authtype) |kind| if (reveal(&s.credential)) |value| {
-            var header = SecretBytes.init(s.gpa, kind.len + 1 + value.len) catch return null;
-            parts_mod.appendParts(s.gpa, &header, &.{ kind, " ", value }) catch {
-                header.deinit(s.gpa);
-                return null;
-            };
+            var header = try SecretBytes.init(s.gpa, kind.len + 1 + value.len);
+            errdefer header.deinit(s.gpa);
+            try parts_mod.appendParts(s.gpa, &header, &.{ kind, " ", value });
             s.header = header;
             return reveal(&s.header);
         };
@@ -439,7 +437,7 @@ pub const Session = struct {
         const password = reveal(&s.password) orelse return null;
         const encoder = std.base64.standard.Encoder;
         const plain_len = user.len + 1 + password.len;
-        var plain_secret = SecretBytes.init(s.gpa, plain_len) catch return null;
+        var plain_secret = try SecretBytes.init(s.gpa, plain_len);
         defer plain_secret.deinit(s.gpa);
         plain_secret.resizeWithinCapacity(plain_len) catch aegis.assert.never("the owner was made with exactly this capacity");
         const plain = plain_secret.exposeMut();
@@ -447,7 +445,7 @@ pub const Session = struct {
         plain[user.len] = ':';
         @memcpy(plain[user.len + 1 ..], password);
         const header_len = "Basic ".len + encoder.calcSize(plain_len);
-        var header = SecretBytes.init(s.gpa, header_len) catch return null;
+        var header = try SecretBytes.init(s.gpa, header_len);
         header.resizeWithinCapacity(header_len) catch aegis.assert.never("the owner was made with exactly this capacity");
         const text = header.exposeMut();
         @memcpy(text[0.."Basic ".len], "Basic ");
@@ -458,9 +456,18 @@ pub const Session = struct {
 
     /// Whether a credential is in hand before any helper was asked: the
     /// one the URL carries.
-    pub fn hasInitial(s: *Session) bool {
-        s.fromOrigin() catch return false;
-        return s.hasCredential();
+    pub fn hasInitial(s: *Session) Allocator.Error!bool {
+        return try s.hasOrigin() and s.hasCredential();
+    }
+
+    /// Whether the session has the parts it is for. One whose URL is unsafe
+    /// has none, which `fill` says.
+    fn hasOrigin(s: *Session) Allocator.Error!bool {
+        s.fromOrigin() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        return true;
     }
 
     /// git's `credential_next_state`: the state the helpers last answered
@@ -957,6 +964,7 @@ pub const Session = struct {
             if (cache_daemon) |starter| {
                 starter.start(io, socket) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
+                    error.OutOfMemory => return error.OutOfMemory,
                     error.CacheDaemonNotStarted => return failed,
                 };
             } else if (!try startGitDaemon(s.gpa, io, programs, socket)) return failed;
@@ -1592,7 +1600,7 @@ test "a URL whose user decodes to a newline is refused before any helper is aske
         // `ProgramsNotGranted`.
         try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config, .programs = null }));
         try expect.failure(error.CredentialValueUnsafe, session.fill(testing.io, .{ .config = &config, .programs = null }));
-        try testing.expect(session.authorization() == null);
+        try testing.expect(try session.authorization() == null);
         try expect.equal(@as(usize, 0), session.asked.items.len);
     }
 }
@@ -1629,7 +1637,7 @@ test "a refused credential is forgotten even when a helper cannot be told" {
     defer config.deinit();
     var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://ada:secret@example.com/r.git") };
     defer session.deinit();
-    try testing.expect(session.hasInitial());
+    try testing.expect(try session.hasInitial());
     try expect.failure(error.ProgramsNotGranted, session.reject(testing.io, .{ .config = &config, .programs = null }));
     try testing.expect(session.password == null);
     try testing.expect(session.username == null);
@@ -1639,7 +1647,7 @@ test "a refused credential is forgotten even when a helper cannot be told" {
 test "a helper's url that cannot be read leaves the session to be asked again, as whole as it was" {
     var session: Session = .{ .gpa = testing.allocator, .url = try url_mod.Url.parse("https://h/r") };
     defer session.deinit();
-    try testing.expect(!session.hasInitial());
+    try testing.expect(!try session.hasInitial());
     for ([_][]const u8{ "url=nope\n", "url=https://h%0a/\n" }) |answer| {
         try expect.failure(error.InvalidCredentialAnswer, session.readAnswer(answer));
         try testing.expectEqualStrings("https", session.protocol.?);
@@ -1672,15 +1680,49 @@ test "a session whose parts could not be read for want of memory reads them at i
             var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
             var session: Session = .{ .gpa = failing.allocator(), .url = try url_mod.Url.parse("https://ada@h/r"), .origin = origin };
             defer session.deinit();
-            // Says no for a failure as for no credential.
-            try testing.expect(!session.hasInitial());
-            const failed = failing.has_induced_failure;
+            const failed = if (session.hasInitial()) |has| failed: {
+                try testing.expect(!has);
+                break :failed false;
+            } else |err| failed: {
+                try testing.expect(err == error.OutOfMemory);
+                break :failed true;
+            };
+            try testing.expect(failed == failing.has_induced_failure);
             failing.fail_index = std.math.maxInt(usize);
             try expect.failure(error.CredentialsUnavailable, session.fill(testing.io, .{ .programs = null }));
             try testing.expectEqualStrings("https", session.protocol.?);
             try testing.expectEqualStrings("h", session.host.?);
             try testing.expectEqualStrings("ada", session.username.?);
             if (!failed) break;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
+test "a credential's header is made, or memory ran out: never no header for a credential that is there" {
+    const Case = struct { answer: []const u8, header: []const u8 };
+    for ([_]Case{
+        .{ .answer = "username=ada\npassword=secret\n", .header = "Basic YWRhOnNlY3JldA==" },
+        .{ .answer = "capability[]=authtype\nauthtype=Bearer\ncredential=token\n", .header = "Bearer token" },
+    }) |case| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        for (0..64) |at| {
+            var session: Session = .{ .gpa = failing.allocator(), .url = try url_mod.Url.parse("https://h/r") };
+            defer session.deinit();
+            try testing.expect(!try session.hasInitial());
+            try testing.expect(try session.readAnswer(case.answer));
+            // This one alone is refused.
+            failing.fail_index = failing.alloc_index + at;
+            failing.has_induced_failure = false;
+            defer failing.fail_index = std.math.maxInt(usize);
+            const made = session.authorization();
+            if (!failing.has_induced_failure) {
+                try testing.expect(at != 0);
+                try testing.expectEqualStrings(case.header, (try made).?);
+                break;
+            }
+            try expect.failure(error.OutOfMemory, made);
+            failing.fail_index = std.math.maxInt(usize);
+            try testing.expectEqualStrings(case.header, (try session.authorization()).?);
         } else return error.TestUnexpectedResult;
     }
 }
@@ -1725,5 +1767,5 @@ fn fuzzAnswer(_: void, case: *shakedown.Case) anyerror!void {
         error.CredentialValueUnsafe => {},
         else => |e| return e,
     };
-    _ = session.authorization();
+    _ = try session.authorization();
 }
