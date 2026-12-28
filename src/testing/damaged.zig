@@ -4,6 +4,7 @@
 //! status and a file is compared.
 //! Where relic is meant to answer otherwise is in `on_purpose`.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const Io = std.Io;
@@ -76,7 +77,7 @@ const OnPurpose = struct {
 
     fn find(all: []OnPurpose, path: []const u8, damage: Damage, q: Question, relic: ?anyerror) bool {
         for (all) |*one| {
-            if (!std.mem.eql(u8, one.path, path) or one.relic != relic) continue;
+            if (!std.mem.eql(u8, one.path, path) or !same(one.relic, relic)) continue;
             if (std.mem.findScalar(Damage, one.damages, damage) == null) continue;
             if (std.mem.findScalar(Question, one.questions, q) == null) continue;
             one.seen = true;
@@ -84,10 +85,32 @@ const OnPurpose = struct {
         }
         return false;
     }
+
+    /// Unwrapped, as Zig 0.17.1's own x86_64 backend, a Debug build's on
+    /// Linux, compares two optional errors by a byte that is in neither.
+    fn same(a: ?anyerror, b: ?anyerror) bool {
+        const one = a orelse return b == null;
+        const other = b orelse return false;
+        return one == other;
+    }
 };
 
-/// `commit` is the path of `HEAD`'s commit.
-fn onPurpose(commit: []const u8) [5]OnPurpose {
+/// The files git may meet damaged, whose names the fixture decides.
+const Named = struct {
+    /// `HEAD`'s commit.
+    commit: []const u8,
+    pack_index: []const u8,
+};
+
+/// `directory_size` is what a stat says of an empty directory, null where git
+/// cannot open one.
+fn onPurpose(named: Named, directory_size: ?u64) [7]OnPurpose {
+    const size = directory_size orelse 0;
+    // Each less than what git asks of such a file with SHA-1 names: a header
+    // of 8 bytes and four chunks of 12, the fan-out, a hash; the fan-out and
+    // two hashes.
+    const graph_mapped = size >= 8 + 4 * 12 + 4 * 256 + 20;
+    const index_mapped = size >= 4 * 256 + 2 * 20;
     return .{
         // git's status takes a HEAD that names no ref, and a branch it cannot
         // read, for a branch with no commit yet: every file is then new.
@@ -100,7 +123,13 @@ fn onPurpose(commit: []const u8) [5]OnPurpose {
         .{ .path = ".git/packed-refs", .damages = &.{.changed}, .questions = &.{ .head, .log, .status, .file }, .relic = error.ReplaceRefsUnreadable },
         // The object's header says that it is a commit, and no more of it is
         // read for its name. Whatever reads the commit fails.
-        .{ .path = commit, .damages = &.{.changed}, .questions = &.{.head}, .relic = null },
+        .{ .path = named.commit, .damages = &.{.changed}, .questions = &.{.head}, .relic = null },
+        // git takes the size a directory has for a file's: too small, it
+        // passes over it as relic does, and else it maps it, which no system
+        // lets it, and dies. The size is the filesystem's: 64 bytes on APFS,
+        // 4096 on ext4.
+        .{ .path = ".git/objects/info/commit-graph", .damages = &.{.directory}, .questions = &.{ .head, .log, .status }, .relic = null, .seen = !graph_mapped },
+        .{ .path = named.pack_index, .damages = &.{.directory}, .questions = &.{ .head, .log, .status, .file }, .relic = null, .seen = !index_mapped },
     };
 }
 
@@ -216,6 +245,16 @@ fn packFile(arena: Allocator, io: Io, git: *testgit.Repo, ending: []const u8) ![
     return error.FileNotFound;
 }
 
+/// What a stat says of an empty directory where the repository is; null on
+/// Windows, where git opens none.
+fn emptyDirectorySize(io: Io, dir: Io.Dir) !?u64 {
+    if (builtin.target.os.tag == .windows) return null;
+    try dir.createDir(io, ".git/empty", .default_dir);
+    const found = try dir.statFile(io, ".git/empty", .{});
+    try dir.deleteDir(io, ".git/empty");
+    return found.size;
+}
+
 fn put(io: Io, dir: Io.Dir, path: []const u8, bytes: ?[]const u8, damage: Damage) !void {
     dir.deleteFile(io, path) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -247,7 +286,7 @@ test "a repository with one file damaged answers as git does" {
         try loose(arena, io, &git, "HEAD^{tree}"),
         try loose(arena, io, &git, "HEAD:d/b"),
     };
-    var on_purpose = onPurpose(files[10]);
+    var on_purpose = onPurpose(.{ .commit = files[10], .pack_index = files[9] }, try emptyDirectorySize(io, git.dir));
     var apart: u32 = 0;
     var asked: u32 = 0;
     for (files) |path| {
