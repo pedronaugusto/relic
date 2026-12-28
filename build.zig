@@ -382,13 +382,21 @@ pub fn dev(b: *std.Build, tools: type) void {
         "long-comparison",
         "Draw many times the cases of the generated comparison with git, which takes minutes a test (with a longer --test-timeout)",
     ) orelse false;
+    // The hardened run is ReleaseSafe's suite again, on an allocator that finds a use of memory
+    // given back: what it looks for is in the code a test reaches, not in how often it does. So it
+    // and ReleaseFast's run leave out below what only repeats, and so does the interrupted suite in
+    // ReleaseFast (`one_in`, src/testing/interrupted.zig). ReleaseSafe on Linux runs all of it in the
+    // same tiers, and that is what lets these two: nothing goes from there.
+    const hardened = b.user_input_options.contains("ci-hardened") and !b.user_input_options.contains("ci-tsan");
     // The ref formats the comparisons with git run in: both by default, and
-    // a tier that leaves one to another tier says which it runs.
+    // a tier that leaves one to another tier says which it runs. ReleaseFast's
+    // run and the hardened one take one each, beside ReleaseSafe's of both.
+    const formats_not_given: RefFormats = if (hardened) .reftable else if (optimize == .fast) .files else .both;
     const ref_formats = b.option(
         RefFormats,
         "ref-formats",
-        "The ref formats the comparisons with git run in: files, reftable or both (the default)",
-    ) orelse .both;
+        "The ref formats the comparisons with git run in: files, reftable or both (the default, but for a ReleaseFast build, files, and the hardened run, reftable)",
+    ) orelse formats_not_given;
     build_options.addOption(RefFormats, "ref_formats", ref_formats);
     // The crash sweeps (`src/testing/crash.zig`) run where they can find
     // something: ReleaseFast is ReleaseSafe's code with fewer checks, and
@@ -398,8 +406,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     const crash_sweeps = optimize != .fast and !b.user_input_options.contains("ci-coverage") and (!on_mac or optimize == .debug);
     build_options.addOption(bool, "crash_sweeps", crash_sweeps);
     build_options.addOption(bool, "quick_crash_sweeps", crash_sweeps and on_mac);
-    // FreeBSD runs five (`few` there): its names are Linux's, and only its syncs, a plain fsync of a file or a directory at every strength, are its own.
-    build_options.addOption(bool, "few_crash_sweeps", crash_sweeps and target.result.os.tag == .freebsd);
+    // FreeBSD runs five (`few` there): its names are Linux's, and only its syncs, a plain fsync of a file or a directory at every strength, are its own. The hardened run has the same five: a sweep is one operation, crashed at each of its writes.
+    build_options.addOption(bool, "few_crash_sweeps", crash_sweeps and (target.result.os.tag == .freebsd or hardened));
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has

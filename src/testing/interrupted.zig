@@ -345,8 +345,9 @@ fn tellApart(trace: []const u8, at: u64) void {
 
 /// Linux tries every point. The points are in relic's own code, so the other
 /// systems, slower at the files each run makes, try one step in eleven, in
-/// `pieces` places spread over the operation.
-const one_in: u32 = if (builtin.target.os.tag == .linux) 1 else 11;
+/// `pieces` places spread over the operation; so does ReleaseFast, which is
+/// ReleaseSafe's code with fewer checks.
+const one_in: u32 = if (builtin.target.os.tag == .linux and builtin.optimize != .fast) 1 else 11;
 const pieces: u32 = if (one_in == 1) 1 else 4;
 
 /// `op` stopped at the points of `part`: a short operation is one test, a long
