@@ -1,6 +1,7 @@
 //! Public rev_walk namespace. Implementation is in `walk/walk.zig`.
 
 pub const bisect = @import("rev_walk/bisect.zig");
+pub const cherry = @import("rev_walk/cherry.zig");
 pub const describe = @import("rev_walk/describe.zig");
 pub const fork_point = @import("rev_walk/fork_point.zig");
 pub const follow = @import("rev_walk/follow.zig");
@@ -24,6 +25,9 @@ pub const Virtual = @import("walk/walk.zig").Virtual;
 pub const mergeBasesMany = @import("walk/walk.zig").mergeBasesMany;
 pub const mergeBase = @import("walk/walk.zig").mergeBase;
 pub const isAncestor = @import("walk/walk.zig").isAncestor;
+pub const Compared = @import("walk/walk.zig").Compared;
+pub const Distance = @import("walk/walk.zig").Distance;
+pub const aheadBehind = @import("walk/walk.zig").aheadBehind;
 pub const Subset = @import("walk/walk.zig").Subset;
 pub const reachableSubset = @import("walk/walk.zig").reachableSubset;
 pub const object = @import("walk.zig").object;

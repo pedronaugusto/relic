@@ -32,6 +32,7 @@ const diff = @import("diff.zig");
 const driver = @import("driver.zig");
 const parallax = @import("parallax");
 const attributes = @import("../patterns.zig").attributes;
+const pathspec = @import("../patterns.zig").pathspec;
 const rev_walk = @import("../walk/walk.zig");
 
 const Oid = hash.Oid;
@@ -74,14 +75,27 @@ pub fn ofCommit(gpa: Allocator, io: Io, db: *odb_mod.Odb, commit_oid: Oid, drive
 /// The patch id of the change from `old` to `new`, either of which may be
 /// the empty tree.
 pub fn ofTrees(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: diff.TreeInputs, drivers: driver.Drivers) Self.Error!Oid {
-    return summed(gpa, io, db, inputs, drivers);
+    return summed(gpa, io, db, inputs, .{ .drivers = drivers });
 }
 
 /// git's header-only patch id of the change from `old` to `new`: the paths
 /// and the modes it changes, no file read. Two changes with one patch id
 /// have one of these.
 pub fn headerOfTrees(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: diff.TreeInputs) Self.Error!Oid {
-    return summed(gpa, io, db, inputs, null);
+    return summed(gpa, io, db, inputs, .{});
+}
+
+/// The trees `commit` goes between, or `null` for a merge, which has no
+/// patch id.
+pub fn changeOf(gpa: Allocator, io: Io, db: *odb_mod.Odb, commit: rev_walk.Commit) Self.Error!?diff.TreeInputs {
+    if (commit.parents.len > 1) return null;
+    if (commit.parents.len == 0) return .{ .old = null, .new = commit.tree };
+    const found = try db.read(io, commit.parents[0]);
+    defer db.allocator().free(found.bytes);
+    if (found.type != .commit) return error.NotACommit;
+    var parent = try object.Commit.parse(gpa, db.objectFormat(), found.bytes);
+    defer parent.deinit();
+    return .{ .old = parent.tree, .new = commit.tree };
 }
 
 /// git's `struct patch_ids`: the changes some commits make, to ask of
@@ -92,6 +106,9 @@ pub const Ids = struct {
     arena: Allocator,
     /// What says which files are a driver's, for every change read.
     drivers: driver.Drivers,
+    /// Compare only what these name of each change. Set before the first is
+    /// added.
+    paths: ?*const pathspec.Pathspec = null,
     slots: std.AutoHashMapUnmanaged([hash.max_raw_len]u8, Slot) = .empty,
 
     /// The changes with one header-only id.
@@ -109,7 +126,7 @@ pub const Ids = struct {
 
     /// Add the change from `change.old` to `change.new`.
     pub fn add(ids: *Ids, gpa: Allocator, io: Io, db: *odb_mod.Odb, change: diff.TreeInputs) Self.Error!void {
-        const header = try headerOfTrees(gpa, io, db, change);
+        const header = try summed(gpa, io, db, change, .{ .paths = ids.paths });
         const slot = try ids.slots.getOrPut(ids.arena, header.bytes);
         if (!slot.found_existing) slot.value_ptr.* = .{};
         try slot.value_ptr.pending.append(ids.arena, change);
@@ -118,12 +135,12 @@ pub const Ids = struct {
     /// Whether a change added has the patch id of `change`.
     pub fn has(ids: *Ids, gpa: Allocator, io: Io, db: *odb_mod.Odb, change: diff.TreeInputs) Self.Error!bool {
         if (ids.slots.count() == 0) return false;
-        const header = try headerOfTrees(gpa, io, db, change);
+        const header = try summed(gpa, io, db, change, .{ .paths = ids.paths });
         const slot = ids.slots.getPtr(header.bytes) orelse return false;
-        const id = try ofTrees(gpa, io, db, change, ids.drivers);
+        const id = try summed(gpa, io, db, change, .{ .drivers = ids.drivers, .paths = ids.paths });
         if (slot.whole.contains(id.bytes)) return true;
         while (slot.pending.items.len != 0) {
-            const known = try ofTrees(gpa, io, db, slot.pending.items[slot.pending.items.len - 1], ids.drivers);
+            const known = try summed(gpa, io, db, slot.pending.items[slot.pending.items.len - 1], .{ .drivers = ids.drivers, .paths = ids.paths });
             try slot.whole.put(ids.arena, known.bytes, {});
             _ = slot.pending.pop();
             if (known.eql(id)) return true;
@@ -132,17 +149,23 @@ pub const Ids = struct {
     }
 };
 
-/// The hashes of the files changed, summed: their headers alone without
-/// `drivers`.
-fn summed(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: diff.TreeInputs, drivers: ?driver.Drivers) Error!Oid {
-    var changes = try diff.tree(gpa, io, db, inputs, .{});
+/// What of a change is hashed.
+const Part = struct {
+    /// `null` hashes the headers alone.
+    drivers: ?driver.Drivers = null,
+    paths: ?*const pathspec.Pathspec = null,
+};
+
+/// The hashes of the files changed, summed.
+fn summed(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: diff.TreeInputs, what: Part) Error!Oid {
+    var changes = try diff.tree(gpa, io, db, inputs, .{ .paths = what.paths });
     defer changes.deinit();
     var result: [hash.max_raw_len]u8 = @splat(0);
     const raw_len = db.objectFormat().rawLen();
     for (changes.items) |change| {
         var h: hash.Hasher = .init(db.objectFormat());
         hashHeader(&h, change);
-        if (drivers) |d| try hashContent(gpa, io, db, &h, change, d);
+        if (what.drivers) |d| try hashContent(gpa, io, db, &h, change, d);
         const part = h.final();
         // Summed byte by byte with a carry, from the first byte up.
         var carry: u16 = 0;

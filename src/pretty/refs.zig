@@ -1473,23 +1473,10 @@ pub const Listing = struct {
     /// `base`, and how many behind, each one's own past their merge bases,
     /// as `git rev-list --left-right --count` has them. That walk ends by
     /// the commits' dates, and can count one both have where a date is later
-    /// than those of the commits that lead to it. With the other tip hidden instead, a walk stops
-    /// before the mark reaches what both have, where the other side's dates
-    /// are old.
+    /// than those of the commits that lead to it.
     fn apart(l: *Listing, tip: Oid, base: Oid) ErrorNamespace.Error![2]usize {
-        if (tip.eql(base)) return .{ 0, 0 };
-        const bases = try rev_walk.mergeBases(l.gpa, l.io, l.repo.objectDatabase(), .{ .a = tip, .b = base }, .{});
-        defer l.gpa.free(bases);
-        return .{ try l.countPast(tip, bases), try l.countPast(base, bases) };
-    }
-
-    /// How many commits `tip` reaches that none of `bases` does.
-    fn countPast(l: *Listing, tip: Oid, bases: []const Oid) ErrorNamespace.Error!usize {
-        var walk = rev_walk.Walk.init(l.gpa, l.repo.objectDatabase());
-        defer walk.deinit();
-        for (bases) |base| try walk.hide(base);
-        try walk.push(tip);
-        return walk.count(l.io);
+        const counted = try rev_walk.aheadBehind(l.gpa, l.io, l.repo.objectDatabase(), .{ .tip = tip, .base = base });
+        return .{ counted.ahead, counted.behind };
     }
 
     /// git's `get_branch_base_for_tip`: of `bases`, the one whose

@@ -77,6 +77,10 @@ pub const Commit = struct {
     /// against the parents that matter, git's `TREESAME`. `git rev-list --
     /// <paths>` leaves such a commit out; it stays here, marked.
     treesame: bool = false,
+    /// Reached from the left of `<a>...<b>`, git's `<` under
+    /// `--left-right`: from a commit `Walk.pushLeft` gave. Any other is on
+    /// the right.
+    left: bool = false,
 };
 
 /// A history walk: `git rev-list`'s own, from the commits pushed, less
@@ -159,7 +163,7 @@ pub const Walk = struct {
     /// step that failed goes on from it.
     taken: ?*Node = null,
 
-    const Pending = struct { oid: Oid, hidden: bool };
+    const Pending = struct { oid: Oid, hidden: bool, left: bool = false };
 
     const Node = struct {
         oid: Oid,
@@ -173,6 +177,8 @@ pub const Walk = struct {
         uninteresting: bool = false,
         /// Given hidden: git's `BOTTOM`.
         bottom: bool = false,
+        /// git's `SYMMETRIC_LEFT`.
+        left: bool = false,
         treesame: bool = false,
         /// One of `ancestry_path`, or reached from one through commits
         /// walked: git's `ANCESTRY_PATH`.
@@ -218,6 +224,13 @@ pub const Walk = struct {
         try walk.pending.append(walk.gpa, .{ .oid = oid, .hidden = false });
     }
 
+    /// Start from this commit, as the left side: `<a>` in `<a>...<b>`,
+    /// whose merge bases the caller hides, as `rev_parse.range` does.
+    pub fn pushLeft(walk: *Walk, oid: Oid) Allocator.Error!void {
+        walk.prepared = false;
+        try walk.pending.append(walk.gpa, .{ .oid = oid, .hidden = false, .left = true });
+    }
+
     /// Leave this commit and everything it reaches out of the walk.
     pub fn hide(walk: *Walk, oid: Oid) Allocator.Error!void {
         walk.prepared = false;
@@ -229,7 +242,7 @@ pub const Walk = struct {
     pub fn add(walk: *Walk, range: Range) Allocator.Error!void {
         try walk.pending.ensureUnusedCapacity(walk.gpa, range.starts.len);
         walk.prepared = false;
-        for (range.starts) |start| walk.pending.appendAssumeCapacity(.{ .oid = start.oid, .hidden = start.hidden });
+        for (range.starts) |start| walk.pending.appendAssumeCapacity(.{ .oid = start.oid, .hidden = start.hidden, .left = start.left });
     }
 
     fn nodeOf(walk: *Walk, oid: Oid) ErrorNamespace.Error!*Node {
@@ -291,6 +304,7 @@ pub const Walk = struct {
             if (n.uninteresting) p.uninteresting = true;
             // git passes its flag to the parents of a commit it keeps.
             if (n.ancestry and !n.uninteresting) p.ancestry = true;
+            if (n.left and !n.uninteresting) p.left = true;
             walk.parse(io, p) catch |err| switch (err) {
                 // git's `process_parents` passes over a parent that is not
                 // here below a hidden commit: nothing there is wanted.
@@ -392,6 +406,7 @@ pub const Walk = struct {
         for (walk.pending.items) |given| {
             const n = try walk.nodeOf(given.oid);
             try walk.parse(io, n);
+            if (given.left) n.left = true;
             if (given.hidden) {
                 n.uninteresting = true;
                 n.bottom = true;
@@ -476,7 +491,7 @@ pub const Walk = struct {
     }
 
     fn commitOf(n: *const Node) Commit {
-        return .{ .oid = n.oid, .parents = n.parents, .time = n.time, .tree = n.tree.?, .treesame = n.treesame };
+        return .{ .oid = n.oid, .parents = n.parents, .time = n.time, .tree = n.tree.?, .treesame = n.treesame, .left = n.left };
     }
 
     /// git's `limit_to_ancestry`: the commits in `list` that reach one of
@@ -603,8 +618,9 @@ pub const Walk = struct {
 pub const Range = struct {
     pub const Error = ErrorNamespace.Error;
 
-    /// A commit to walk from, or one `hidden` with all it reaches.
-    pub const Start = struct { oid: Oid, hidden: bool };
+    /// A commit to walk from, or one `hidden` with all it reaches; `left`
+    /// for the first of `<a>...<b>`.
+    pub const Start = struct { oid: Oid, hidden: bool, left: bool = false };
 
     gpa: Allocator,
     /// The commits, in git's order.
@@ -673,6 +689,43 @@ pub fn isAncestor(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Ancestry, op
     }
     try painter.paintFrom(ancestor, &.{descendant}, &found, min_generation);
     return painter.flagsOf(ancestor).parent2;
+}
+
+/// The two commits `aheadBehind` compares.
+pub const Compared = struct { tip: Oid, base: Oid };
+
+/// How far two commits are apart.
+pub const Distance = struct {
+    /// How many commits `tip` reaches that `base` does not.
+    ahead: usize,
+    /// How many `base` reaches that `tip` does not.
+    behind: usize,
+};
+
+/// `git rev-list --left-right --count <tip>...<base>`: how many commits
+/// `inputs.tip` is ahead of `inputs.base`, and how many behind, as `git
+/// status` tells a branch and its upstream.
+///
+/// Each side is counted past the merge bases. With the other commit hidden
+/// instead, a walk stops before the mark reaches what both have, where the
+/// other side's dates are old. Past the bases the walk still ends by the
+/// commits' dates, as git's does, and can count one both have where a date
+/// is later than those of the commits that lead to it; `for-each-ref`'s
+/// `%(ahead-behind)` counts without them.
+pub fn aheadBehind(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Compared) Self.Error!Distance {
+    var apart: Distance = .{ .ahead = 0, .behind = 0 };
+    if (inputs.tip.eql(inputs.base)) return apart;
+    const bases = try mergeBases(gpa, io, db, .{ .a = inputs.tip, .b = inputs.base }, .{});
+    defer gpa.free(bases);
+    var walk: Walk = .init(gpa, db);
+    defer walk.deinit();
+    for (bases) |base| try walk.hide(base);
+    try walk.pushLeft(inputs.tip);
+    try walk.push(inputs.base);
+    while (try walk.next(io)) |commit| {
+        if (commit.left) apart.ahead += 1 else apart.behind += 1;
+    }
+    return apart;
 }
 
 /// What `reachableSubset` asks: which of `to` any of `from` reaches.

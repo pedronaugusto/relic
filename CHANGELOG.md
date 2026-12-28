@@ -37,6 +37,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.sequencer.ResetOptions.target_name` is what the reflog says a merge reset moved to, as `git reset --merge topic` says `topic`.
 - `transport.remotes`: `add`, `rename`, `remove` and `setUrl`, `git remote`'s changes to a repository's remotes with their refs, logs and settings.
 - `config.Config.replaceIn`, and `replace` in `repo.Repository.ConfigEdit`: every setting of a name that has one value given another, where it stands.
+- `rev_walk.cherry`: `git cherry`, and which commits of `<a>...<b>` make a change both sides make, for `--cherry-pick` and `--cherry-mark`.
+- `rev_walk.Commit.left` and `rev_walk.Walk.pushLeft`: `--left-right`; `repo.rev_parse.range` tells the left of `<a>...<b>`.
+- `rev_walk.aheadBehind`: how many commits one commit is ahead of another, and how many behind.
+- `diff.patch_id.changeOf` and `diff.patch_id.Ids.paths`: a commit's change, and patch ids of what some paths name.
 - `config.Config.hasSectionIn`: whether a file has a section that its edits find.
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 

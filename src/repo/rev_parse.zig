@@ -277,7 +277,7 @@ const Resolver = struct {
             defer r.gpa.free(bases);
             for (bases) |base| try starts.append(r.gpa, .{ .oid = base, .hidden = true });
         }
-        try starts.append(r.gpa, .{ .oid = a_commit, .hidden = !symmetric });
+        try starts.append(r.gpa, .{ .oid = a_commit, .hidden = !symmetric, .left = symmetric });
         try starts.append(r.gpa, .{ .oid = b_commit, .hidden = false });
         return true;
     }

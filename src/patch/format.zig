@@ -949,7 +949,7 @@ fn selectCommits(gpa: Allocator, a: Allocator, io: Io, db: *odb_mod.Odb, range: 
         count += 1;
         if (options.cover_letter != null) try parents.appendSlice(a, c.parents);
         if (upstream.slots.count() != 0) {
-            if (try changeOf(gpa, io, db, c)) |change| {
+            if (try patch_id.changeOf(gpa, io, db, c)) |change| {
                 if (try upstream.has(gpa, io, db, change)) continue;
             }
         }
@@ -988,24 +988,8 @@ fn upstreamChanges(gpa: Allocator, io: Io, db: *odb_mod.Odb, range: Range, out: 
     try back.push(range.upstream.?);
     try back.hide(range.tip);
     while (try back.next(io)) |c| {
-        if (try changeOf(gpa, io, db, c)) |change| try out.add(gpa, io, db, change);
+        if (try patch_id.changeOf(gpa, io, db, c)) |change| try out.add(gpa, io, db, change);
     }
-}
-
-/// The trees `c` goes between, or `null` for a merge, which has no patch
-/// id.
-fn changeOf(gpa: Allocator, io: Io, db: *odb_mod.Odb, c: rev_walk.Commit) Error!?diff.TreeInputs {
-    if (c.parents.len > 1) return null;
-    return .{ .old = if (c.parents.len == 1) try treeOf(gpa, io, db, c.parents[0]) else null, .new = c.tree };
-}
-
-fn treeOf(gpa: Allocator, io: Io, db: *odb_mod.Odb, oid: Oid) Error!Oid {
-    const found = try db.read(io, oid);
-    defer db.allocator().free(found.bytes);
-    if (found.type != .commit) return error.NotACommit;
-    var c = try object.Commit.parse(gpa, db.objectFormat(), found.bytes);
-    defer c.deinit();
-    return c.tree;
 }
 
 fn emptySeries(gpa: Allocator, arena: *std.heap.ArenaAllocator, directory: []const u8) Series {
