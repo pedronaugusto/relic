@@ -4,6 +4,7 @@
 //! fsmonitor daemon's connection are made here and nowhere else in `src/checkout`; what reads
 //! the bytes these hand back parses them as the input they are.
 const std = @import("std");
+const disk_names = @import("../fs.zig").disk_names;
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const unix_socket = @import("../fs/unix_socket.zig");
@@ -29,6 +30,7 @@ pub const Limit = enum {
 
 /// The file at `path` under `dir`, at most `limit`'s bytes, owned by the caller.
 pub fn file(io: Io, dir: Io.Dir, path: []const u8, gpa: Allocator, limit: Limit) aegis.own.ReadFileError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, path, gpa, limit.bytes());
 }
 
@@ -38,6 +40,7 @@ pub const max_link_len = 4096;
 
 /// The target of the symbolic link at `path` under `dir`, in `buffer`.
 pub fn link(io: Io, dir: Io.Dir, path: []const u8, buffer: *[max_link_len]u8) Io.Dir.ReadLinkError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     const len = try dir.readLink(io, path, buffer);
     return buffer[0..len];
 }

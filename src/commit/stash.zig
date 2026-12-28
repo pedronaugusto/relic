@@ -54,6 +54,7 @@ const diff = @import("../diff/diff.zig");
 const hooks = @import("../hooks.zig");
 const head_mod = @import("../repo/head.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const ignore = @import("../patterns.zig").ignore;
 const attributes = @import("../patterns.zig").attributes;
 const pathspec_mod = @import("../patterns.zig").pathspec;
@@ -976,7 +977,7 @@ fn collectUntracked(ctx: *Ctx, options: PushOptions, out: *std.ArrayList([]const
         if (found.kind == .directory) {
             // A directory reported whole: an ignored one, whose files `--all`
             // takes one by one, or one holding a repository of its own.
-            if (ctx.wt.get().access(ctx.io, try ctx.arena.print("{s}/.git", .{e.path}), .{})) |_| {
+            if (disk_names.access(ctx.io, ctx.wt.get(), try ctx.arena.print("{s}/.git", .{e.path}))) |_| {
                 if (options.refusal) |r| r.set(e.path);
                 return error.NestedRepository;
             } else |err| switch (err) {

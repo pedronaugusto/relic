@@ -26,6 +26,7 @@ const builtin = @import("builtin");
 
 const platstat = @import("stat.zig");
 const platform = @import("platform.zig");
+const disk_names = @import("disk_names.zig");
 const input = @import("input.zig");
 
 test {
@@ -694,6 +695,7 @@ pub const Followed = airlock.Stat;
 /// component of 256 bytes or more for the caller's bug on Linux and panics.
 /// A name a listing of `dir` gave, or a fixed one, can go to either.
 pub fn statFollowing(io: Io, dir: Io.Dir, sub_path: []const u8) Self.StatError!Followed {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     return airlock.stat(io, dir, sub_path, .{ .follow_symlinks = true });
 }
 
@@ -1169,7 +1171,7 @@ pub fn removeLeftoverTree(io: Io, dir: Io.Dir, name: []const u8) void {
 /// failure is the answer: one still holding something, one gone, or one the
 /// system refuses stays. Returns whether it went; a cancel is the caller's.
 pub fn removeIfEmpty(io: Io, dir: Io.Dir, sub_path: []const u8) Io.Cancelable!bool {
-    dir.deleteDir(io, sub_path) catch |err| switch (err) {
+    disk_names.deleteDir(io, dir, sub_path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };
@@ -1190,7 +1192,7 @@ pub fn removeEmptyTree(io: Io, dir: Io.Dir, sub_path: []const u8) RemoveEmptyTre
     // keeps doing so, or a directory that is empty and will not go, is in
     // the way.
     for (0..3) |_| {
-        dir.deleteDir(io, sub_path) catch |err| switch (err) {
+        disk_names.deleteDir(io, dir, sub_path) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return true,
             error.DirNotEmpty => {
                 if (!try removeEmptyBelow(io, dir, sub_path)) return false;
@@ -1577,7 +1579,10 @@ fn openAttributesWindows(dir: Io.Dir, sub_path: []const u8) platform.OpenAttribu
 /// A link to a directory is a directory to Windows's file calls, so there it
 /// is removed as one, the link and not what it points at, as git for
 /// Windows' `unlink` removes it.
+///
+/// A name no file on this system can have is `FileNotFound`.
 pub fn deleteFile(io: Io, dir: Io.Dir, sub_path: []const u8) Io.Dir.DeleteFileError!void {
+    if (disk_names.noFile(sub_path)) return error.FileNotFound;
     dir.deleteFile(io, sub_path) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied => {
             if (!try clearReadOnly(io, dir, sub_path)) return err;

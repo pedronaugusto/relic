@@ -4,6 +4,7 @@
 //! and nowhere else in discovery; what reads the bytes these hand back
 //! parses them as the file they are.
 const std = @import("std");
+const disk_names = @import("../fs.zig").disk_names;
 const Io = std.Io;
 
 /// How much of a file a read takes: each read names the file it reads.
@@ -29,6 +30,7 @@ pub const Limit = enum {
 /// The target of the link at `sub_path` under `dir`, at most `limit`'s
 /// bytes, read into `buffer`.
 pub fn link(io: Io, dir: Io.Dir, sub_path: []const u8, comptime limit: Limit, buffer: *[limit.bytes()]u8) Io.Dir.ReadLinkError![]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     const n = try dir.readLink(io, sub_path, buffer);
     return buffer[0..n];
 }

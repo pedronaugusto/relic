@@ -32,6 +32,7 @@ const convert = @import("../checkout/convert.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
 const three_way = @import("../merge/three_way.zig");
@@ -317,7 +318,7 @@ fn makeWay(io: Io, wt: Io.Dir, path: []const u8, mode: object.Mode, how: Mode) E
     if (mode == .gitlink) {
         if (found.kind != .directory) try fs.deleteFile(io, wt, path);
     } else if (found.kind == .directory) switch (how) {
-        .hard => try wt.deleteTree(io, path),
+        .hard => try disk_names.deleteTree(io, wt, path),
         .merge => try worktree.removeEmptyTree(io, wt, path),
     };
 }

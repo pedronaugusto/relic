@@ -53,6 +53,7 @@ const granted = @import("../repo/granted.zig");
 const blob_merge = @import("../merge/blob_merge.zig");
 const diff = @import("../diff/diff.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const safe_path = @import("../names.zig").path;
 const glob_mod = @import("../text.zig").glob;
 const rerere = @import("../merge/rerere.zig");
@@ -2075,7 +2076,7 @@ fn setAside(st: *State, entry: *Entry, written: *const std.StringHashMapUnmanage
     try st.aside.ensureUnusedCapacity(st.a, 1);
     var prune_now = rmdir_empty;
     if (patchparse.isGitlink(entry.p.old_mode)) {
-        if (wt.deleteDir(st.io, old)) |_| {
+        if (disk_names.deleteDir(st.io, wt, old)) |_| {
             st.aside.appendAssumeCapacity(.{ .old = checked, .kept = null, .prune = false });
         } else |err| switch (err) {
             error.DirNotEmpty, error.FileNotFound, error.NotDir => {},
@@ -2299,7 +2300,7 @@ fn writeOutOneReject(st: *State, entry: *Entry) Error!void {
         if (frag.text.len == 0 or frag.text[frag.text.len - 1] != '\n') try out.append(st.gpa, '\n');
     }
     const rej = try st.a.print("{s}.rej", .{name});
-    st.workTree().?.deleteFile(st.io, rej) catch |err| switch (err) {
+    fs.deleteFile(st.io, st.workTree().?, rej) catch |err| switch (err) {
         error.FileNotFound => {},
         else => |e| return e,
     };

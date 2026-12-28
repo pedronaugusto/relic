@@ -12,6 +12,7 @@
 //! This is package plumbing, reached by no public name.
 
 const std = @import("std");
+const disk_names = @import("relic_core").fs.disk_names;
 const aegis = @import("aegis");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -33,6 +34,7 @@ pub const Limit = enum {
 /// The file at `path` under `dir`, at most `limit`'s bytes, owned by the
 /// caller; one longer is `error.StreamTooLong`.
 pub fn file(io: Io, dir: Io.Dir, path: []const u8, gpa: Allocator, limit: Limit) aegis.own.ReadFileError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, path, gpa, limit.bytes());
 }
 

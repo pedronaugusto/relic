@@ -3,6 +3,7 @@
 //! a symbolic link's target are read here and nowhere else in the layer; what takes the bytes
 //! these hand back parses them as the input they are.
 const std = @import("std");
+const disk_names = @import("../fs.zig").disk_names;
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 
@@ -27,12 +28,14 @@ pub const Limit = enum {
 
 /// The file at `path` under `dir`, at most `limit`'s bytes, owned by the caller.
 pub fn file(io: Io, dir: Io.Dir, path: []const u8, gpa: Allocator, limit: Limit) aegis.own.ReadFileError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, path, gpa, limit.bytes());
 }
 
 /// The target of the symbolic link at `path` under `dir`, in `buf`: a path, which the
 /// system holds to `buf`'s `Io.Dir.max_path_bytes`.
 pub fn linkTarget(io: Io, dir: Io.Dir, path: []const u8, buf: *[Io.Dir.max_path_bytes]u8) Io.Dir.ReadLinkError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     const len = try dir.readLink(io, path, buf);
     return buf[0..len];
 }

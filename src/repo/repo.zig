@@ -11,6 +11,7 @@ const hooks = @import("../hooks.zig");
 const program = @import("../process.zig").program;
 
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const names_path = @import("../names/path.zig");
 const names_ref = @import("../names.zig").ref;
 const discover_directory = @import("../discover/directory.zig");
@@ -1693,7 +1694,7 @@ pub const Repository = struct {
                         error.Canceled => return error.Canceled,
                         else => continue,
                     };
-                    to.symLink(io, target, entry.name, .{}) catch |err| switch (err) {
+                    disk_names.symLink(io, to, target, entry.name) catch |err| switch (err) {
                         error.Canceled => return error.Canceled,
                         else => continue,
                     };

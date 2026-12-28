@@ -27,6 +27,7 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
+const disk_names = @import("disk_names.zig");
 const Io = std.Io;
 const airlock = @import("airlock");
 const input = @import("input.zig");
@@ -91,6 +92,7 @@ pub fn followed(io: Io, dir: Io.Dir, sub_path: []const u8) FullResult {
 }
 
 fn taken(io: Io, dir: Io.Dir, sub_path: []const u8, follow: bool) FullResult {
+    if (disk_names.tooLong(sub_path)) return .{ .failed = error.NameTooLong };
     const s = airlock.stat(io, dir, sub_path, .{ .follow_symlinks = follow }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .absent,
         // git's `mingw_lstat` names a file in use, or being deleted, EACCES

@@ -17,6 +17,7 @@ const checkout = @import("../checkout/checkout.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const granted = @import("../repo/granted.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const sparse_index = @import("../index/sparse_index.zig");
 const odb_mod = @import("../odb/odb.zig");
 const pathspec_mod = @import("../patterns.zig").pathspec;
@@ -218,7 +219,7 @@ fn removeFiles(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, index: *
         const inside = std.mem.eql(u8, parent, own) or try checkout.realLeadingPath(io, work, path);
         if (inside) own = parent;
         if (p.gitlink) {
-            if (inside) try work.deleteTree(io, path);
+            if (inside) try disk_names.deleteTree(io, work, path);
             any_removed = true;
             if (try submodule.removeFromGitmodules(gpa, io, repo, index, path)) gitmodules_changed = true;
             continue;
@@ -388,7 +389,7 @@ fn isEmptyDirectory(io: Io, work: Io.Dir, path: []const u8) Self.Error!bool {
 /// `remove_path`: the file, then each directory above it left empty.
 /// Whether the file went; a cancel is the caller's.
 fn removePath(io: Io, work: Io.Dir, path: []const u8) Io.Cancelable!bool {
-    work.deleteFile(io, path) catch |err| switch (err) {
+    fs.deleteFile(io, work, path) catch |err| switch (err) {
         error.FileNotFound => {},
         error.Canceled => return error.Canceled,
         else => return false,

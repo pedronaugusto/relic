@@ -15,6 +15,7 @@ const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const builtin = @import("builtin");
+const disk_names = @import("../fs.zig").disk_names;
 
 /// What `checkFormat` takes beyond a full ref name: git's
 /// `REFNAME_ALLOW_ONELEVEL` and `REFNAME_REFSPEC_PATTERN`.
@@ -30,9 +31,10 @@ pub const Flags = struct {
 /// No component may be empty, begin with `.`, end with `.lock`, or hold
 /// `..`, `@{`, a control character, a space, `~`, `^`, `:`, `?`, `[`, `\`,
 /// or -- past the one a pattern may hold -- `*`. The whole may not be `@`,
-/// end with `.`, or, unless `allow_onelevel`, be a single component.
+/// end with `.`, or, unless `allow_onelevel`, be a single component. On
+/// Windows it is at most `fs.disk_names.max_path` long, as a path there is.
 pub fn checkFormat(name: []const u8, flags: Flags) bool {
-    if (name.len == 0) return false;
+    if (name.len == 0 or disk_names.tooLong(name)) return false;
     if (std.mem.eql(u8, name, "@")) return false;
     var stars_left: u8 = if (flags.pattern) 1 else 0;
     var components: usize = 0;
@@ -138,8 +140,9 @@ pub const head: Checked = literal("HEAD", .ref);
 /// that is a path with no empty, `.` or `..` component; elsewhere it is
 /// capitals and underscores alone, a root ref's spelling. A name
 /// `checkFormat` refuses can still be safe: `refs/heads/a..b`,
-/// `refs/heads/x.lock`.
+/// `refs/heads/x.lock`. On Windows no file has one longer than a path there.
 pub fn isSafe(name: []const u8) bool {
+    if (disk_names.tooLong(name)) return false;
     if (std.mem.startsWith(u8, name, "refs/")) {
         const rest = name["refs/".len..];
         if (rest.len == 0) return false;
@@ -339,6 +342,17 @@ test "a ref name follows check_refname_format, flag by flag" {
         "",
     }) |name| {
         try testing.expect(!checkFormat(name, .{ .allow_onelevel = true }));
+    }
+}
+
+test "a ref name longer than a path on Windows is refused there, for a write and for a deletion" {
+    const windows = builtin.target.os.tag == .windows;
+    const name = "refs/heads/" ++ @as([40_000]u8, @splat('a'));
+    try expect.equal(!windows, checkFormat(name, .{}));
+    try expect.equal(!windows, isSafe(name));
+    for ([_]Use{ .ref, .file }) |use| {
+        if (windows) try expect.failure(error.InvalidRefName, checked(name, use)) else _ = try checked(name, use);
+        _ = try checked(name[0..4096], use);
     }
 }
 

@@ -36,6 +36,7 @@ const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const index_mod = @import("../index/index.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const input = @import("input.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const FoldedNames = @import("../index/folded_names.zig").FoldedNames;
@@ -627,7 +628,7 @@ const Restaged = struct {
 // The top is opened again, once a walk, so every level is a handle of its
 // own.
 fn openWalkDirectory(io: Io, wt: Io.Dir, path: []const u8) Error!?fs.OwnedDir {
-    return fs.OwnedDir.init(wt.openDir(io, if (path.len == 0) "." else path, .{ .iterate = true }) catch |err| switch (err) {
+    return fs.OwnedDir.init(disk_names.openDir(io, wt, if (path.len == 0) "." else path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => return err,
     });
@@ -973,7 +974,7 @@ const Walker = struct {
     /// or a conflict, is staged as git's `add -A` stages it: a gitlink to
     /// the commit it has checked out, its directory never walked.
     fn stageRepository(w: *Walker, path: []const u8, found: fs.Entry) Error!void {
-        _ = safe_path.checked(path, .{ .use = .stored, .protect = w.options.rules.protect }) catch {
+        _ = readable(path, w.options.rules.protect) catch {
             w.outcome.unsafe_paths += 1;
             return;
         };
@@ -1087,7 +1088,7 @@ const Walker = struct {
             try w.markSeen(path);
             return;
         }
-        const checked = safe_path.checked(path, .{ .use = .stored, .protect = w.options.rules.protect }) catch {
+        const checked = readable(path, w.options.rules.protect) catch {
             w.outcome.unsafe_paths += 1;
             return;
         };
@@ -1298,9 +1299,11 @@ pub fn streamedPackOptions(db: *Odb) odb_mod.PackOptions {
 /// by.
 /// `path`, the index's or a tree's, as the working tree is read at it:
 /// held to git's `verify_path` for a stored path, so no read leaves the
-/// working tree or reaches a repository's own files. What a checkout
+/// working tree or reaches a repository's own files, and to the length a
+/// path has on this system. What a checkout
 /// creates is held to the working tree's rules instead.
 pub fn readable(path: []const u8, protect: safe_path.Protect) Error!safe_path.Checked {
+    if (disk_names.tooLong(path)) return error.UnsafePath;
     return safe_path.checked(path, .{ .use = .stored, .protect = protect }) catch error.UnsafePath;
 }
 
@@ -3492,7 +3495,7 @@ fn writeLink(io: Io, wt: Io.Dir, path: safe_path.Checked, target: []const u8, sy
         // a link's target is what the link holds, written as git writes it: nothing is opened through it here
         // A filesystem that refuses the link gets a file holding the target
         // below, as git writes one; a cancel is this step's own.
-        if (wt.symLink(io, target, path.bytes, .{})) |_| return false else |err| if (err == error.Canceled) return error.Canceled;
+        if (disk_names.symLink(io, wt, target, path.bytes)) |_| return false else |err| if (err == error.Canceled) return error.Canceled;
     }
     try writeFile(io, wt, path, .{ .bytes = target }, false);
     return true;
@@ -4487,7 +4490,7 @@ pub fn removeGitlink(io: Io, wt: Io.Dir, raw_path: []const u8, rules: Rules) Sel
             };
         }
     }
-    wt.deleteDir(io, path) catch |err| switch (err) {
+    disk_names.deleteDir(io, wt, path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.DirNotEmpty => {},
         else => |e| return e,
     };
@@ -4608,7 +4611,7 @@ pub const Replaced = struct {
             try io.checkCancel();
             if (!try realLeadingPath(io, wt, path)) continue;
             const found = try fs.statAt(io, wt, path) orelse continue;
-            if (found.kind == .directory) try wt.deleteTree(io, path) else try fs.deleteFile(io, wt, path);
+            if (found.kind == .directory) try disk_names.deleteTree(io, wt, path) else try fs.deleteFile(io, wt, path);
         }
     }
 };
@@ -4684,7 +4687,7 @@ const InTheWay = struct {
             try w.giveWay(dir_path);
             return true;
         }
-        var dir = try w.wt.get().openDir(w.io, dir_path, .{ .iterate = true });
+        var dir = try disk_names.openDir(w.io, w.wt.get(), dir_path, .{ .iterate = true });
         defer dir.close(w.io);
         var it: fs.Names = .init(dir, w.precompose);
         while (try it.next(w.io)) |item| {

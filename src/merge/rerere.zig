@@ -50,6 +50,7 @@ const program = @import("../process.zig").program;
 const attributes = @import("../patterns.zig").attributes;
 const blob_merge = @import("blob_merge.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const head_mod = @import("../repo/head.zig");
 const hooks = @import("../hooks.zig");
 const diff_mod = @import("../diff/diff.zig");
@@ -491,6 +492,7 @@ fn parseMergeRr(arena: Allocator, text: []const u8, kind: hash.Kind) (Allocator.
         }
         if (rest[0] != '\t') return error.MalformedMergeRr;
         // The path is read and rewritten in the working tree.
+        if (disk_names.tooLong(rest[1..])) return error.MalformedMergeRr;
         const path = (path_mod.checked(rest[1..], .{ .use = .stored, .protect = .{ .ntfs = true, .hfs = true } }) catch return error.MalformedMergeRr).bytes;
         try rr.put(arena, try arena.dupe(u8, path), .{ .hex = try arena.dupe(u8, hex), .variant = variant });
     }

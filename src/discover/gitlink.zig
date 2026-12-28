@@ -26,6 +26,7 @@ const repository_format = @import("format.zig");
 const gitfile = @import("gitfile.zig");
 const directory = @import("directory.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const discover_input = @import("input.zig");
 
 const Oid = hash.Oid;
@@ -85,7 +86,7 @@ pub const GitDir = struct {
 /// is in, which is how git writes it for a submodule, or as an absolute path,
 /// which is how it writes it for a linked worktree.
 pub fn open(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u8) Self.Error!?GitDir {
-    var work = (if (path.len == 0) wt.openDir(io, ".", .{}) else wt.openDir(io, path, .{})) catch |err| switch (err) {
+    var work = (if (path.len == 0) wt.openDir(io, ".", .{}) else disk_names.openDir(io, wt, path, .{})) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return null,
     };
@@ -135,7 +136,7 @@ pub noinline fn isRepository(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u
     // without opening anything.
     var buf: [4096]u8 = undefined;
     const dot_git = std.mem.print(&buf, "{s}/.git", .{path}) catch return false;
-    wt.access(io, dot_git, .{}) catch |err| switch (err) {
+    disk_names.access(io, wt, dot_git) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };
@@ -171,7 +172,7 @@ pub noinline fn isRepository(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u
 pub fn isBroken(gpa: Allocator, io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
     var buf: [4096]u8 = undefined;
     const dot_git = std.mem.print(&buf, "{s}/.git", .{path}) catch return false;
-    wt.access(io, dot_git, .{}) catch |err| switch (err) {
+    disk_names.access(io, wt, dot_git) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };

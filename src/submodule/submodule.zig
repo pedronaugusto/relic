@@ -45,6 +45,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb = @import("../odb/odb.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const safe_path = @import("../names.zig").path;
 const index_mod = @import("../index/index.zig");
 const config_mod = @import("../config/config.zig");
@@ -618,7 +619,7 @@ fn openOptions(repo: *const Repository, given: ?Repository.OpenOptions) Reposito
 /// Open the repository whose working tree is `path` in `repo`'s.
 fn openSubmodule(gpa: Allocator, io: Io, repo: *Repository, path: []const u8, given: ?Repository.OpenOptions) Error!Repository {
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var dir = try wt.openDir(io, path, .{});
+    var dir = try disk_names.openDir(io, wt, path, .{});
     defer dir.close(io);
     return Repository.open(gpa, io, dir, openOptions(repo, given));
 }
@@ -1285,7 +1286,7 @@ pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions)
                 outcome.absorbed += absorbed.moved;
             }
             const where = try moduleDir(arena, io, repo, module.name, entry.path, options.refusal);
-            try wt.deleteTree(io, entry.path);
+            try disk_names.deleteTree(io, wt, entry.path);
             outcome.cleared += 1;
             var module_dir = where.base.get().openDir(io, where.path, .{}) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
@@ -1584,7 +1585,7 @@ fn absorbIn(
             };
             defer module_dir.close(io);
             if (!try discover.directory.isGitDirectory(io, module_dir)) continue;
-            var work = try wt.openDir(io, entry.path, .{});
+            var work = try disk_names.openDir(io, wt, entry.path, .{});
             defer work.close(io);
             try connect(arena, io, repo, work, try fs.realPathAlloc(arena, io, work, "."), module_dir, try fs.realPathAlloc(arena, io, module_dir, "."));
             outcome.reconnected += 1;
@@ -1635,7 +1636,7 @@ fn relocate(
     if (std.Io.Dir.path.dirnamePosix(target)) |parent| try fs.makeDirs(io, where.base.get(), parent, repo.sharedPermissions());
     try wt.rename(dot_git, where.base.get(), target, io);
 
-    var work = try wt.openDir(io, path, .{});
+    var work = try disk_names.openDir(io, wt, path, .{});
     defer work.close(io);
     var module_dir = try where.base.get().openDir(io, target, .{});
     defer module_dir.close(io);
@@ -1709,7 +1710,7 @@ fn gitmodulesToEdit(gpa: Allocator, io: Io, repo: *Repository, index: *const Ind
 /// before the working tree moves and the file's relative path with it.
 pub fn gitDirOf(arena: Allocator, io: Io, repo: *Repository, path: []const u8) Self.Error!?[]const u8 {
     const wt = repo.workDirectory() orelse return error.BareRepository;
-    var work = try wt.openDir(io, path, .{});
+    var work = try disk_names.openDir(io, wt, path, .{});
     defer work.close(io);
     const named = (try gitfile.read(arena, io, work, ".git")) orelse return null;
     var git_dir = try gitfile.open(io, work, named, .{});
@@ -1733,7 +1734,7 @@ fn connectAt(gpa: Allocator, io: Io, repo: *Repository, wt: Io.Dir, path: []cons
     // Both made if they are not there, as git's are.
     try fs.makeDirs(io, wt, path, repo.sharedPermissions());
     try fs.makeDirs(io, Io.Dir.cwd(), git_dir, repo.sharedPermissions());
-    var work = try wt.openDir(io, path, .{});
+    var work = try disk_names.openDir(io, wt, path, .{});
     defer work.close(io);
     var module_dir = try Io.Dir.openDirAbsolute(io, git_dir, .{});
     defer module_dir.close(io);
@@ -2543,7 +2544,7 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
     defer module_dir.close(io);
 
     try wt.createDirPath(io, item.path);
-    var work = try wt.openDir(io, item.path, .{});
+    var work = try disk_names.openDir(io, wt, item.path, .{});
     defer work.close(io);
     try connect(arena, io, repo, work, try fs.realPathAlloc(arena, io, work, "."), module_dir, try fs.realPathAlloc(arena, io, module_dir, "."));
     return populated;
@@ -2609,7 +2610,7 @@ fn jobs(repo: *Repository, modules: *const Gitmodules, explicit: ?u32, fallback:
 fn emptyOrAbsent(io: Io, wt: Io.Dir, path: []const u8) Error!bool {
     const st = (try fs.statAt(io, wt, path)) orelse return true;
     if (st.kind != .directory) return false;
-    var dir = try wt.openDir(io, path, .{ .iterate = true });
+    var dir = try disk_names.openDir(io, wt, path, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
     return try it.next(io) == null;
@@ -2625,7 +2626,7 @@ fn correctCoreWorktree(arena: Allocator, gpa: Allocator, io: Io, repo: *const Re
     var config = try config_mod.Config.openFile(gpa, io, .{ .dir = .of(found.commonDirectory()), .sub_path = "config" }, .{ .level = .local });
     defer config.deinit();
     if (config.get("core.worktree") == null) return;
-    var work = try wt.openDir(io, path, .{});
+    var work = try disk_names.openDir(io, wt, path, .{});
     defer work.close(io);
     const wanted = try gitfile.relativePath(arena, try fs.realPathAlloc(arena, io, work, "."), try fs.realPathAlloc(arena, io, found.gitDirectory(), "."));
     const now = try configString(arena, &config, "core.worktree");
@@ -2981,7 +2982,7 @@ pub const Mover = struct {
             return;
         }
         try fs.makeDirs(io, wt, request.path, m.repo.sharedPermissions());
-        var work = try wt.openDir(io, request.path, .{});
+        var work = try disk_names.openDir(io, wt, request.path, .{});
         defer work.close(io);
         try connect(arena, io, m.repo, work, try fs.realPathAlloc(arena, io, work, "."), module_dir, try fs.realPathAlloc(arena, io, module_dir, "."));
         // git's `submodule_reset_index`: whatever index the repository
@@ -3080,13 +3081,13 @@ pub const Mover = struct {
     /// repository's `core.worktree`, gone.
     fn takeAway(m: *Mover, io: Io, target: Target) MoveError!void {
         const wt = m.repo.workDirectory().?;
-        var work = try wt.openDir(io, target.request.path, .{});
+        var work = try disk_names.openDir(io, wt, target.request.path, .{});
         defer work.close(io);
         work.deleteFile(io, ".git") catch |err| switch (err) {
             error.FileNotFound => {},
             else => |e| return e,
         };
-        wt.deleteDir(io, target.request.path) catch |err| switch (err) {
+        disk_names.deleteDir(io, wt, target.request.path) catch |err| switch (err) {
             error.DirNotEmpty, error.FileNotFound => {},
             else => |e| return e,
         };

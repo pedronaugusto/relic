@@ -29,6 +29,7 @@ const percent = @import("../text.zig").percent;
 const urlmatch = @import("../text.zig").urlmatch;
 const shakedown = @import("shakedown");
 const builtin = @import("builtin");
+const disk_names = @import("../fs.zig").disk_names;
 const Allocator = std.mem.Allocator;
 
 const config_mod = @import("config.zig");
@@ -220,7 +221,7 @@ pub const Gitmodules = struct {
             const value: ?[]const u8 = if (entry.value) |v| try arena.dupe(u8, v) else null;
 
             const name = try arena.dupe(u8, entry.subsection);
-            if (!checkName(name)) {
+            if (!checkName(name) or disk_names.tooLong(name)) {
                 try refused.append(arena, .{ .name = name, .key = key, .value = value, .reason = .suspicious_name });
                 continue;
             }

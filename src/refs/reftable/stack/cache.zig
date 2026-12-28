@@ -38,6 +38,7 @@ const Io = std.Io;
 const hash = @import("../../../hash/hash.zig");
 const object = @import("../../../object/object.zig");
 const fs = @import("../../../fs/fs.zig");
+const disk_names = @import("../../../fs.zig").disk_names;
 const reftable = @import("../table.zig");
 const reflog = @import("../../reflog.zig");
 const ref_names = @import("../../../names.zig").ref;
@@ -393,9 +394,10 @@ fn foundTableName(raw: []const u8) ?TableName {
 
 /// Whether `name` has the shape of a table's name:
 /// `0x<12 hex>-0x<12 hex>-<8 hex>.ref`, which is what git writes, or
-/// anything else ending `.ref` without a slash, which it also reads.
+/// anything else ending `.ref` without a slash, which it also reads, and
+/// one a file on this system can have.
 fn isTableName(name: []const u8) bool {
-    if (!std.mem.endsWith(u8, name, ".ref")) return false;
+    if (!std.mem.endsWith(u8, name, ".ref") or disk_names.tooLong(name)) return false;
     if (std.mem.findAny(u8, name, "/\\") != null) return false;
     if (std.mem.eql(u8, name, ".ref") or name[0] == '.') return false;
     return true;

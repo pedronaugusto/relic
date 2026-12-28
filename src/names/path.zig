@@ -21,6 +21,7 @@ const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const aegis = @import("aegis");
 const builtin = @import("builtin");
+const disk_names = @import("../fs.zig").disk_names;
 
 /// Why a path was refused. Each is reported by name so a caller can say which
 /// rule decided and show the component.
@@ -66,6 +67,11 @@ pub const Reason = enum {
     /// write would follow out of the working tree: git's "beyond a symbolic
     /// link".
     beyond_symlink,
+    /// Longer than Windows is given: a component of more than 255 UTF-16
+    /// units, or a path of more than 4,096 bytes, git for Windows'
+    /// `MAX_LONG_PATH`. Refused on Windows alone, for a path that will be
+    /// created there; one only stored is as long as it likes.
+    too_long,
 };
 
 /// What is being validated, because the rules differ.
@@ -97,6 +103,7 @@ pub fn checkComponent(name: []const u8, use: Use, protect: Protect) ?Reason {
     if (name.len == 0) return .empty;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return .dot_component;
     const windows = builtin.target.os.tag == .windows;
+    if (windows and use == .worktree and disk_names.componentTooLong(name)) return .too_long;
     for (name) |c| {
         if (c == '/' or (c == '\\' and windows)) return .separator_inside_component;
         // No git path holds a NUL, whatever the platform.
@@ -229,6 +236,7 @@ pub const Refusal = struct {
 /// decided when it is not.
 fn check(path: []const u8, use: Use, protect: Protect) ?Refusal {
     if (path.len == 0) return .{ .reason = .empty, .component = path };
+    if (use == .worktree and disk_names.tooLong(path)) return .{ .reason = .too_long, .component = path };
     // A backslash and `C:\x` or `C:x` name something outside the working
     // tree where they are separators.
     const windows = builtin.target.os.tag == .windows;
@@ -522,6 +530,20 @@ test "trailing dots and spaces are refused where Windows strips them" {
         } else try expect.equal(null, checkComponent(name, .worktree, .{ .ntfs = true, .hfs = true }));
     }
     try std.testing.expect(checkComponent(".x", .worktree, .{ .ntfs = true, .hfs = true }) == null);
+}
+
+test "a path or a component longer than Windows is given is not created there, and is stored on every system" {
+    const run: [40_000]u8 = @splat('a');
+    var deep: [4097]u8 = @splat('a');
+    for (0..2048) |i| deep[i * 2 + 1] = '/';
+    const long = "dir/" ++ @as([256]u8, @splat('a'));
+    for ([_][]const u8{ &deep, long, &run }) |path| {
+        try std.testing.expect(check(path, .stored, .{ .ntfs = true, .hfs = true }) == null);
+        const refused = check(path, .worktree, .{ .ntfs = true, .hfs = true });
+        if (builtin.target.os.tag == .windows) try expect.equal(Reason.too_long, refused.?.reason) else try std.testing.expect(refused == null);
+    }
+    try std.testing.expect(check(deep[0..4095], .worktree, .{ .ntfs = true, .hfs = true }) == null);
+    try std.testing.expect(check(long[0 .. long.len - 1], .worktree, .{ .ntfs = true, .hfs = true }) == null);
 }
 
 test "a symbolic link may not be .gitmodules in any spelling, and a file may" {

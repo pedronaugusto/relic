@@ -10,10 +10,12 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const aegis = @import("aegis");
+const disk_names = @import("disk_names.zig");
 
 /// The target of the link `sub_path` in `dir`, at most a path's length, in
 /// `buffer`.
 pub fn linkTarget(io: Io, dir: Io.Dir, sub_path: []const u8, buffer: *[Io.Dir.max_path_bytes]u8) Io.Dir.ReadLinkError![]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     return buffer[0..try dir.readLink(io, sub_path, buffer)];
 }
 
@@ -49,7 +51,7 @@ pub fn readFileSized(
     const size = options.size;
     const max_bytes = options.max_bytes;
     if (size > max_bytes) return error.StreamTooLong;
-    const file = try dir.openFile(io, sub_path, .{});
+    const file = try disk_names.openFile(io, dir, sub_path, .{});
     defer file.close(io);
     const buf = try gpa.alloc(u8, @intCast(size));
     {
@@ -76,6 +78,7 @@ pub fn readFileAlloc(
     sub_path: []const u8,
     max_bytes: usize,
 ) (aegis.own.ReadFileError)!?[]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, sub_path, gpa, aegis.units.Bytes(u64).fromRaw(max_bytes)) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         else => |e| return e,
@@ -92,6 +95,7 @@ pub fn readFileNoDirectory(
     sub_path: []const u8,
     max_bytes: usize,
 ) (aegis.own.ReadFileError)!?[]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, sub_path, gpa, aegis.units.Bytes(u64).fromRaw(max_bytes)) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => |e| return e,
@@ -121,7 +125,7 @@ pub fn readFileStated(
 }
 
 fn openStated(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, max_bytes: usize) aegis.own.ReadFileError!Stated {
-    var file = try dir.openFile(io, sub_path, .{ .allow_directory = builtin.target.os.tag != .windows });
+    var file = try disk_names.openFile(io, dir, sub_path, .{ .allow_directory = builtin.target.os.tag != .windows });
     defer file.close(io);
     const stat = try file.stat(io);
     return .{ .stat = stat, .bytes = try aegis.own.readOpened(io, file, gpa, aegis.units.Bytes(u64).fromRaw(max_bytes)) };
@@ -138,7 +142,7 @@ pub fn readSecretFile(
     sub_path: []const u8,
     max_bytes: usize,
 ) (aegis.own.ReadFileError)!?aegis.SecretBytes {
-    var file = dir.openFile(io, sub_path, .{ .allow_directory = builtin.target.os.tag != .windows }) catch |err| switch (err) {
+    var file = disk_names.openFile(io, dir, sub_path, .{ .allow_directory = builtin.target.os.tag != .windows }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         else => |e| return e,
     };

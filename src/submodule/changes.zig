@@ -15,6 +15,7 @@
 const Self = @This();
 
 const std = @import("std");
+const disk_names = @import("../fs.zig").disk_names;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -438,7 +439,7 @@ fn hasAbsorbed(io: Io, repo: *Repository) Self.Error!bool {
 }
 
 fn isEmptyDir(io: Io, wt: Io.Dir, path: []const u8) Self.Error!bool {
-    var dir = wt.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+    var dir = disk_names.openDir(io, wt, path, .{ .iterate = true }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return true,
     };

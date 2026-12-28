@@ -553,11 +553,15 @@ test "a stream's data takes memory as it arrives, not by the size it states" {
 }
 
 /// A commit stream writing one file `levels` directories down, `a/` each.
-fn deepStream(gpa: Allocator, levels: usize) ![]u8 {
+/// A commit of one file, `levels` directories down, each named `part`.
+fn deepStream(gpa: Allocator, levels: usize, part: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, "commit refs/heads/main\ncommitter A <a@a> 1 +0000\ndata 0\nM 100644 inline ");
-    for (0..levels) |_| try out.appendSlice(gpa, "a/");
+    for (0..levels) |_| {
+        try out.appendSlice(gpa, part);
+        try out.append(gpa, '/');
+    }
     try out.appendSlice(gpa, "f\ndata 2\nx\n");
     return out.toOwnedSlice(gpa);
 }
@@ -568,7 +572,7 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     {
         var pair = try Pair.init(gpa, io);
         defer pair.deinit();
-        const at_limit = try deepStream(gpa, object.max_tree_depth - 1);
+        const at_limit = try deepStream(gpa, object.max_tree_depth - 1, "a");
         defer gpa.free(at_limit);
         var report = try pair.import(gpa, io, at_limit, &.{}, .{ .hooks = null, .who = who });
         report.deinit();
@@ -577,9 +581,9 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     defer git.deinit();
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    // The reviewer's stream: ten thousand directories, which git's
-    // fast-import takes and its other walks refuse.
-    const deep = try deepStream(gpa, 10000);
+    // Ten thousand directories, one inside the other: git's fast-import
+    // takes them, and its other walks refuse the tree.
+    const deep = try deepStream(gpa, 10000, "a");
     defer gpa.free(deep);
     var input: Io.Reader = .fixed(deep);
     try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &input, .{ .hooks = null, .who = who }));
@@ -595,6 +599,23 @@ test "a path as deep as git's tree limit imports as git's does, and a deeper one
     try both.appendSlice(gpa, "b\n");
     var copy_input: Io.Reader = .fixed(both.items);
     try expect.failure(error.TreeTooDeep, fast_import.import(gpa, io, &repo, &copy_input, .{ .hooks = null, .who = who }));
+}
+
+test "a path longer than one on a disk is imported on every system, as git's fast-import takes it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Past the 4,096 bytes of a path on Windows, and past the 255 units of
+    // a name there: an import writes trees and no files. Each name is under
+    // the 4,096 bytes that `git fsck --strict` asks of one.
+    const name: [4000]u8 = @splat('n');
+    for ([_]struct { levels: usize, part: []const u8 }{ .{ .levels = 1000, .part = "directory" }, .{ .levels = 2, .part = &name } }) |case| {
+        var pair = try Pair.init(gpa, io);
+        defer pair.deinit();
+        const stream = try deepStream(gpa, case.levels, case.part);
+        defer gpa.free(stream);
+        var report = try pair.import(gpa, io, stream, &.{}, .{ .hooks = null, .who = who });
+        report.deinit();
+    }
 }
 
 test "an import that runs out of memory anywhere lets go of each tree it holds once, an `ls` of a changed tree among them" {

@@ -157,7 +157,7 @@ const Session = struct {
     fn lfsCleanFile(s: *Session, a: Allocator, io: Io, path: []const u8, storing: native.Storing) native.Error![]const u8 {
         const l = &s.backend.lfs;
         if (l.extensions) return error.NativeFilterExtensionUnsupported;
-        const file = try s.options.wt.get().openFile(io, path, .{});
+        const file = try core.fs.disk_names.openFile(io, s.options.wt.get(), path, .{});
         defer file.close(io);
         var head: [lfs.pointer_size_cutoff]u8 = undefined;
         const n = try lfs_input.at(io, file, &head, 0);

@@ -109,6 +109,7 @@ test {
         _ = @import("testing/lfs/answer.zig");
         _ = @import("text/quote.zig");
         _ = @import("fs/stat.zig");
+        _ = @import("fs/disk_names.zig");
         _ = @import("config/write.zig");
         _ = @import("stage/remove.zig");
         _ = @import("stage/move.zig");

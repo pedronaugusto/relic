@@ -33,6 +33,7 @@ const blob_merge = @import("blob_merge.zig");
 const worktree = @import("../checkout/checkout.zig");
 const names_path = @import("../names.zig").path;
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const repo_mod = @import("../repo/repo.zig");
 const ort = @import("ort.zig");
 const octopus = @import("octopus.zig");
@@ -959,7 +960,7 @@ const SubmoduleOpener = struct {
     }
 
     fn openInner(s: *SubmoduleOpener, path: []const u8) !?ort.SubmoduleHistory {
-        var dir = s.wt.get().openDir(s.io, path, .{}) catch |err| switch (err) {
+        var dir = disk_names.openDir(s.io, s.wt.get(), path, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return null,
         };
