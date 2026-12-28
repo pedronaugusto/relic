@@ -29,7 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - A `worktree.snapshot.Store` with `.durability = .none`, the default, syncs nothing: its packs are no longer synced. Set `.durability = .durable` to have them, and everything else a snapshot needs, synced. `OpenOptions.odb.fsync` is not read.
-- For development: `-Dref-formats` is `files` in ReleaseFast and `reftable` in the hardened run where it is not given; the hardened run sweeps the crashes of five operations, and ReleaseFast stops a merge or a rebase at one step in eleven.
+- For development: `-Dref-formats` is `files` in ReleaseFast and `reftable` in the hardened run where it is not given; the hardened run sweeps the crashes of five operations, and ReleaseFast and the coverage build stop a merge or a rebase at one step in eleven.
 
 ### Fixed
 

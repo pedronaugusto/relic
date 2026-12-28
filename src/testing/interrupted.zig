@@ -7,7 +7,7 @@
 //! again and ends as the one never stopped did.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const Io = std.Io;
@@ -345,9 +345,10 @@ fn tellApart(trace: []const u8, at: u64) void {
 
 /// Linux tries every point. The points are in relic's own code, so the other
 /// systems, slower at the files each run makes, try one step in eleven, in
-/// `pieces` places spread over the operation; so does ReleaseFast, which is
-/// ReleaseSafe's code with fewer checks.
-const one_in: u32 = if (builtin.target.os.tag == .linux and builtin.optimize != .fast) 1 else 11;
+/// `pieces` places spread over the operation; so do ReleaseFast, which is
+/// ReleaseSafe's code with fewer checks, and the coverage build, which only
+/// counts lines (`every_stop`, build.zig).
+const one_in: u32 = if (build_options.every_stop) 1 else 11;
 const pieces: u32 = if (one_in == 1) 1 else 4;
 
 /// `op` stopped at the points of `part`: a short operation is one test, a long

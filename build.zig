@@ -408,6 +408,9 @@ pub fn dev(b: *std.Build, tools: type) void {
     build_options.addOption(bool, "quick_crash_sweeps", crash_sweeps and on_mac);
     // FreeBSD runs five (`few` there): its names are Linux's, and only its syncs, a plain fsync of a file or a directory at every strength, are its own. The hardened run has the same five: a sweep is one operation, crashed at each of its writes.
     build_options.addOption(bool, "few_crash_sweeps", crash_sweeps and (target.result.os.tag == .freebsd or hardened));
+    // The interrupted suite (`src/testing/interrupted.zig`) stops an operation at every step of its
+    // own on Linux, and elsewhere, in ReleaseFast and in the coverage build at one in eleven.
+    build_options.addOption(bool, "every_stop", target.result.os.tag == .linux and optimize != .fast and !b.user_input_options.contains("ci-coverage"));
     // The tests: `src/tests.zig`, which holds the core's files and names
     // their tests, with relic's public root compiled among them, and
     // relic_lfs's root, files and tests (`src/lfs_tests.zig`). It has
