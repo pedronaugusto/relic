@@ -2521,9 +2521,16 @@ pub const Exchange = struct {
             error.StreamTooLong => return error.StreamTooLong,
             error.ReadFailed => switch (body.settle(error.ReadFailed)) {
                 error.Canceled => return error.Canceled,
-                error.ReadFailed => return if (ex.isTooLong()) error.StreamTooLong else ex.client.fail("reading the answer: {s}", io, .{ex.bodyError()}, error.ConnectionFailed),
+                error.ReadFailed => return if (ex.isTooLong()) error.StreamTooLong else if (ex.isOutOfMemory()) error.OutOfMemory else ex.client.fail("reading the answer: {s}", io, .{ex.bodyError()}, error.ConnectionFailed),
             },
         });
+    }
+
+    /// Whether a read of the body failed for want of memory, not by the
+    /// server's doing: a new attempt is no answer to that.
+    pub fn isOutOfMemory(ex: *const Exchange) bool {
+        const failure = ex.engine.failure(ex) orelse return false;
+        return failure == error.OutOfMemory;
     }
 
     /// The reason a read of the body failed.
@@ -3347,6 +3354,27 @@ const ZstdAnswer = struct {
         return .{ 0x28, 0xb5, 0x2f, 0xfd } ++ shape ++ [3]u8{ @truncate(block), @truncate(block >> 8), @truncate(block >> 16) } ++ text[0..text.len].*;
     }
 };
+
+test "an answer whose reading ends for want of memory is said to be that" {
+    const Starved = struct {
+        var reader: Io.Reader = .failing;
+        const engine: Engine = engine: {
+            var e = uplink_engine;
+            e.decoded = decoded;
+            e.failure = failure;
+            break :engine e;
+        };
+        fn decoded(_: *Exchange, _: Io, _: aegis.units.Bytes(u64)) Error!*Io.Reader {
+            return &reader;
+        }
+        fn failure(_: *const Exchange) ?anyerror {
+            return error.OutOfMemory;
+        }
+    };
+    var exchange: Exchange = .{ .client = undefined, .engine = &Starved.engine, .arena = .init(testing.allocator) };
+    defer exchange.arena.deinit();
+    try expect.failure(error.OutOfMemory, exchange.readAll(testing.io, 16));
+}
 
 test "a zstd answer is read to its limit, and takes memory for that and not for the window it asks for" {
     const io = testing.io;

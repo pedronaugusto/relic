@@ -549,6 +549,20 @@ fn responseFailure(context: *const anyopaque) ?anyerror {
     return res.failure();
 }
 
+/// Why a read of `body` failed, as far as a caller has to tell it apart: no
+/// other cause may stand for a cancel or for want of memory.
+fn readFailed(body: aegis.io.ReadEnd) error{ Canceled, OutOfMemory, ReadFailed } {
+    return causeOf(body.failure() orelse error.ReadFailed);
+}
+
+fn causeOf(err: anyerror) error{ Canceled, OutOfMemory, ReadFailed } {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ReadFailed,
+    };
+}
+
 /// The conversation's state, its client configured, before any request.
 fn prepare(gpa: Allocator, io: Io, url: url_mod.Url, service: Service, options: Options) Self.Error!*Http {
     const h = try gpa.create(Http);
@@ -1255,21 +1269,21 @@ const Http = struct {
         return err;
     }
 
-    /// A body whose read failed: canceled, or cut short.
+    /// A body whose read failed: canceled, for want of memory, or cut short.
     fn cutShort(h: *Http, body: aegis.io.ReadEnd) Error {
-        return switch (body.settle(error.ReadFailed)) {
-            error.Canceled => error.Canceled,
+        return switch (readFailed(body)) {
+            error.Canceled, error.OutOfMemory => |e| e,
             error.ReadFailed => h.fail(error.ConnectionFailed, "the body was cut short"),
         };
     }
 
-    /// A body that ended before the packets it must begin with: canceled,
-    /// or the remote hung up.
+    /// A body that ended before the packets it must begin with: canceled, for
+    /// want of memory, or the remote hung up.
     fn hungUp(body: aegis.io.ReadEnd, err: Io.Reader.Error) Error {
         return switch (err) {
             error.EndOfStream => error.RemoteHungUp,
-            error.ReadFailed => switch (body.settle(error.ReadFailed)) {
-                error.Canceled => error.Canceled,
+            error.ReadFailed => switch (readFailed(body)) {
+                error.Canceled, error.OutOfMemory => |e| e,
                 error.ReadFailed => error.RemoteHungUp,
             },
         };
@@ -1566,7 +1580,10 @@ const Http = struct {
         while (out.written().len < most) {
             _ = reader.stream(&out.writer, .limited(most - out.written().len)) catch |err| switch (err) {
                 // A body cut short leaves the text it had.
-                error.ReadFailed => if (body.settle(error.ReadFailed) == error.Canceled) return error.Canceled else break,
+                error.ReadFailed => switch (readFailed(body)) {
+                    error.Canceled, error.OutOfMemory => |e| return e,
+                    error.ReadFailed => break,
+                },
                 error.EndOfStream, error.WriteFailed => break,
             };
         }
@@ -1880,7 +1897,10 @@ const Http = struct {
         if (h.write_error) |err| return narrow(h, err);
         const res = &(h.in_flight orelse return error.ConnectionFailed);
         const err = res.failure();
-        if (err == error.Canceled) return error.Canceled;
+        switch (causeOf(err)) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            error.ReadFailed => {},
+        }
         c.setMessage(@errorName(err));
         return error.ConnectionFailed;
     }
@@ -1920,6 +1940,27 @@ const Http = struct {
 };
 
 const testing = std.testing;
+
+test "a body that ended for want of memory is said to have, not to be the remote's fault" {
+    const Case = struct { cause: ?anyerror, hung_up: anyerror };
+    for ([_]Case{
+        .{ .cause = error.OutOfMemory, .hung_up = error.OutOfMemory },
+        .{ .cause = error.Canceled, .hung_up = error.Canceled },
+        .{ .cause = error.TimedOut, .hung_up = error.RemoteHungUp },
+        .{ .cause = null, .hung_up = error.RemoteHungUp },
+    }) |case| {
+        const Cause = struct {
+            fn of(context: *const anyopaque) ?anyerror {
+                const kept: *const Case = @ptrCast(@alignCast(context)); // safe: the end below passes a Case
+                return kept.cause;
+            }
+        };
+        var reader: Io.Reader = .failing;
+        const body: aegis.io.ReadEnd = .init(&reader, &case, Cause.of);
+        try testing.expectEqual(case.hung_up, @as(anyerror, Http.hungUp(body, error.ReadFailed)));
+        try testing.expectEqual(if (case.hung_up == error.RemoteHungUp) error.ReadFailed else case.hung_up, @as(anyerror, readFailed(body)));
+    }
+}
 
 test "an https proxy is checked against http.proxySSLCAInfo, or the system's, whatever http.sslVerify says, and answered with http.proxySSLCert" {
     // Only with `http`: the proxy is uplink's.

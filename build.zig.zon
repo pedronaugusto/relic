@@ -8,8 +8,8 @@
         },
 
         .conduit = .{
-            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.13.0#314538fdd5808e5b84e2e4f807e7df7024b0e580",
-            .hash = "conduit-0.13.0-4rIA74kMGwDT1yQpbxwZ_brgoxkrLr6Q1YDWg3zl2ZVA",
+            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.13.2#4367d5caa08f5e364cfd7d5a652ebd3030dd158f",
+            .hash = "conduit-0.13.2-4rIA7wYWGwCFg2_qJISA2ahJipWLe81BmcBiTlWM8puk",
         },
 
         .sweep = .{
@@ -23,8 +23,8 @@
         },
 
         .uplink = .{
-            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.14.0#23a44d36088a33351c80ce8e06d39a940a2aebee",
-            .hash = "uplink-0.14.0-0eVSJpvLKQBDyRYYLnDP5altf28Qy5pu_NaKIjWy1Ncw",
+            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.15.0#da34c8578332b5034dfb31b5b1b43dc12931365a",
+            .hash = "uplink-0.15.0-0eVSJut3KgCb1WEpqddZ4t0Gl-Ix04820vX3QZMrg2nD",
             .lazy = true,
         },
 
@@ -55,8 +55,8 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.11.1#074bd6f36973a10a9fb84d209b82d3ac8379af0e",
-            .hash = "reactor-0.11.1-MjQ-WMdxHQB2z53NBN_Cy8bX5iRruFXnb5FTOgrOzl9i",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.11.4#cd9c4a75dcfb3cd7540081812816c3f9d369b74e",
+            .hash = "reactor-0.11.4-MjQ-WNH2HgBY7e8TNhnjUOHymzL_q_0Ng8Ez47CoH9kn",
         },
         .ladar = .{
             .url = "git+https://github.com/pedronaugusto/ladar?ref=v0.1.3#b5831a3af5d48413cdc3a3ac115b922ab5252b5d",

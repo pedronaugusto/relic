@@ -55,6 +55,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.branch.Inputs.start_name`: what the branch's log calls its start, where that is named otherwise.
 - `odb.tree_editor.Editor`: files put into a tree and removed from it at any depth, without an index.
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
+- `relic_lfs.api.Exchange.isOutOfMemory`: whether a read of the body failed for want of memory.
 
 ### Changed
 
@@ -91,6 +92,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.
 - `rev_walk.bisect.run` ends with `error.CommitAncestryCycle` where a damaged commit-graph makes a commit its own ancestor and the command calls every commit bad; it went on for ever.
 - A Git LFS answer in zstd is given memory for what relic takes of it, not for the window it asks for, and an object longer than its pointer says is refused without another attempt.
+- A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory`, with uplink 0.15.0. It was `error.ConnectionFailed` or `error.RemoteHungUp`, and a Git LFS transfer was tried again.
 
 ## [0.32.1] - 2026-12-27
 

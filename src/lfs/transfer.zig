@@ -1619,7 +1619,7 @@ const Partial = struct {
                 p.keep = at > 0 and !ex.isTooLong();
                 return switch (body.settle(error.ReadFailed)) {
                     error.Canceled => error.Canceled,
-                    error.ReadFailed => if (ex.isTooLong()) .{ .fail = too_long } else .{ .retry = .{ .message = try state.dupe(ex.bodyError()) } },
+                    error.ReadFailed => if (ex.isOutOfMemory()) error.OutOfMemory else if (ex.isTooLong()) .{ .fail = too_long } else .{ .retry = .{ .message = try state.dupe(ex.bodyError()) } },
                 };
             }
             if (n < buf.len) break;
