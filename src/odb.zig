@@ -10,6 +10,7 @@ pub const index_pack = @import("odb/index_pack.zig");
 pub const pack = @import("odb/pack.zig");
 pub const delta = @import("codec.zig").delta;
 pub const midx = @import("odb/midx.zig");
+pub const tree_editor = @import("odb/tree_editor.zig");
 pub const quarantine = @import("odb/quarantine.zig");
 pub const Options = @import("odb/odb.zig").Options;
 pub const Error = @import("odb/odb.zig").Error;

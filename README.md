@@ -730,6 +730,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `odb.delta` | The delta encoding a packfile uses. |
 | `odb.midx` | The multi-pack index, read and encoded as an accelerator. |
 | `odb.quarantine` | `Quarantine` — objects held apart until accepted, git's `tmp_objdir`: begun, read through, migrated or discarded. |
+| `odb.tree_editor` | `Editor`: a tree changed by paths without an index, reading and writing only the trees they go through. |
 | `refs` | `Store`, `Ref`, `Resolved`, `Transaction`, `Expected`, `packed-refs` read and write. `Store.root` and `Store.special` own the root refs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, ...) and the special refs (`FETCH_HEAD`, `MERGE_HEAD`) in either ref format; `deleteRefs` removes refs by any safe name; `writeInitial` writes a new repository's first refs and `writeInitialLogs` a new store's logs; `list` keeps what is no ref apart in `broken`; `main-worktree/` and `worktrees/<id>/` read another worktree's refs; `create` lays down a new ref store. Logs in either format through the store: `readLog` (`Log.at` for `HEAD@{n}`), `logExists`, `appendLog` under a `LogPolicy` (`core.logAllRefUpdates`), `createLog`, `expireLog` (git's `reflog expire` and `reflog delete`, `--rewrite` and `--updateref`), `deleteLog`. |
 | `refs.reftable` | Reftable: the table format, and the stack of tables `tables.list` names, which is the ref store. |
 | `refs.reftable.table` | The reftable format: one table read and written. |

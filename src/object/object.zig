@@ -151,13 +151,18 @@ pub const Mode = enum(u32) {
     pub const ParseError = error{InvalidMode};
 
     pub fn parse(octal: []const u8) Mode.ParseError!Mode {
+        return canonical(try valueOf(octal));
+    }
+
+    /// The number an octal tree field is, read as `parse` reads it.
+    fn valueOf(octal: []const u8) Mode.ParseError!u32 {
         if (octal.len == 0) return error.InvalidMode;
         var value: u32 = 0;
         for (octal) |c| {
             if (c < '0' or c > '7') return error.InvalidMode;
             value = value *% 8 +% (c - '0');
         }
-        return canonical(value);
+        return value;
     }
 
     /// git's `canon_mode`: a regular file is executable by its owner's bit
@@ -220,6 +225,9 @@ pub const Tree = struct {
         /// One path component. Borrowed from the tree's bytes.
         name: []const u8,
         oid: Oid,
+        /// The number the tree has for the mode where it is not `mode`'s
+        /// own, as the `100664` of trees git once wrote is not.
+        raw_mode: ?u32 = null,
 
         /// git's sort key: the name for a blob, the name with `/` appended
         /// for a subtree. `writeKey` fills `buf`, which must hold
@@ -275,7 +283,8 @@ pub const Tree = struct {
             if (it.offset >= bytes.len) return null;
             const rest = bytes[it.offset..];
             const space = std.mem.findScalar(u8, rest, ' ') orelse return error.TruncatedTree;
-            const mode = try Mode.parse(rest[0..space]);
+            const value = try Mode.valueOf(rest[0..space]);
+            const mode: Mode = .canonical(value);
             const after_mode = rest[space + 1 ..];
             const nul = std.mem.findScalar(u8, after_mode, 0) orelse return error.TruncatedTree;
             const name = after_mode[0..nul];
@@ -289,7 +298,7 @@ pub const Tree = struct {
             if (rest.len < oid_start + raw_len) return error.TruncatedTree;
             const oid = Oid.fromCut(it.tree.kind, rest[oid_start..][0..raw_len]);
             it.offset += oid_start + raw_len;
-            return .{ .mode = mode, .name = name, .oid = oid };
+            return .{ .mode = mode, .name = name, .oid = oid, .raw_mode = if (value == mode.raw()) null else value };
         }
     };
 
@@ -308,7 +317,7 @@ pub const Tree = struct {
         /// is found without a scan.
         names: std.StringHashMapUnmanaged(void) = .empty,
 
-        const Owned = struct { mode: Mode, name: []u8, oid: Oid };
+        const Owned = struct { mode: Mode, name: []u8, oid: Oid, raw_mode: ?u32 };
 
         /// Errors from adding an entry.
         pub const AddError = Allocator.Error || error{
@@ -337,6 +346,14 @@ pub const Tree = struct {
 
         /// Add one entry. `name` is copied.
         pub fn add(b: *Builder, mode: Mode, name: []const u8, oid: Oid) AddError!void {
+            return b.addEntry(.{ .mode = mode, .name = name, .oid = oid });
+        }
+
+        /// Add `entry` as another tree has it, its `raw_mode` among it. Its
+        /// name is copied.
+        pub fn addEntry(b: *Builder, entry: Tree.Entry) AddError!void {
+            const name = entry.name;
+            const oid = entry.oid;
             if (oid.kind != b.kind) return error.ObjectFormatMismatch;
             if (name.len == 0) return error.InvalidEntryName;
             if (std.mem.findScalar(u8, name, '/') != null) return error.InvalidEntryName;
@@ -347,7 +364,7 @@ pub const Tree = struct {
             try b.names.ensureUnusedCapacity(b.gpa, 1);
             const copy = try b.gpa.dupe(u8, name);
             b.names.putAssumeCapacity(copy, {});
-            b.entries.appendAssumeCapacity(.{ .mode = mode, .name = copy, .oid = oid });
+            b.entries.appendAssumeCapacity(.{ .mode = entry.mode, .name = copy, .oid = oid, .raw_mode = entry.raw_mode });
         }
 
         /// How many entries have been added.
@@ -363,8 +380,7 @@ pub const Tree = struct {
             errdefer out.deinit();
             const w = &out.writer;
             for (b.entries.items) |e| {
-                var mode_buf: [6]u8 = undefined;
-                w.writeAll(e.mode.text(&mode_buf)) catch return error.OutOfMemory;
+                w.print("{o}", .{e.raw_mode orelse e.mode.raw()}) catch return error.OutOfMemory;
                 w.writeByte(' ') catch return error.OutOfMemory;
                 w.writeAll(e.name) catch return error.OutOfMemory;
                 w.writeByte(0) catch return error.OutOfMemory;

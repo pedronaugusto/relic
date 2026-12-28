@@ -209,6 +209,7 @@ test {
         _ = @import("testing/rebase_apply.zig");
         _ = @import("testing/branch.zig");
         _ = @import("testing/remotes.zig");
+        _ = @import("testing/tree_editor.zig");
         _ = @import("testing/cherry.zig");
         _ = @import("testing/ref_transactions.zig");
         _ = @import("testing/long_names.zig");

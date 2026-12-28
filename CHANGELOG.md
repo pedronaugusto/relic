@@ -42,6 +42,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rev_walk.aheadBehind`: how many commits one commit is ahead of another, and how many behind.
 - `diff.patch_id.changeOf` and `diff.patch_id.Ids.paths`: a commit's change, and patch ids of what some paths name.
 - `config.Config.hasSectionIn`: whether a file has a section that its edits find.
+- `odb.tree_editor.Editor`: files put into a tree and removed from it at any depth, without an index.
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 
 ### Changed
