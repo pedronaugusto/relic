@@ -113,6 +113,10 @@ pub const Options = struct {
     /// `-f`: a branch that exists is moved to the start, unless a worktree
     /// has it checked out.
     force: bool = false,
+    /// `git checkout -B`: with `force`, the branch this repository's own
+    /// `HEAD` names is moved too. Its index and files are the caller's to
+    /// bring to the start.
+    checked_out: bool = false,
     /// `--track[=inherit]` or `--no-track`; `null` takes
     /// `branch.autoSetupMerge`.
     track: ?Track = null,
@@ -157,6 +161,8 @@ pub const Inputs = struct {
     /// Any revision; a branch's name, to track it; `<a>...<b>`, the merge
     /// base of the two, an empty side `HEAD`.
     start: []const u8,
+    /// What the branch's log calls the start; `null` is `start` itself.
+    start_name: ?[]const u8 = null,
 };
 
 /// git's `create_branch`: the branch `inputs.name` made at `inputs.start`,
@@ -176,8 +182,11 @@ pub fn create(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
     const exists = (try repo.refStore().resolve(a, io, ref)) != null;
     if (exists) {
         if (!options.force) return error.BranchExists;
-        const busy = try head_mod.checkedOutBranches(a, io, repo);
-        if (busy.get(ref) != null) return error.BranchCheckedOut;
+        const busy = if (options.checked_out)
+            try head_mod.usedElsewhere(a, io, repo, ref)
+        else
+            (try head_mod.checkedOutBranches(a, io, repo)).get(ref);
+        if (busy != null) return error.BranchCheckedOut;
     }
     const at = try resolveStart(a, io, repo, .{
         .start = start,
@@ -189,7 +198,7 @@ pub fn create(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options
     var tx = repo.beginRefs(options.hooks);
     defer tx.deinit(io);
     try tx.update(ref, .{ .direct = at.oid }, if (exists) .any else .must_not_exist);
-    const message = try a.print("branch: {s} {s}", .{ if (exists) "Reset to" else "Created from", start });
+    const message = try a.print("branch: {s} {s}", .{ if (exists) "Reset to" else "Created from", inputs.start_name orelse start });
     try tx.commit(io, .{ .who = options.who, .message = message, .policy = repo.reflogPolicy() });
 
     var upstream: ?Upstream = null;

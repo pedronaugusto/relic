@@ -146,6 +146,7 @@ test {
         _ = @import("maintenance/repack_test.zig");
         _ = @import("maintenance/collect_test.zig");
         _ = @import("maintenance/run_test.zig");
+        _ = @import("stage/add_submodule.zig");
         _ = @import("stage/remove.zig");
         _ = @import("stage/remove_test.zig");
         _ = @import("stage/move.zig");
@@ -209,6 +210,7 @@ test {
         _ = @import("testing/rebase_apply.zig");
         _ = @import("testing/branch.zig");
         _ = @import("testing/remotes.zig");
+        _ = @import("testing/submodule_add.zig");
         _ = @import("testing/tree_editor.zig");
         _ = @import("testing/cherry.zig");
         _ = @import("testing/ref_transactions.zig");

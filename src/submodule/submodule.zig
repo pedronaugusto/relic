@@ -85,8 +85,9 @@ pub const max_depth: u32 = 32;
 
 /// Errors from submodule operations.
 pub const Error = error{
-    /// A gitlink in the index with no `.gitmodules` section naming its
-    /// path. `Refusal.path` says which.
+    /// A gitlink in the index, or the path given to `setUrl` or
+    /// `setBranch`, with no `.gitmodules` section naming it.
+    /// `Refusal.path` says which.
     NoSubmoduleMapping,
     /// No url for the submodule in the configuration or in `.gitmodules`.
     MissingUrl,
@@ -135,7 +136,8 @@ pub const Error = error{
     /// moving it would break.
     SubmoduleHasWorktrees,
     /// `modules/<name>` is already there, so a `.git` directory cannot move
-    /// into it.
+    /// into it, nor a submodule be cloned there unless `Placing.reuse` says
+    /// to take what is there.
     GitDirExists,
     /// A submodule nested deeper than `max_depth`.
     NestingTooDeep,
@@ -151,16 +153,18 @@ pub const Error = error{
     TransportFailed,
     /// Under `UpdateOptions.init`, the submodule's path holds something
     /// before it is cloned: git's "directory not empty", which keeps a
-    /// clone from landing beside files already there.
+    /// clone from landing beside files already there. In an add, a clone
+    /// with no index has files beside its `.git`, which a checkout could
+    /// replace; the refusal's setting is one of them.
     DirectoryNotEmpty,
     /// `branch --recurse-submodules` without `submodule.propagateBranches`.
     BranchesNotPropagated,
     /// `UpdateOptions.remote` with `fetch`, and no `Transport` to fetch
     /// with: a fetch is what is missing.
     NotFetched,
-    /// Under `UpdateOptions.remote`, the submodule has no remote-tracking
-    /// branch to take: git's "Unable to find <ref> revision in submodule
-    /// path". `Refusal.setting` names the ref.
+    /// Under `UpdateOptions.remote`, or for `Placing.branch`, the submodule
+    /// has no remote-tracking branch to take: git's "Unable to find <ref>
+    /// revision in submodule path". `Refusal.setting` names the ref.
     NoRemoteRevision,
     /// `submodule.<name>.branch` is `.`, the superproject's own branch,
     /// and the superproject is on none: git's "branch configured to
@@ -265,7 +269,9 @@ pub const Refusal = struct {
         return r.setting_buffer[0..r.setting_len];
     }
 
-    fn set(r: *Refusal, p: []const u8, s: []const u8) void {
+    /// Say which submodule was refused and which setting decided, each cut
+    /// to what there is room for.
+    pub fn set(r: *Refusal, p: []const u8, s: []const u8) void {
         r.path_len = @min(p.len, r.path_buffer.len);
         @memcpy(r.path_buffer[0..r.path_len], p[0..r.path_len]);
         r.setting_len = @min(s.len, r.setting_buffer.len);
@@ -527,6 +533,9 @@ fn moduleUrl(
         else => |e| e,
     };
 }
+
+/// A submodule's path and the url it is given.
+pub const PathUrl = struct { path: []const u8, url: []const u8 };
 
 /// Settings for the superproject's `.git/config`, written together when
 /// the operation is done: `writeConfig` reads the file again under its lock
@@ -1175,31 +1184,136 @@ fn syncIn(
 
     for (listing.entries) |entry| {
         const module = entry.module orelse continue;
-        if (!try isActive(arena, repo, module.name, entry.path)) continue;
-        const display = try join(arena, prefix, entry.path);
-        try validatePath(io, wt, entry.path, display, options.refusal, repo.settings().protect);
-
-        var for_super: []const u8 = "";
-        var for_sub: []const u8 = "";
-        if (module.url != null) {
-            for_super = try moduleUrl(arena, io, repo, module, null, display, options.refusal);
-            for_sub = try moduleUrl(arena, io, repo, module, try upPath(arena, entry.path), display, options.refusal);
-        }
-        try edits.set(try configKey(arena, module.name, "url"), for_super);
-        outcome.synced += 1;
-
-        var found = (try gitlink.open(gpa, io, wt, entry.path)) orelse continue;
-        found.deinit(io);
-        var sub = try openSubmodule(gpa, io, repo, entry.path, options.open);
-        defer sub.deinit(io);
-        const remote = try moduleRemote(arena, io, repo, &sub, module);
-        _ = try sub.writeConfig(io, .local, &.{.{ .set = .{ .name = try arena.print("remote.{s}.url", .{remote}), .value = for_sub } }}, .{});
-        outcome.remotes += 1;
-        if (options.recursive) {
-            try syncIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), depth + 1, outcome);
-        }
+        const syncing: Syncing = .{ .path = entry.path, .module = module, .display = try join(arena, prefix, entry.path), .depth = depth };
+        try syncOne(arena, gpa, io, repo, wt, syncing, options, &edits, outcome);
     }
     try edits.commit(io, repo);
+}
+
+/// A submodule `syncOne` syncs.
+const Syncing = struct { path: []const u8, module: *const gitmodules.Submodule, display: []const u8, depth: u32 };
+
+/// git's `sync_submodule`: one submodule, unless it is not active, its
+/// setting in the superproject added to `edits`.
+fn syncOne(
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    repo: *Repository,
+    wt: Io.Dir,
+    syncing: Syncing,
+    options: SyncOptions,
+    edits: *LocalEdits,
+    outcome: *SyncOutcome,
+) Error!void {
+    const module = syncing.module;
+    const display = syncing.display;
+    if (!try isActive(arena, repo, module.name, syncing.path)) return;
+    try validatePath(io, wt, syncing.path, display, options.refusal, repo.settings().protect);
+
+    var for_super: []const u8 = "";
+    var for_sub: []const u8 = "";
+    if (module.url != null) {
+        for_super = try moduleUrl(arena, io, repo, module, null, display, options.refusal);
+        for_sub = try moduleUrl(arena, io, repo, module, try upPath(arena, syncing.path), display, options.refusal);
+    }
+    try edits.set(try configKey(arena, module.name, "url"), for_super);
+    outcome.synced += 1;
+
+    var found = (try gitlink.open(gpa, io, wt, syncing.path)) orelse return;
+    found.deinit(io);
+    var sub = try openSubmodule(gpa, io, repo, syncing.path, options.open);
+    defer sub.deinit(io);
+    const remote = try moduleRemote(arena, io, repo, &sub, module);
+    _ = try sub.writeConfig(io, .local, &.{.{ .set = .{ .name = try arena.print("remote.{s}.url", .{remote}), .value = for_sub } }}, .{});
+    outcome.remotes += 1;
+    if (options.recursive) {
+        try syncIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), syncing.depth + 1, outcome);
+    }
+}
+
+//=========================================================================
+// git submodule set-url and set-branch
+//=========================================================================
+
+/// How `setUrl` behaves.
+pub const SetUrlOptions = struct {
+    /// What the submodule's repository is opened with; `null` is the
+    /// superproject's own `user_config`.
+    open: ?Repository.OpenOptions = null,
+    refusal: ?*Refusal = null,
+};
+
+/// `git submodule set-url`: `submodule.<name>.url` in the working tree's
+/// `.gitmodules` set to `module.url` for the submodule at `module.path`,
+/// and that submodule synced, as `sync` syncs one. The file is not staged.
+///
+/// With no `.gitmodules` in the working tree this is
+/// `error.NoSubmoduleMapping`, where git, reading the index's, writes a new
+/// file that holds this one setting and none of the others. A url
+/// `gitmodules.checkUrl` refuses is `error.DisallowedUrl`, where git writes
+/// it and then does not read it back.
+pub fn setUrl(gpa: Allocator, io: Io, repo: *Repository, module: PathUrl, options: SetUrlOptions) Self.Error!SyncOutcome {
+    if (!try gitmodules.checkUrl(gpa, module.url)) return refuse(options.refusal, module.path, module.url, error.DisallowedUrl);
+    _ = try editModule(gpa, io, repo, .{ .path = module.path, .variable = .url, .value = module.url }, options.refusal);
+
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const wt = repo.workDirectory() orelse return error.BareRepository;
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var modules = try loadGitmodules(gpa, io, repo, &index);
+    defer modules.deinit();
+    const found = modules.byPath(module.path) orelse return refuse(options.refusal, module.path, ".gitmodules", error.NoSubmoduleMapping);
+    var edits: LocalEdits = .{ .arena = arena };
+    var outcome: SyncOutcome = .{};
+    const syncing: Syncing = .{ .path = module.path, .module = found, .display = module.path, .depth = 0 };
+    try syncOne(arena, gpa, io, repo, wt, syncing, .{ .open = options.open, .refusal = options.refusal }, &edits, &outcome);
+    try edits.commit(io, repo);
+    return outcome;
+}
+
+/// A submodule's path and the branch `update --remote` is to bring it to.
+pub const PathBranch = struct {
+    path: []const u8,
+    /// `null` is `--default`: no branch named.
+    branch: ?[]const u8,
+};
+
+/// `git submodule set-branch`: `submodule.<name>.branch` in the working
+/// tree's `.gitmodules` set for the submodule at `module.path`, or taken
+/// out. Whether the file changed: git exits 1 where there was no branch to
+/// take out. The file is not staged; with none in the working tree this is
+/// `error.NoSubmoduleMapping`, as `setUrl` has it.
+pub fn setBranch(gpa: Allocator, io: Io, repo: *Repository, module: PathBranch, refusal: ?*Refusal) Self.Error!bool {
+    const had = try editModule(gpa, io, repo, .{ .path = module.path, .variable = .branch, .value = module.branch }, refusal);
+    return had or module.branch != null;
+}
+
+/// A setting of the submodule at `path`, `null` to take it out.
+const ModuleEdit = struct { path: []const u8, variable: enum { url, branch }, value: ?[]const u8 };
+
+/// `edit` made in the working tree's `.gitmodules`. Whether the setting was
+/// there before.
+fn editModule(gpa: Allocator, io: Io, repo: *Repository, edit: ModuleEdit, refusal: ?*Refusal) Error!bool {
+    const wt = repo.workDirectory() orelse return error.BareRepository;
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var modules = (try gitmodulesToEdit(gpa, io, repo, &index)) orelse return refuse(refusal, edit.path, ".gitmodules", error.NoSubmoduleMapping);
+    defer modules.deinit();
+    const module = modules.byPath(edit.path) orelse return refuse(refusal, edit.path, ".gitmodules", error.NoSubmoduleMapping);
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+    const key = try configKey(arena_instance.allocator(), module.name, @tagName(edit.variable));
+    _ = try repo.writeConfigFile(io, wt, ".gitmodules", &.{if (edit.value) |value|
+        .{ .set = .{ .name = key, .value = value } }
+    else
+        .{ .unset = .{ .name = key } }});
+    return switch (edit.variable) {
+        .url => module.url != null,
+        .branch => module.branch != null,
+    };
 }
 
 /// How `deinitialize` behaves.
@@ -1364,12 +1478,25 @@ fn moduleDir(arena: Allocator, io: Io, repo: *Repository, name: []const u8, disp
     }
     const value = repo.configuration().get(try configKey(arena, name, "gitdir")) orelse
         return refuse(refusal, display, try configKey(arena, name, "gitdir"), error.NoSubmoduleGitDir);
-    const found: ModuleDir = if (std.Io.Dir.path.isAbsolute(value))
-        .{ .base = .of(Io.Dir.cwd()), .path = value }
-    else
-        .{ .base = .of(repo.topDirectory()), .path = value };
+    const found = configuredDir(repo, value);
     if (!try encodedGitDirOk(arena, io, repo, found, name)) return refuse(refusal, display, value, error.GitDirInsideGitDir);
     return found;
+}
+
+/// Where a `submodule.<name>.gitdir` of `value` is.
+fn configuredDir(repo: *const Repository, value: []const u8) ModuleDir {
+    return if (std.Io.Dir.path.isAbsolute(value)) .{ .base = .of(Io.Dir.cwd()), .path = value } else .{ .base = .of(repo.topDirectory()), .path = value };
+}
+
+/// Whether a `submodule.<name>.gitdir`, of any name, is the directory `dir`.
+fn isConfiguredDir(io: Io, repo: *const Repository, dir: Io.Dir) Io.Cancelable!bool {
+    if (!repo.submodulePathConfig()) return false;
+    for (repo.configuration().entries.items) |entry| {
+        if (!std.ascii.eqlIgnoreCase(entry.section, "submodule") or !std.ascii.eqlIgnoreCase(entry.name, "gitdir")) continue;
+        const named = configuredDir(repo, entry.value orelse continue);
+        if (try fs.sameFile(io, dir, ".", named.base.get(), named.path)) return true;
+    }
+    return false;
 }
 
 /// git's `validate_submodule_encoded_git_dir`: the last name after a
@@ -1396,7 +1523,7 @@ fn encodedGitDirOk(arena: Allocator, io: Io, repo: *Repository, dir: ModuleDir, 
             if (!std.ascii.eqlIgnoreCase(entry.section, "submodule") or !std.ascii.eqlIgnoreCase(entry.name, "gitdir")) continue;
             if (std.mem.eql(u8, entry.subsection, name)) continue;
             const value = entry.value orelse continue;
-            const theirs: ModuleDir = if (std.Io.Dir.path.isAbsolute(value)) .{ .base = .of(Io.Dir.cwd()), .path = value } else .{ .base = .of(repo.topDirectory()), .path = value };
+            const theirs = configuredDir(repo, value);
             if (std.mem.eql(u8, mine, try theirs.absolute(arena, io))) return false;
         }
     }
@@ -1442,7 +1569,7 @@ fn setDefaultGitDir(arena: Allocator, io: Io, repo: *Repository, name: []const u
     try candidates.append(arena, try arena.dupe(u8, hasher.final().hex(&hex)));
     for (candidates.items) |candidate| {
         const path = try arena.print("{s}/modules/{s}", .{ git_dir, candidate });
-        const dir: ModuleDir = if (std.Io.Dir.path.isAbsolute(path)) .{ .base = .of(Io.Dir.cwd()), .path = path } else .{ .base = .of(repo.topDirectory()), .path = path };
+        const dir = configuredDir(repo, path);
         // git checks each as `validate_submodule_git_dir` does: before the
         // extension is on, as a migration runs, the plain name alone.
         if (repo.submodulePathConfig()) {
@@ -2221,12 +2348,7 @@ fn updateOne(
     var promised: ?Promised = if (options.transport) |t| .{ .gpa = gpa, .repo = &sub, .transport = t } else null;
     if (promised) |*p| try p.install(arena);
     defer if (promised) |*p| p.uninstall();
-    var runner: ?hooks_mod.Runner = if (options.hooks) |hook_options| try hooks_mod.Runner.init(gpa, io, .{
-        .config = sub.configuration(),
-        .git_dir = .of(sub.gitDirectory()),
-        .common_dir = .of(sub.commonDirectory()),
-        .work_dir = if (sub.workDirectory()) |work| .of(work) else null,
-    }, options.programs orelse return error.ProgramsNotGranted, hook_options) else null;
+    var runner: ?hooks_mod.Runner = if (options.hooks) |hook_options| try sub.hookRunner(io, options.programs orelse return error.ProgramsNotGranted, hook_options) else null;
     defer if (runner) |*r| r.deinit();
     const hooks: ?*hooks_mod.Runner = if (runner) |*r| r else null;
 
@@ -2551,6 +2673,166 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
     return populated;
 }
 
+/// A submodule about to be added, and what `add` does in it: the rest of
+/// `add` is the superproject's index and settings.
+pub const Placing = struct {
+    path: []const u8,
+    name: []const u8,
+    /// Where it is cloned from: what `reachedAt` gives.
+    url: []const u8,
+    /// `-b`: the branch to make at `origin/<branch>` and check out, in place
+    /// of the remote's own.
+    branch: ?[]const u8 = null,
+    /// `--force`: take the repository `modules/<name>` already holds.
+    reuse: bool = false,
+    /// Who the lines in the submodule's logs say moved its branch.
+    who: object.Signature,
+
+    /// How `place` came by the submodule's repository.
+    pub const Placed = enum {
+        /// The transport cloned it.
+        cloned,
+        /// It was in `modules/<name>` already.
+        reactivated,
+    };
+
+    /// The url a submodule given `module.url` is reached at, which is that
+    /// url or one relative to the superproject's own resolved against it,
+    /// once its path is found fit to be one. The result is `arena`'s.
+    pub fn reachedAt(arena: Allocator, io: Io, repo: *Repository, module: PathUrl, refusal: ?*Refusal) Self.Error![]const u8 {
+        const wt = repo.workDirectory() orelse return error.BareRepository;
+        const url = try moduleUrl(arena, io, repo, &.{ .name = "", .url = module.url }, null, module.path, refusal);
+        try validatePath(io, wt, module.path, module.path, refusal, repo.settings().protect);
+        return if (url.ptr == module.url.ptr) arena.dupe(u8, url) else url;
+    }
+
+    /// git's `create_default_gitdir_config`: under
+    /// `extensions.submodulePathConfig` the submodule given a
+    /// `submodule.<name>.gitdir` if it has none. Without the extension
+    /// nothing.
+    pub fn nameGitDir(placing: Placing, gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
+        if (!repo.submodulePathConfig()) return;
+        var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_instance.deinit();
+        const arena = arena_instance.allocator();
+        var edits: LocalEdits = .{ .arena = arena };
+        try setDefaultGitDir(arena, io, repo, placing.name, &edits);
+        try edits.commit(io, repo);
+    }
+
+    /// The repository at the path, if it is one of the superproject's own
+    /// `modules`, or where a `submodule.<name>.gitdir` says one is, and has
+    /// no index: a `place` that failed left it there, under this name or
+    /// another. `null` for one made otherwise, which is its maker's and is
+    /// taken as it is. The result is `arena`'s.
+    pub fn unfinished(placing: Placing, arena: Allocator, gpa: Allocator, io: Io, repo: *Repository) Self.Error!?Unfinished {
+        const wt = repo.workDirectory() orelse return error.BareRepository;
+        var found = try gitlink.open(gpa, io, wt, placing.path) orelse return null;
+        defer found.deinit(io);
+        if (try fs.statAt(io, found.gitDirectory(), "index") != null) return null;
+        const at = try fs.realPathAlloc(arena, io, found.gitDirectory(), ".");
+        const own = try fs.realPathAlloc(arena, io, repo.gitDirectory(), ".");
+        const rest = std.mem.cutPrefix(u8, at, own) orelse "";
+        const git_dir = if (std.mem.startsWith(u8, rest, "/modules/"))
+            rest[1..]
+        else if (try isConfiguredDir(io, repo, found.gitDirectory())) at else return null;
+        return .{ .git_dir = git_dir, .beside = try besideGit(arena, io, wt, placing.path) };
+    }
+
+    /// A clone that no file was checked out of.
+    pub const Unfinished = struct {
+        /// From the superproject's git directory, and whole where it is not
+        /// in that one's `modules`.
+        git_dir: []const u8,
+        /// Something at the path beside its `.git`, which nobody can tell
+        /// from a person's own: a checkout there might write over it.
+        beside: ?[]const u8,
+    };
+
+    /// git's `add_submodule` where nothing is at the path: the submodule's
+    /// repository cloned into `modules/<name>` or taken from there,
+    /// connected to a working tree at the path, and its branch checked out
+    /// there. Of `options` this reads what an update of one submodule does;
+    /// which and how is `placing`'s to say. Nothing is written in the
+    /// superproject but the repository and the working tree, which stay
+    /// where a later step fails, as git leaves them. A file somebody put at
+    /// the path while the clone ran is `error.DirectoryNotEmpty`; git writes
+    /// over it.
+    pub fn place(placing: Placing, gpa: Allocator, io: Io, repo: *Repository, options: UpdateOptions) Self.Error!Placed {
+        var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_instance.deinit();
+        const arena = arena_instance.allocator();
+        const where = try moduleDir(arena, io, repo, placing.name, placing.path, options.refusal);
+        if (!placing.reuse and try fs.statAt(io, where.base.get(), where.path) != null) return refuse(options.refusal, placing.path, where.path, error.GitDirExists);
+
+        const module: gitmodules.Submodule = .{ .name = placing.name, .path = placing.path, .url = placing.url };
+        const item: Pending = .{
+            .path = placing.path,
+            .module = &module,
+            .recorded = Oid.zero(repo.objectFormat()),
+            .url = placing.url,
+            .display = placing.path,
+            .update_key = "",
+            .configured = null,
+            .just_cloned = true,
+        };
+        const populated = try populate(arena, gpa, io, repo, &item, options, false);
+
+        var sub = try openSubmodule(gpa, io, repo, placing.path, options.open);
+        defer sub.deinit(io);
+        var promised: ?Promised = if (options.transport) |t| .{ .gpa = gpa, .repo = &sub, .transport = t } else null;
+        if (promised) |*p| try p.install(arena);
+        defer if (promised) |*p| p.uninstall();
+        var runner: ?hooks_mod.Runner = if (options.hooks) |hook_options| try sub.hookRunner(io, options.programs orelse return error.ProgramsNotGranted, hook_options) else null;
+        defer if (runner) |*r| r.deinit();
+        const hooks: ?*hooks_mod.Runner = if (runner) |*r| r else null;
+        // Again: the clone took its time, and the checkout writes over what
+        // is there.
+        if (try besideGit(arena, io, repo.workDirectory() orelse return error.BareRepository, placing.path)) |file| return refuse(options.refusal, placing.path, file, error.DirectoryNotEmpty);
+        checkoutPlaced(arena, gpa, io, &sub, placing, hooks, options) catch |err| {
+            if (err == error.HookRejected) if (hooks) |r| hookStopped(options, placing.path, &r.failure);
+            return err;
+        };
+        return switch (populated) {
+            .cloned => .cloned,
+            .reconnected => .reactivated,
+        };
+    }
+};
+
+/// `git checkout -f -q [-B <branch> origin/<branch>]` in the submodule
+/// `Placing.place` has put in its place.
+fn checkoutPlaced(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, placing: Placing, hooks: ?*hooks_mod.Runner, options: UpdateOptions) Error!void {
+    const before = try headOf(gpa, io, sub);
+    const tracking: ?[]const u8 = if (placing.branch) |branch| try arena.print("refs/remotes/origin/{s}", .{branch}) else null;
+    const commit = if (tracking) |ref| commit: {
+        break :commit try sub.refStore().readOid(gpa, io, ref) orelse return refuse(options.refusal, placing.path, ref, error.NoRemoteRevision);
+    } else before orelse return refuse(options.refusal, placing.path, "HEAD", error.NoCurrentRevision);
+    var filters = try loadFilters(arena, gpa, io, sub, options.filters);
+    defer if (filters) |*f| f.deinit(io);
+    const using: Using = .{ .hooks = hooks, .filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none };
+    try takeFiles(gpa, io, sub, commit, true, placing.path, using, options);
+    if (placing.branch) |branch| {
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const from: []const u8 = try sub.refStore().currentBranch(arena, io) orelse if (before) |old| old.hex(&hex) else "HEAD";
+        var made = try branch_mod.create(gpa, io, sub, .{
+            .name = branch,
+            // Whole: a tag may be named `origin/<branch>` too.
+            .start = tracking.?,
+            .start_name = try arena.print("origin/{s}", .{branch}),
+        }, .{ .who = placing.who, .force = true, .checked_out = true, .hooks = hooks });
+        made.deinit();
+        try head_mod.attach(io, sub, try arena.print("refs/heads/{s}", .{branch}), before, .{
+            .who = placing.who,
+            .message = try arena.print("checkout: moving from {s} to {s}", .{ from, branch }),
+            .hooks = hooks,
+        });
+    }
+    const failure = try concludeCheckout(io, sub, before, commit, using) orelse return;
+    if (options.hook_failure) |out| out.* = failure;
+    return refuse(options.refusal, placing.path, failure.event(), error.HookRejected);
+}
+
 /// git's `update_submodule` under `--remote`: what the submodule's
 /// remote-tracking branch names, once `fetch` has fetched from its
 /// default remote as git's plain `fetch` there does.
@@ -2604,6 +2886,15 @@ fn jobs(repo: *Repository, modules: *const Gitmodules, explicit: ?u32, fallback:
         1;
     if (count == 0) return std.math.cast(u32, std.Thread.getCpuCount() catch 1) orelse std.math.maxInt(u32);
     return std.math.cast(u32, count) orelse error.InvalidFetchJobs;
+}
+
+/// The first thing in the directory `path` that is not its `.git`.
+fn besideGit(arena: Allocator, io: Io, wt: Io.Dir, path: []const u8) Error!?[]const u8 {
+    var dir = try disk_names.openDir(io, wt, path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (!std.mem.eql(u8, entry.name, ".git")) return try arena.dupe(u8, entry.name);
+    return null;
 }
 
 /// Whether `path` is not there, a file above it included, or is a directory
@@ -2666,6 +2957,52 @@ fn checkoutCommit(
     using: Using,
     options: UpdateOptions,
 ) Error!?hooks_mod.Failure {
+    try takeFiles(gpa, io, sub, commit, force, display, using, options);
+
+    var hex: [hash.max_hex_len]u8 = undefined;
+    var from_hex: [hash.max_hex_len]u8 = undefined;
+    const before = try headOf(gpa, io, sub);
+    const from: []const u8 = if (try sub.refStore().currentBranch(arena, io)) |branch|
+        branch
+    else if (before) |old|
+        try arena.dupe(u8, old.hex(&from_hex))
+    else
+        "HEAD";
+    var tx = sub.beginRefs(using.hooks);
+    defer tx.deinit(io);
+    // A submodule is left on a detached `HEAD`, as `git submodule update`
+    // leaves it, not with its branch moved.
+    try tx.change("HEAD", .{ .direct = commit }, .any, .{ .no_deref = true });
+    const log: ?refs_mod.LogMessage = if (options.who) |who| .{
+        .who = who,
+        .message = options.reflog_action orelse try arena.print("checkout: moving from {s} to {s}", .{ from, commit.hex(&hex) }),
+        .policy = sub.reflogPolicy(),
+    } else null;
+    try tx.commit(io, log);
+    return concludeCheckout(io, sub, before, commit, using);
+}
+
+/// The end of a `git checkout` that moved `HEAD` from `before` to `commit`:
+/// a `post-checkout` that failed is returned.
+fn concludeCheckout(io: Io, sub: *Repository, before: ?Oid, commit: Oid, using: Using) Error!?hooks_mod.Failure {
+    // git's `remove_branch_state` drops it twice.
+    for (0..2) |_| try head_mod.dropAutoMerge(io, sub, using.hooks);
+    const runner = using.hooks orelse return null;
+    return (try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch)).failure;
+}
+
+/// The submodule's index and working tree made `commit`'s tree, `HEAD` left
+/// where it is.
+fn takeFiles(
+    gpa: Allocator,
+    io: Io,
+    sub: *Repository,
+    commit: Oid,
+    force: bool,
+    display: []const u8,
+    using: Using,
+    options: UpdateOptions,
+) Error!void {
     const work = sub.workDirectory() orelse return error.BareRepository;
     const tree = try sub.commitTree(io, commit);
     var locked_index = try sub.lockIndex(io);
@@ -2713,32 +3050,6 @@ fn checkoutCommit(
         else => |e| return e,
     };
     try locked_index.commit(io);
-
-    var hex: [hash.max_hex_len]u8 = undefined;
-    var from_hex: [hash.max_hex_len]u8 = undefined;
-    const before = try headOf(gpa, io, sub);
-    const from: []const u8 = if (try sub.refStore().currentBranch(arena, io)) |branch|
-        branch
-    else if (before) |old|
-        try arena.dupe(u8, old.hex(&from_hex))
-    else
-        "HEAD";
-    var tx = sub.beginRefs(using.hooks);
-    defer tx.deinit(io);
-    // A submodule is left on a detached `HEAD`, as `git submodule update`
-    // leaves it, not with its branch moved.
-    try tx.change("HEAD", .{ .direct = commit }, .any, .{ .no_deref = true });
-    const log: ?refs_mod.LogMessage = if (options.who) |who| .{
-        .who = who,
-        .message = options.reflog_action orelse try arena.print("checkout: moving from {s} to {s}", .{ from, commit.hex(&hex) }),
-        .policy = sub.reflogPolicy(),
-    } else null;
-    try tx.commit(io, log);
-
-    // git's `remove_branch_state` drops it twice.
-    for (0..2) |_| try head_mod.dropAutoMerge(io, sub, using.hooks);
-    const runner = using.hooks orelse return null;
-    return (try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch)).failure;
 }
 
 /// `git merge <commit>` inside the submodule, with `UpdateOptions.merge`:

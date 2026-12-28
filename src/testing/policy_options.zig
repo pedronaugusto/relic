@@ -98,6 +98,7 @@ test "what an operation on a repository may run is one field, said and never lef
         relic.rev_walk.bisect.Options,
         relic.rev_walk.bisect.RunOptions,
         relic.rev_walk.describe.Options,
+        relic.submodule.AddOptions,
         relic.submodule.GitmodulesStagedOptions,
     };
     inline for (structs) |Options| {

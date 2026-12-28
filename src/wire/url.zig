@@ -488,6 +488,54 @@ fn lastDirSep(path: []const u8) ?usize {
     return null;
 }
 
+/// The directory a clone of `text` is made in where none is named, and a
+/// submodule's path: git's `git_url_basename`, the last component without
+/// its `.git`, or `error.NoDirectoryName` where there is none. The result
+/// is the caller's.
+pub fn directoryName(gpa: Allocator, text: []const u8) (Allocator.Error || error{NoDirectoryName})![]u8 {
+    var rest = text;
+    if (std.mem.find(u8, rest, "://")) |at| rest = rest[at + 3 ..];
+    // Up to the last `@` of the host part.
+    const host_end = for (rest, 0..) |c, i| {
+        if (isDirSep(c)) break i;
+    } else rest.len;
+    if (std.mem.findScalarLast(u8, rest[0..host_end], '@')) |at| rest = rest[at + 1 ..];
+    while (rest.len != 0 and (isDirSep(rest[rest.len - 1]) or isSpace(rest[rest.len - 1]))) rest.len -= 1;
+    if (rest.len > 5 and isDirSep(rest[rest.len - 5]) and std.mem.endsWith(u8, rest, ".git")) {
+        rest.len -= 5;
+        while (rest.len != 0 and isDirSep(rest[rest.len - 1])) rest.len -= 1;
+    }
+    // A host alone loses its port.
+    if (std.mem.findScalar(u8, rest, '/') == null) if (std.mem.findScalarLast(u8, rest, ':')) |colon| {
+        for (rest[colon + 1 ..]) |c| {
+            if (!std.ascii.isDigit(c)) break;
+        } else rest = rest[0..colon];
+    };
+    var start = rest.len;
+    while (start != 0 and !isDirSep(rest[start - 1]) and rest[start - 1] != ':') start -= 1;
+    rest = std.mem.cutSuffix(u8, rest[start..], ".git") orelse rest[start..];
+    if (rest.len == 0) return error.NoDirectoryName;
+    // Control characters and spaces together are one space, and none at
+    // either end.
+    var out: std.ArrayList(u8) = try .initCapacity(gpa, rest.len);
+    errdefer out.deinit(gpa);
+    for (rest) |c| {
+        const space = c < ' ' or isSpace(c);
+        if (space and (out.items.len == 0 or out.items[out.items.len - 1] == ' ')) continue;
+        out.appendAssumeCapacity(if (space) ' ' else c);
+    }
+    if (std.mem.endsWith(u8, out.items, " ")) out.items.len -= 1;
+    return out.toOwnedSlice(gpa);
+}
+
+/// git's own `isspace`.
+fn isSpace(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\n', '\r' => true,
+        else => false,
+    };
+}
+
 /// The URL with any `user[:password]@` taken out, which is how git writes a
 /// URL anywhere a person may read it: `FETCH_HEAD`, a reflog message. The
 /// result is the caller's.
@@ -694,6 +742,34 @@ fn fuzzParse(_: void, case: *shakedown.Case) anyerror!void {
     const shown = try anonymize(testing.allocator, input);
     defer testing.allocator.free(shown);
     try testing.expect(shown.len <= input.len);
+}
+
+test "a clone's directory is named as git names it" {
+    const gpa = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "https://host/team/repo.git", "repo" },
+        .{ "https://host/team/repo.git/", "repo" },
+        .{ "/srv/repo/.git", "repo" },
+        .{ "/srv/repo/.git//", "repo" },
+        .{ "../repo", "repo" },
+        .{ "host:repo.git", "repo" },
+        .{ "user@host:team/repo", "repo" },
+        // A host alone, with what stands around it taken off.
+        .{ "ssh://host/", "host" },
+        .{ "ssh://user:p@ss@host:1234/", "host" },
+        // No port, since there is a path.
+        .{ "/foo/bar:2222.git", "2222" },
+        .{ "ssh://host/a \t\x01b.git", "a b" },
+        .{ "repo.git ", "repo" },
+    };
+    for (cases) |case| {
+        const name = try directoryName(gpa, case[0]);
+        defer gpa.free(name);
+        try std.testing.expectEqualStrings(case[1], name);
+    }
+    for ([_][]const u8{ "", "/", "ssh://" }) |none| {
+        try expect.failure(error.NoDirectoryName, directoryName(gpa, none));
+    }
 }
 
 test "bracketed remote identities follow git t5601 clone URLs" {

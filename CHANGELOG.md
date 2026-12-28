@@ -42,6 +42,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rev_walk.aheadBehind`: how many commits one commit is ahead of another, and how many behind.
 - `diff.patch_id.changeOf` and `diff.patch_id.Ids.paths`: a commit's change, and patch ids of what some paths name.
 - `config.Config.hasSectionIn`: whether a file has a section that its edits find.
+- `submodule.add`, `submodule.setUrl` and `submodule.setBranch`: `git submodule add`, `set-url` and `set-branch`.
+- `transport.clone.SubmoduleOptions.reference` and `.dissociate`: `--reference` and `--dissociate` for the clones of `submodule.add` and `submodule.update`.
+- `transport.url.directoryName`: the directory `git clone` takes from a URL.
+- `commit.branch.Options.checked_out`: `git checkout -B`'s move of the branch that is checked out.
+- `commit.branch.Inputs.start_name`: what the branch's log calls its start, where that is named otherwise.
 - `odb.tree_editor.Editor`: files put into a tree and removed from it at any depth, without an index.
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 

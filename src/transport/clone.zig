@@ -1467,6 +1467,12 @@ pub const SubmoduleOptions = struct {
     single_branch: ?bool = null,
     /// `--ref-format`, as `Options.ref_format`.
     ref_format: ?refs_mod.Format = null,
+    /// `--reference`: the repositories each submodule's clone borrows from,
+    /// before those `submodule.alternateLocation` gives it.
+    reference: []const Reference = &.{},
+    /// `--dissociate`: what a clone borrowed copied once it is made, as
+    /// `Options.dissociate`.
+    dissociate: bool = false,
     /// The template each submodule's repository is made from, as
     /// `Options.template`: the default one git's submodule clones take, from
     /// `GIT_TEMPLATE_DIR`, `init.templateDir` (`repo.templateDir` reads it)
@@ -1597,6 +1603,8 @@ pub const SubmoduleTransport = struct {
             .filter = o.filter,
             .single_branch = o.single_branch,
             .ref_format = o.ref_format,
+            .reference = o.reference,
+            .dissociate = o.dissociate,
             .template = o.template,
             // A `.gitmodules` names this URL, not the person, as git's
             // `GIT_PROTOCOL_FROM_USER=0` says for a submodule.
@@ -1604,7 +1612,10 @@ pub const SubmoduleTransport = struct {
         };
         var own = if (request.beside) try apart.options(gpa, shared) else shared;
         var made = made: {
-            if (request.within) |w| own.reference = reference.forSubmodule(arena, io, w.superproject, w.name, own.warnings) catch |err| break :made err;
+            if (request.within) |w| {
+                const lenders = reference.forSubmodule(arena, io, w.superproject, w.name, own.warnings) catch |err| break :made err;
+                own.reference = try std.mem.concat(arena, Reference, &.{ o.reference, lenders });
+            }
             break :made clone(gpa, io, request.url, request.git_dir.get(), own);
         };
         const repo = if (made) |*r| r else |err| {
