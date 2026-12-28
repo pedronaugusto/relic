@@ -1,0 +1,633 @@
+//! `git remote add`, `rename`, `remove` and `set-url`: the remotes a
+//! repository's configuration has, changed.
+//!
+//! It is git 2.56's `builtin/remote.c`. A remote is its `[remote "<name>"]`
+//! section, the refs under `refs/remotes/<name>/`, and every setting that
+//! names it: `branch.<name>.remote` and `.pushRemote`, and
+//! `remote.pushDefault`. Each call here writes what it changes in the
+//! repository's own `config` in one write, where git writes the file once
+//! for each setting, so a call that fails leaves no half of it there.
+//! Reading a remote is `transport.remote`'s, and reaching one is a
+//! `transport.Session`'s: nothing here goes to the network.
+
+const ErrorNamespace = @This();
+const Self = @This();
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const hash = @import("../hash/hash.zig");
+const object = @import("../object/object.zig");
+const repo_mod = @import("../repo/repo.zig");
+const hooks = @import("../hooks.zig");
+const refs_mod = @import("../refs/refs.zig");
+const config_mod = @import("../config/config.zig");
+const remote_mod = @import("../wire.zig").remote;
+
+const Repository = repo_mod.Repository;
+const Config = config_mod.Config;
+
+/// Errors from changing a repository's remotes.
+pub const Error = error{
+    /// No remote by that name in the repository's configuration: "No such
+    /// remote: '<name>'".
+    NoSuchRemote,
+    /// "remote <name> already exists".
+    RemoteExists,
+    /// "'<name>' is not a valid remote name".
+    InvalidRemoteName,
+    /// One of the two names is a directory of the other, as `a` is of
+    /// `a/b`: "remote name '<name>' is a subset of existing remote
+    /// '<other>'".
+    RemoteNamesOverlap,
+    /// The remote is configured in a file the repository's `config`
+    /// includes, or in `config.worktree`, and not in `config` itself, the
+    /// one file written here, or its section is not spelled `remote` there,
+    /// which git's edits of a section do not find: "Could not rename config
+    /// section". Of `setUrl`, the URL to replace or to remove is in no
+    /// other file than such a one.
+    RemoteNotInConfig,
+    /// `track` on a push mirror, or `head` on any mirror, which git refuses
+    /// as making no sense.
+    InvalidMirror,
+    /// The URL to replace or to remove is none of the remote's: "No such
+    /// URL found".
+    NoSuchUrl,
+    /// `config` has several URLs of the remote's and `set` was not told
+    /// which to replace:
+    /// git's "cannot overwrite multiple values with a single value".
+    SeveralUrls,
+    /// "Will not delete all non-push URLs".
+    LastUrl,
+} || remote_mod.Error || Repository.WriteConfigError || refs_mod.Store.ReadLogError || refs_mod.TransactionError;
+
+/// Which way a mirror goes: `--mirror=fetch` or `--mirror=push`.
+pub const Mirror = enum {
+    /// Every ref of the remote is fetched under its own name.
+    fetch,
+    /// A push sends every ref here: `remote.<name>.mirror`.
+    push,
+};
+
+/// The branch a new remote's `HEAD` names, `-m <branch>`:
+/// `refs/remotes/<name>/HEAD`.
+pub const Head = struct {
+    branch: []const u8,
+    /// Who its log's line is by.
+    who: object.Signature,
+    /// Told of the ref by `reference-transaction`, or `null` for no hook.
+    hooks: ?*hooks.Runner,
+};
+
+/// How `add` sets a remote up.
+pub const AddOptions = struct {
+    /// `-t`: the branches a fetch brings, every one when there is none.
+    track: []const []const u8 = &.{},
+    /// `--mirror`.
+    mirror: ?Mirror = null,
+    /// `--tags` or `--no-tags`, kept as `remote.<name>.tagOpt`; `auto`
+    /// writes nothing.
+    tags: remote_mod.TagMode = .auto,
+    head: ?Head = null,
+};
+
+/// The remote `add` makes.
+pub const AddInputs = struct { name: []const u8, url: []const u8 };
+
+/// `git remote add`: the remote `name` at `url`, with git's fetch refspec
+/// for every branch or one for each tracked. Nothing is fetched, which is
+/// git's `-f`.
+pub fn add(gpa: Allocator, io: Io, repo: *Repository, inputs: AddInputs, options: AddOptions) Self.Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name = inputs.name;
+    if (options.mirror) |mirror| {
+        if (options.head != null) return error.InvalidMirror;
+        if (mirror == .push and options.track.len != 0) return error.InvalidMirror;
+    }
+    const config = repo.configuration();
+    if (inRepository(config, name)) return error.RemoteExists;
+    if (!remote_mod.validName(name)) return error.InvalidRemoteName;
+    for (try remote_mod.names(arena, config)) |other| {
+        if (isDirectoryOf(other, name) or isDirectoryOf(name, other)) return error.RemoteNamesOverlap;
+    }
+
+    var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
+    try edits.append(arena, .{ .set = .{ .name = try key(arena, name, "url"), .value = inputs.url } });
+    if (options.mirror != .push) {
+        const fetch = try key(arena, name, "fetch");
+        const every = [_][]const u8{"*"};
+        for (if (options.track.len == 0) &every else options.track) |branch| {
+            const spec = if (options.mirror != null)
+                try arena.print("+refs/{s}:refs/{s}", .{ branch, branch })
+            else
+                try arena.print("+refs/heads/{s}:refs/remotes/{s}/{s}", .{ branch, name, branch });
+            try edits.append(arena, .{ .add = .{ .name = fetch, .value = spec } });
+        }
+    } else try edits.append(arena, .{ .set = .{ .name = try key(arena, name, "mirror"), .value = "true" } });
+    switch (options.tags) {
+        .auto => {},
+        .all => try edits.append(arena, .{ .set = .{ .name = try key(arena, name, "tagOpt"), .value = "--tags" } }),
+        .none => try edits.append(arena, .{ .set = .{ .name = try key(arena, name, "tagOpt"), .value = "--no-tags" } }),
+    }
+    const head = options.head orelse {
+        _ = try repo.writeConfig(io, .local, edits.items, .{});
+        return;
+    };
+    // Checked and locked before the configuration is written, so a branch
+    // that is no ref's name leaves no remote behind.
+    var tx = repo.refStore().begin(gpa, head.hooks);
+    defer tx.deinit(io);
+    const target = try arena.print("refs/remotes/{s}/{s}", .{ name, head.branch });
+    try tx.change(try arena.print("refs/remotes/{s}/HEAD", .{name}), .{ .symbolic = target }, .any, .{ .no_deref = true });
+    try tx.prepare(io);
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    _ = try repo.writeConfig(io, .local, edits.items, .{});
+    try tx.commit(io, .{ .who = head.who, .message = "remote add", .policy = repo.reflogPolicy() });
+}
+
+/// Which remote `rename` renames, and to what.
+pub const RenameInputs = struct { old: []const u8, new: []const u8 };
+
+/// How `rename` goes.
+pub const RenameOptions = struct {
+    /// Who the logs' lines are by.
+    who: object.Signature,
+    /// Told of the refs by `reference-transaction`, or `null` for no hook.
+    hooks: ?*hooks.Runner,
+};
+
+/// What `rename` did beside renaming the section.
+pub const Renamed = struct {
+    pub const Error = ErrorNamespace.Error;
+
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator.State,
+    /// How many remote-tracking refs moved.
+    refs: usize = 0,
+    /// The fetch refspecs that do not land under the old name's refs, left
+    /// as they are: git's "Not updating non-default fetch refspec".
+    refspecs_kept: []const []const u8 = &.{},
+    /// Where `remote.pushDefault` still names the old remote, in a file
+    /// that is not the repository's: git warns of it.
+    push_default_kept: ?config_mod.Level = null,
+
+    /// Release everything.
+    pub fn deinit(r: *Renamed) void {
+        var arena = r.arena.promote(r.gpa);
+        arena.deinit();
+        r.* = undefined;
+    }
+};
+
+/// `git remote rename`: the section, its fetch refspecs, the refs under
+/// `refs/remotes/<old>/` with their logs, and the settings that name it,
+/// `branch.<name>.remote` and `.pushRemote` and `remote.pushDefault`.
+///
+/// The refs move, and `remote.pushDefault` is changed, only where a fetch
+/// refspec lands under the old name, as in git. The refs are checked and
+/// locked before the configuration is written, and written after it; from
+/// the one to the other the task is not canceled. A ref that stands under a
+/// new name already is `RefAlreadyExists`. A symbolic ref to one of them
+/// names the new one after; one that names a ref elsewhere keeps what it
+/// names, where git rewrites its text blindly.
+///
+/// A name that another remote's lies in, or that lies in another's, is
+/// `RemoteNamesOverlap`, as in `add`: a branch of each could be fetched to
+/// one ref. git renames.
+///
+/// Where the refs cannot be written once the configuration is, the remote has
+/// its new name, and the refs that did not move stand under
+/// `refs/remotes/<old>/` as they were. They are no remote's any more, so
+/// neither a second `rename` nor `remove` finds them: a fetch brings each
+/// under the new name, and what is left under the old is the caller's to
+/// delete. No log is lost.
+pub fn rename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, options: RenameOptions) Self.Error!Renamed {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const config = repo.configuration();
+    var renamed: Renamed = .{ .gpa = gpa, .arena = undefined };
+    if (!inRepository(config, inputs.old)) return error.NoSuchRemote;
+    if (inRepository(config, inputs.new)) return error.RemoteExists;
+    if (!remote_mod.validName(inputs.new)) return error.InvalidRemoteName;
+    for (try remote_mod.names(arena, config)) |other| {
+        if (std.mem.eql(u8, other, inputs.old)) continue;
+        if (isDirectoryOf(other, inputs.new) or isDirectoryOf(inputs.new, other)) return error.RemoteNamesOverlap;
+    }
+    if (!try inConfigFile(arena, config, inputs.old)) return error.RemoteNotInConfig;
+
+    var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
+    try edits.append(arena, .{ .rename_section = .{
+        .old = try arena.print("remote.{s}", .{inputs.old}),
+        .new = try arena.print("remote.{s}", .{inputs.new}),
+    } });
+    const landing = try arena.print(":refs/remotes/{s}/", .{inputs.old});
+    const fetch = try key(arena, inputs.new, "fetch");
+    const specs = try config.all(try key(arena, inputs.old, "fetch"));
+    defer config.gpa.free(specs);
+    var moves_refs = false;
+    var kept: std.ArrayList([]const u8) = .empty;
+    if (specs.len != 0) try edits.append(arena, .{ .unset = .{ .name = fetch } });
+    for (specs) |spec| {
+        const value = if (std.mem.find(u8, spec, landing)) |at| value: {
+            moves_refs = true;
+            break :value try arena.print("{s}:refs/remotes/{s}/{s}", .{ spec[0..at], inputs.new, spec[at + landing.len ..] });
+        } else value: {
+            const own = try arena.dupe(u8, spec);
+            try kept.append(arena, own);
+            break :value own;
+        };
+        try edits.append(arena, .{ .add = .{ .name = fetch, .value = value } });
+    }
+    renamed.refspecs_kept = kept.items;
+    for (try branchesOf(arena, config, inputs.old)) |branch| {
+        if (branch.fetches) try edits.append(arena, .{ .set = .{ .name = try arena.print("branch.{s}.remote", .{branch.name}), .value = inputs.new } });
+        if (branch.pushes) try edits.append(arena, .{ .set = .{ .name = try arena.print("branch.{s}.pushRemote", .{branch.name}), .value = inputs.new } });
+    }
+    if (!moves_refs) {
+        _ = try repo.writeConfig(io, .local, edits.items, .{});
+        renamed.arena = arena_state.state;
+        return renamed;
+    }
+    if (pushDefaultLevel(config, inputs.old)) |level| switch (level) {
+        .local, .worktree => try edits.append(arena, .{ .set = .{ .name = "remote.pushDefault", .value = inputs.new } }),
+        .system, .global => renamed.push_default_kept = level,
+        .command => {},
+    };
+
+    var moving: Moving = .{ .store = repo.refStore(), .gpa = gpa, .arena = arena, .who = options.who };
+    try moving.plan(io, inputs);
+    // Before the transaction, so that its lock, which is the logs' own in a
+    // reftable, is given up by the time they are taken away.
+    // Once the configuration names the new remote its logs stay, whatever
+    // becomes of the refs.
+    var written = false;
+    errdefer if (!written) moving.dropLogs(io);
+    var tx = repo.refStore().begin(gpa, options.hooks);
+    defer tx.deinit(io);
+    for (moving.refs.items) |ref| {
+        try tx.change(ref.old, null, switch (ref.value) {
+            .direct => |oid| .{ .matches = oid },
+            .symbolic => .any,
+        }, .{ .no_deref = true });
+        try tx.change(ref.new, ref.value, .must_not_exist, .{ .no_deref = true });
+    }
+    // A reftable has one lock for refs and logs, so the logs are written
+    // before the transaction takes it. A log with no ref is no harm. The
+    // files format has a lock for each ref: on a disk that folds case they
+    // say that two names are one file before a log of either is touched.
+    switch (repo.refStore().refFormat()) {
+        .files => {
+            try tx.prepare(io);
+            try moving.writeLogs(io);
+        },
+        .reftable => {
+            try moving.writeLogs(io);
+            try tx.prepare(io);
+        },
+    }
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    _ = try repo.writeConfig(io, .local, edits.items, .{});
+    written = true;
+    try tx.commit(io, null);
+    renamed.refs = moving.refs.items.len;
+    renamed.arena = arena_state.state;
+    return renamed;
+}
+
+/// The remote-tracking refs `rename` moves, and their logs.
+const Moving = struct {
+    store: *refs_mod.Store,
+    gpa: Allocator,
+    arena: Allocator,
+    who: object.Signature,
+    refs: std.ArrayList(One) = .empty,
+    /// The new names whose log this call wrote.
+    made: std.ArrayList([]const u8) = .empty,
+    /// The logs that stood under a new name, as they were.
+    stood: std.ArrayList(refs_mod.Store.InitialLog) = .empty,
+
+    const One = struct { old: []const u8, new: []const u8, value: refs_mod.Ref };
+
+    /// Every ref under the old name with what it will be under the new,
+    /// `RefAlreadyExists` where a ref has the new name, and
+    /// `RefNameConflict` where a new name is a directory of a ref that is
+    /// there or has one for its own: a remote nested in itself.
+    fn plan(m: *Moving, io: Io, names: RenameInputs) Self.Error!void {
+        const from = try m.arena.print("refs/remotes/{s}/", .{names.old});
+        const to = try m.arena.print("refs/remotes/{s}/", .{names.new});
+        var listing = try m.store.list(m.gpa, io, "refs/remotes/");
+        defer listing.deinit();
+        var there: std.StringHashMapUnmanaged(void) = .empty;
+        var coming: std.StringHashMapUnmanaged(void) = .empty;
+        for (listing.entries) |entry| {
+            const name = try m.arena.dupe(u8, entry.name);
+            try there.put(m.arena, name, {});
+            if (!std.mem.startsWith(u8, name, from)) continue;
+            const new = try std.mem.concat(m.arena, u8, &.{ to, name[from.len..] });
+            try coming.put(m.arena, new, {});
+            try m.refs.append(m.arena, .{ .old = name, .new = new, .value = switch (entry.target) {
+                .direct => |oid| .{ .direct = oid },
+                .symbolic => |target| .{ .symbolic = if (std.mem.startsWith(u8, target, from))
+                    try std.mem.concat(m.arena, u8, &.{ to, target[from.len..] })
+                else
+                    try m.arena.dupe(u8, target) },
+            } });
+        }
+        for (m.refs.items) |ref| {
+            if (there.contains(ref.new)) return error.RefAlreadyExists;
+            if (hasParentIn(ref.new, &there)) return error.RefNameConflict;
+        }
+        var all = there.keyIterator();
+        while (all.next()) |name| if (hasParentIn(name.*, &coming)) return error.RefNameConflict;
+    }
+
+    fn hasParentIn(name: []const u8, set: *const std.StringHashMapUnmanaged(void)) bool {
+        var at: usize = "refs/remotes/".len;
+        while (std.mem.findScalarPos(u8, name, at, '/')) |slash| : (at = slash + 1) {
+            if (set.contains(name[0..slash])) return true;
+        }
+        return false;
+    }
+
+    /// Each log written whole under its new name, with git's line for the
+    /// move. A log already there, left from a ref that is gone, goes on:
+    /// it is taken away only once every other is written, and is put back
+    /// by `dropLogs`.
+    fn writeLogs(m: *Moving, io: Io) Self.Error!void {
+        var logs: std.ArrayList(refs_mod.Store.InitialLog) = .empty;
+        var joined: std.ArrayList(refs_mod.Store.InitialLog) = .empty;
+        for (m.refs.items) |ref| {
+            if (!try m.store.logExists(m.gpa, io, ref.old)) continue;
+            var entries: std.ArrayList(refs_mod.LogEntry) = .empty;
+            // The entries borrow their log, which the arena keeps.
+            const stands = try m.store.logExists(m.gpa, io, ref.new);
+            if (stands) {
+                const log = try m.store.readLog(m.arena, io, ref.new);
+                try m.stood.append(m.arena, .{ .name = ref.new, .entries = log.entries });
+                try entries.appendSlice(m.arena, log.entries);
+            }
+            try entries.appendSlice(m.arena, (try m.store.readLog(m.arena, io, ref.old)).entries);
+            const oid = switch (ref.value) {
+                .direct => |oid| oid,
+                .symbolic => hash.Oid.zero(m.store.objectFormat()),
+            };
+            try entries.append(m.arena, .{ .old = oid, .new = oid, .who = m.who, .message = try m.arena.print("remote: renamed {s} to {s}", .{ ref.old, ref.new }) });
+            try (if (stands) &joined else &logs).append(m.arena, .{ .name = ref.new, .entries = entries.items });
+        }
+        try m.made.ensureTotalCapacity(m.arena, m.refs.items.len);
+        for (logs.items) |log| m.made.appendAssumeCapacity(log.name);
+        try m.store.writeInitialLogs(m.gpa, io, logs.items);
+        for (joined.items) |log| {
+            m.made.appendAssumeCapacity(log.name);
+            try m.store.deleteLog(m.gpa, io, log.name);
+            try m.store.writeInitialLogs(m.gpa, io, &.{log});
+        }
+    }
+
+    /// The logs this call wrote taken away again, and those that stood in
+    /// their place put back, as far as that goes.
+    fn dropLogs(m: *Moving, io: Io) void {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        for (m.made.items) |name| {
+            // glint-ignore: Z026 -- the rename's own error is the one to report
+            m.store.deleteLog(m.gpa, io, name) catch {};
+        }
+        for (m.stood.items) |log| {
+            const touched = for (m.made.items) |name| {
+                if (std.mem.eql(u8, name, log.name)) break true;
+            } else false;
+            // glint-ignore: Z026 -- the rename's own error is the one to report
+            if (touched) m.store.writeInitialLogs(m.gpa, io, &.{log}) catch {};
+        }
+    }
+};
+
+/// How `remove` goes.
+pub const RemoveOptions = struct {
+    /// Told of the refs by `reference-transaction`, or `null` for no hook.
+    hooks: ?*hooks.Runner,
+};
+
+/// What `remove` did beside removing the section.
+pub const Removed = struct {
+    pub const Error = ErrorNamespace.Error;
+
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator.State,
+    /// The remote-tracking refs deleted, by their full names.
+    refs: []const []const u8 = &.{},
+    /// The local branches the remote's refspecs land on, which stay: git's
+    /// "A branch outside the refs/remotes/ hierarchy was not removed".
+    branches_kept: []const []const u8 = &.{},
+    /// Where `remote.pushDefault` still names the remote, in a file that is
+    /// not the repository's: git warns of it.
+    push_default_kept: ?config_mod.Level = null,
+
+    /// Release everything.
+    pub fn deinit(r: *Removed) void {
+        var arena = r.arena.promote(r.gpa);
+        arena.deinit();
+        r.* = undefined;
+    }
+};
+
+/// `git remote remove`: the refs under `refs/remotes/` the remote's fetch
+/// refspecs land on and no other remote's do, its section, and the settings
+/// that name it: `branch.<name>.remote` with its `.merge`, `.pushRemote`,
+/// and `remote.pushDefault`. The refs go first, so a call that fails can be
+/// made again. A branch with several `.merge` settings loses them all,
+/// where git leaves them for a remote that is gone.
+pub fn remove(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, options: RemoveOptions) Self.Error!Removed {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const config = repo.configuration();
+    var removed: Removed = .{ .gpa = gpa, .arena = undefined };
+    if (!inRepository(config, name)) return error.NoSuchRemote;
+    if (!try inConfigFile(arena, config, name)) return error.RemoteNotInConfig;
+
+    const own = try remote_mod.Remote.get(arena, config, repo.objectFormat(), name);
+    var others: std.ArrayList(remote_mod.Remote) = .empty;
+    for (try remote_mod.names(arena, config)) |other| {
+        if (!std.mem.eql(u8, other, name)) try others.append(arena, try .get(arena, config, repo.objectFormat(), other));
+    }
+    var doomed: std.ArrayList([]const u8) = .empty;
+    var kept: std.ArrayList([]const u8) = .empty;
+    {
+        var listing = try repo.refStore().list(gpa, io, "refs/");
+        defer listing.deinit();
+        for (listing.entries) |entry| {
+            if (try own.sourceOf(arena, entry.name) == null) continue;
+            const shared = for (others.items) |*other| {
+                if (try other.sourceOf(arena, entry.name) != null) break true;
+            } else false;
+            if (shared) continue;
+            if (std.mem.startsWith(u8, entry.name, "refs/remotes/")) {
+                try doomed.append(arena, try arena.dupe(u8, entry.name));
+            } else if (std.mem.cutPrefix(u8, entry.name, "refs/heads/")) |branch| {
+                try kept.append(arena, try arena.dupe(u8, branch));
+            }
+        }
+    }
+    removed.refs = doomed.items;
+    removed.branches_kept = kept.items;
+
+    var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
+    for (try branchesOf(arena, config, name)) |branch| {
+        if (branch.fetches) for ([_][]const u8{ "remote", "merge" }) |setting| {
+            try edits.append(arena, .{ .unset = .{ .name = try arena.print("branch.{s}.{s}", .{ branch.name, setting }) } });
+        };
+        if (branch.pushes) try edits.append(arena, .{ .unset = .{ .name = try arena.print("branch.{s}.pushRemote", .{branch.name}) } });
+    }
+    try edits.append(arena, .{ .remove_section = .{ .section = "remote", .subsection = try arena.dupe(u8, name) } });
+    if (pushDefaultLevel(config, name)) |level| switch (level) {
+        .local, .worktree => try edits.append(arena, .{ .unset = .{ .name = "remote.pushDefault" } }),
+        .system, .global => removed.push_default_kept = level,
+        .command => {},
+    };
+    if (doomed.items.len != 0) try repo.refStore().deleteRefs(gpa, io, doomed.items, .{ .hooks = options.hooks });
+    _ = try repo.writeConfig(io, .local, edits.items, .{});
+    removed.arena = arena_state.state;
+    return removed;
+}
+
+/// What `setUrl` does with a remote's URLs.
+pub const UrlChange = union(enum) {
+    /// `set-url <name> <new>`: the one URL there is, or one where there is
+    /// none.
+    set: []const u8,
+    /// `set-url --add <name> <new>`: one more.
+    add: []const u8,
+    /// `set-url <name> <new> <old>`: `old` alone, where it stands.
+    replace: struct { old: []const u8, new: []const u8 },
+    /// `set-url --delete <name> <old>`.
+    remove: []const u8,
+};
+
+/// Which of a remote's URLs `setUrl` changes.
+pub const UrlOptions = struct {
+    /// `--push`: the ones only a push uses, `remote.<name>.pushurl`.
+    push: bool = false,
+};
+
+/// The remote whose URLs `setUrl` changes, and how.
+pub const UrlInputs = struct { name: []const u8, change: UrlChange };
+
+/// `git remote set-url`: a URL as the configuration has it, before any
+/// `insteadOf`. An old URL is named whole, where git's command takes an
+/// extended regular expression that may match more than one. One that only
+/// another file has is `RemoteNotInConfig`: git adds the new URL beside it,
+/// or fails to remove it.
+pub fn setUrl(gpa: Allocator, io: Io, repo: *Repository, inputs: UrlInputs, options: UrlOptions) Self.Error!void {
+    const config = repo.configuration();
+    if (!inRepository(config, inputs.name)) return error.NoSuchRemote;
+    const full = try key(gpa, inputs.name, if (options.push) "pushurl" else "url");
+    defer gpa.free(full);
+    const urls = try config.all(full);
+    defer config.gpa.free(urls);
+    // Those in the one file an edit reaches.
+    var own: std.ArrayList([]const u8) = .empty;
+    defer own.deinit(gpa);
+    for (config.entries.items) |entry| {
+        if (!isInConfigFile(config, entry) or !entry.matches("remote", inputs.name, if (options.push) "pushurl" else "url")) continue;
+        try own.append(gpa, entry.value orelse continue);
+    }
+    const edit: Repository.ConfigEdit = switch (inputs.change) {
+        .add => |url| .{ .add = .{ .name = full, .value = url } },
+        .set => |url| if (own.items.len > 1) return error.SeveralUrls else .{ .set = .{ .name = full, .value = url } },
+        .replace => |r| replace: {
+            if (count(urls, r.old) == 0) return error.NoSuchUrl;
+            if (count(own.items, r.old) == 0) return error.RemoteNotInConfig;
+            break :replace .{ .replace = .{ .name = full, .old = r.old, .value = r.new } };
+        },
+        .remove => |url| remove: {
+            const found = count(urls, url);
+            if (found == 0) return error.NoSuchUrl;
+            if (found == urls.len and !options.push) return error.LastUrl;
+            if (count(own.items, url) == 0) return error.RemoteNotInConfig;
+            break :remove .{ .unset = .{ .name = full, .value = url } };
+        },
+    };
+    _ = try repo.writeConfig(io, .local, &.{edit}, .{});
+}
+
+fn count(urls: []const []const u8, url: []const u8) usize {
+    var n: usize = 0;
+    for (urls) |each| n += @intFromBool(std.mem.eql(u8, each, url));
+    return n;
+}
+
+fn key(gpa: Allocator, name: []const u8, setting: []const u8) Allocator.Error![]u8 {
+    return gpa.print("remote.{s}.{s}", .{ name, setting });
+}
+
+/// Whether `name` begins with `parent` and a slash.
+fn isDirectoryOf(parent: []const u8, name: []const u8) bool {
+    return name.len > parent.len and name[parent.len] == '/' and std.mem.startsWith(u8, name, parent);
+}
+
+fn isRemote(entry: config_mod.Entry, name: []const u8) bool {
+    return entry.has_subsection and std.ascii.eqlIgnoreCase(entry.section, "remote") and std.mem.eql(u8, entry.subsection, name);
+}
+
+/// git's `remote_is_configured(remote, 1)`: whether the repository's own
+/// configuration says anything of a remote `name`, the files it includes
+/// among it. One the person's or the system's configuration has does not
+/// count.
+fn inRepository(config: *const Config, name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "/")) return false;
+    for (config.entries.items) |entry| switch (entry.level) {
+        .local, .worktree => if (isRemote(entry, name)) return true,
+        .system, .global, .command => {},
+    };
+    return false;
+}
+
+/// Whether the `config` that `Repository.writeConfig` writes has a section
+/// of it that an edit of a section finds, which matches the header as it is
+/// spelled.
+fn inConfigFile(arena: Allocator, config: *const Config, name: []const u8) Allocator.Error!bool {
+    return config.hasSectionIn(.local, try arena.print("remote.{s}", .{name}));
+}
+
+/// Whether `entry` is from the `config` that `Repository.writeConfig`
+/// writes.
+fn isInConfigFile(config: *const Config, entry: config_mod.Entry) bool {
+    return entry.level == .local and !config.files.items[entry.file_index.raw()].included;
+}
+
+/// A branch whose settings name the remote.
+const Follower = struct { name: []const u8, fetches: bool, pushes: bool };
+
+/// The branches whose `remote` or `pushRemote`, the last given of each, is
+/// `name`.
+fn branchesOf(arena: Allocator, config: *const Config, name: []const u8) Self.Error![]const Follower {
+    var out: std.ArrayList(Follower) = .empty;
+    for (try config.subsections(arena, "branch")) |branch| {
+        const settings: remote_mod.Branch = try .get(arena, config, branch);
+        const fetches = if (settings.remote) |remote| std.mem.eql(u8, remote, name) else false;
+        const pushes = if (settings.push_remote) |remote| std.mem.eql(u8, remote, name) else false;
+        if (fetches or pushes) try out.append(arena, .{ .name = settings.name, .fetches = fetches, .pushes = pushes });
+    }
+    return out.items;
+}
+
+/// Where the last `remote.pushDefault` that is `name` was set: git's
+/// `config_read_push_default`.
+fn pushDefaultLevel(config: *const Config, name: []const u8) ?config_mod.Level {
+    var level: ?config_mod.Level = null;
+    for (config.entries.items) |entry| {
+        if (!entry.matches("remote", null, "pushdefault")) continue;
+        if (std.mem.eql(u8, entry.value orelse continue, name)) level = entry.level;
+    }
+    return level;
+}

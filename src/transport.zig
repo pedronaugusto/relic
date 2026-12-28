@@ -13,6 +13,7 @@ pub const pull = @import("transport/pull.zig");
 pub const backfill = @import("transport/backfill.zig");
 pub const refspec = @import("wire.zig").refspec;
 pub const remote = @import("wire.zig").remote;
+pub const remotes = @import("transport/remotes.zig");
 pub const url = @import("wire.zig").url;
 pub const fetch_pack = @import("wire.zig").fetch_pack;
 pub const send_pack = @import("wire.zig").send_pack;

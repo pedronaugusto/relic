@@ -1430,6 +1430,29 @@ pub const Config = struct {
         return config.setInFile(file_index, .{ .name = full_name, .value = value }, true);
     }
 
+    /// A value and what takes its place.
+    pub const Replacement = struct { old: []const u8, new: []const u8 };
+
+    /// `git config --fixed-value <name> <new> <old>`: every setting of
+    /// `full_name` whose value is `old`, byte for byte, given the value `new`
+    /// where it stands, in the first writable file read at `level`. Where
+    /// none is `old`, nothing changes.
+    pub fn replaceIn(config: *Config, level: Level, full_name: []const u8, values: Replacement) SetError!void {
+        const file_index = config.writableFileAt(level) orelse return error.NoWritableSource;
+        const split = try checkKey(full_name);
+        const file = &config.files.items[file_index.raw()];
+        var in_section = false;
+        for (file.lines.items, 0..) |line, i| switch (line.kind) {
+            .section => in_section = line.opensSectionOf(split) and std.mem.eql(u8, line.subsection, split.subsection orelse ""),
+            .variable => {
+                if (!in_section or !line.has_value or !std.ascii.eqlIgnoreCase(line.name, split.name)) continue;
+                if (std.mem.eql(u8, line.value, values.old)) try config.rewriteLine(file, i, values.new);
+            },
+            .other => {},
+        };
+        return config.reindex();
+    }
+
     const Setting = struct { name: []const u8, value: []const u8 };
 
     fn setInFile(config: *Config, file_index: FileId, setting: Setting, add: bool) SetError!void {
@@ -1468,44 +1491,7 @@ pub const Config = struct {
         }
 
         if (target) |i| {
-            const line = &file.lines.items[i];
-            const escaped = try escapeValue(config.gpa, value);
-            defer config.gpa.free(escaped);
-            const replacement = if (line.has_value)
-                try config.gpa.print("{s}{s}{s}", .{
-                    line.text[0..line.value_start],
-                    escaped,
-                    line.text[line.value_end..],
-                })
-            else blk: {
-                var name_start: usize = 0;
-                while (name_start < line.text.len and ctype.isSpace(line.text[name_start])) name_start += 1;
-                const name_end = name_start + line.name.len;
-                break :blk try config.gpa.print("{s} = {s}{s}", .{
-                    line.text[0..name_end],
-                    escaped,
-                    line.text[name_end..],
-                });
-            };
-            const parsed = parseVariableLine(replacement) catch
-                aegis.assert.never("the name was read from this line and the escaped value closes every quote it opens");
-            // The line reads back as the variable it replaced, with a value.
-            aegis.assert.invariant(parsed.has_value, "a replaced line reads back with a value");
-            aegis.assert.invariant(std.ascii.eqlIgnoreCase(parsed.name, line.name), "a replaced line reads back as the variable it replaced");
-            const read = blk: {
-                errdefer config.gpa.free(replacement);
-                break :blk try file.readBack(replacement, parsed);
-            };
-            if (line.owned) config.gpa.free(line.text);
-            line.text = replacement;
-            line.owned = true;
-            // A lowercase name may borrow the text of its line. Transfer
-            // it with the replacement, before the old text is released.
-            line.name = read.name;
-            line.value_start = parsed.value_start;
-            line.value_end = parsed.value_end;
-            line.has_value = parsed.has_value;
-            line.value = read.value;
+            try config.rewriteLine(file, i, value);
             return config.reindex();
         }
 
@@ -1549,6 +1535,49 @@ pub const Config = struct {
             return config.insertNew(file, at + 1, split, insert_at != null, new_line);
         }
         return config.insertNew(file, at, split, insert_at != null, new_line);
+    }
+
+    /// Give the variable on line `i` the value `value`, the rest of its line
+    /// kept as it is. The entries are read again by the caller.
+    fn rewriteLine(config: *Config, file: *SourceFile, i: usize, value: []const u8) SetError!void {
+        const line = &file.lines.items[i];
+        const escaped = try escapeValue(config.gpa, value);
+        defer config.gpa.free(escaped);
+        const replacement = if (line.has_value)
+            try config.gpa.print("{s}{s}{s}", .{
+                line.text[0..line.value_start],
+                escaped,
+                line.text[line.value_end..],
+            })
+        else blk: {
+            var name_start: usize = 0;
+            while (name_start < line.text.len and ctype.isSpace(line.text[name_start])) name_start += 1;
+            const name_end = name_start + line.name.len;
+            break :blk try config.gpa.print("{s} = {s}{s}", .{
+                line.text[0..name_end],
+                escaped,
+                line.text[name_end..],
+            });
+        };
+        const parsed = parseVariableLine(replacement) catch
+            aegis.assert.never("the name was read from this line and the escaped value closes every quote it opens");
+        // The line reads back as the variable it replaced, with a value.
+        aegis.assert.invariant(parsed.has_value, "a replaced line reads back with a value");
+        aegis.assert.invariant(std.ascii.eqlIgnoreCase(parsed.name, line.name), "a replaced line reads back as the variable it replaced");
+        const read = blk: {
+            errdefer config.gpa.free(replacement);
+            break :blk try file.readBack(replacement, parsed);
+        };
+        if (line.owned) config.gpa.free(line.text);
+        line.text = replacement;
+        line.owned = true;
+        // A lowercase name may borrow the text of its line. Transfer
+        // it with the replacement, before the old text is released.
+        line.name = read.name;
+        line.value_start = parsed.value_start;
+        line.value_end = parsed.value_end;
+        line.has_value = parsed.has_value;
+        line.value = read.value;
     }
 
     /// Put a new variable line at `at`, under a new header when no section
@@ -1715,6 +1744,17 @@ pub const Config = struct {
         }
         try config.reindex();
         return removed;
+    }
+
+    /// Whether the first writable file read at `level` has a header that
+    /// `removeSectionIn` and `renameSectionIn` match with `full`, a full
+    /// name, `remote.origin`: as spelled, so `[Remote "origin"]` is none.
+    pub fn hasSectionIn(config: *const Config, level: Level, full: []const u8) bool {
+        const file_index = config.writableFileAt(level) orelse return false;
+        for (config.files.items[file_index.raw()].lines.items) |line| {
+            if (line.kind == .section and line.spelledAs(full)) return true;
+        }
+        return false;
     }
 
     /// Errors from renaming or copying a section.

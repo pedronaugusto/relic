@@ -124,6 +124,7 @@
 //! | `transport.backfill` | `backfill` — `git backfill`: a partial clone's missing blobs fetched in batches by path, within a range, a pathspec or the sparse checkout. |
 //! | `transport.refspec` | Refspecs: the rule that says which refs a fetch takes and where it keeps them, and which refs a push sends and where they land. |
 //! | `transport.remote` | Remotes, as a repository's configuration describes them. |
+//! | `transport.remotes` | `add`, `rename`, `remove`, `setUrl`: `git remote` changing a repository's remotes, with their remote-tracking refs, the refs' logs and every setting that names them. |
 //! | `transport.url` | What a remote's URL names: which transport reaches it, and where. |
 //! | `transport.fetch_pack` | Asking a server for a pack: the `fetch` command of protocol v2, and the `want`/`have` exchange of v0 and v1 when that is all the server speaks. |
 //! | `transport.send_pack` | Sending to `git-receive-pack`: commands, a pack, and the report. |

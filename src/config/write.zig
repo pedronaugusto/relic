@@ -25,6 +25,9 @@ pub const Edit = union(enum) {
     set: struct { name: []const u8, value: []const u8 },
     /// `git config --add <name> <value>`: a new setting beside the others.
     add: struct { name: []const u8, value: []const u8 },
+    /// `git config --fixed-value <name> <value> <old>`: every setting of
+    /// `name` that is `old` made `value` where it stands. None is no edit.
+    replace: struct { name: []const u8, old: []const u8, value: []const u8 },
     /// `git config --unset-all <name>`; with `value`, git's
     /// `--fixed-value`, only the settings that hold it.
     unset: struct { name: []const u8, value: ?[]const u8 = null },
@@ -125,6 +128,7 @@ pub fn prepare(
         .set => |e| _ = try config.checkKey(e.name),
         .unset => |e| _ = try config.checkKey(e.name),
         .add => |e| _ = try config.checkKey(e.name),
+        .replace => |e| _ = try config.checkKey(e.name),
         .remove_section, .rename_section, .copy_section => {},
     };
     const buffer = try gpa.alloc(u8, 16 * 1024);
@@ -143,6 +147,7 @@ pub fn prepare(
         .set => |e| try file.setIn(level, e.name, e.value),
         .unset => |e| if (e.value) |v| try file.unsetValueIn(level, e.name, v) else try file.unsetIn(level, e.name),
         .add => |e| try file.addIn(level, e.name, e.value),
+        .replace => |e| try file.replaceIn(level, e.name, .{ .old = e.old, .new = e.value }),
         .remove_section => |e| if (try file.removeSectionIn(level, e.section, e.subsection)) {
             outcome.sections_removed += 1;
         },
@@ -208,6 +213,24 @@ test "an edit lands in the file as it is under the lock, every other line kept" 
     // A key git refuses is refused before the lock is taken.
     try expect.failure(error.InvalidKey, editFile(gpa, io, tmp.dir, "config", .local, .{}, &.{.{ .set = .{ .name = "nodot", .value = "x" } }}));
     try expect.failure(error.FileNotFound, tmp.dir.access(io, "config.lock", .{}));
+}
+
+test "a value is replaced where it stands, by its bytes, and the others stay" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "[remote \"o\"]\n\turl = a ; first\n\turl = \"b c\"\n\turl = a\n\tfetch = a\n[remote \"O\"]\n\turl = a\n" });
+    _ = try editFile(gpa, io, tmp.dir, "config", .local, .{}, &.{
+        .{ .replace = .{ .name = "remote.o.url", .old = "a", .value = "x#y" } },
+        .{ .replace = .{ .name = "remote.o.url", .old = "b c", .value = "z" } },
+        .{ .replace = .{ .name = "remote.o.url", .old = "none", .value = "never" } },
+    });
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[remote \"o\"]\n\turl = \"x#y\" ; first\n\turl = z\n\turl = \"x#y\"\n\tfetch = a\n[remote \"O\"]\n\turl = a\n",
+        try tmp.dir.readFile(io, "config", &buf),
+    );
 }
 
 test "a configuration file that is a symbolic link stays one, and the file it names takes the edit, as with git config" {

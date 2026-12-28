@@ -208,6 +208,7 @@ test {
         _ = @import("testing/rebase_settings.zig");
         _ = @import("testing/rebase_apply.zig");
         _ = @import("testing/branch.zig");
+        _ = @import("testing/remotes.zig");
         _ = @import("testing/ref_transactions.zig");
         _ = @import("testing/long_names.zig");
         _ = @import("testing/follow.zig");
@@ -352,6 +353,7 @@ test {
     _ = @import("transport/fetch.zig");
     _ = @import("transport/partial.zig");
     _ = @import("transport/push.zig");
+    _ = @import("transport/remotes.zig");
     _ = @import("wire/auth.zig");
     _ = @import("wire/client_cert.zig");
     _ = @import("wire/url.zig");

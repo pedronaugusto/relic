@@ -25,6 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.credential.cache.StartError` and `transport.credential_cache_daemon.InProcess.Error` gain `OutOfMemory`, and with them `transport.credential.cache.Starter.start` and `transport.credential.cache.Starter.VTable.start`. Migration: return it from your `Starter` rather than `CacheDaemonNotStarted`; add the name to a switch without an `else`.
 - `rev_walk.bisect.Error` gains `CommitAncestryCycle`. Migration: add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.reader` and `relic_lfs.api.Engine.decoded` take the most bytes the caller accepts of the decoded body. Migration: pass the size you expect, or the bound you read to.
+- `repo.Repository.ConfigEdit` gains `replace`. Migration: none where you make one; add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
 
 ### Added
@@ -34,6 +35,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
 - `worktree.engine.AddOptions.sparse` is `git add --sparse`: what a sparse checkout leaves out is staged too. `worktree.engine.AddOutcome.outside_sparse` counts the new files and repositories left alone.
 - `commit.sequencer.ResetOptions.target_name` is what the reflog says a merge reset moved to, as `git reset --merge topic` says `topic`.
+- `transport.remotes`: `add`, `rename`, `remove` and `setUrl`, `git remote`'s changes to a repository's remotes with their refs, logs and settings.
+- `config.Config.replaceIn`, and `replace` in `repo.Repository.ConfigEdit`: every setting of a name that has one value given another, where it stands.
+- `config.Config.hasSectionIn`: whether a file has a section that its edits find.
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 
 ### Changed
