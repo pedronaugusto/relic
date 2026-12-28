@@ -2,9 +2,10 @@
 //! files and their own tests, and relic's public root compiled among them,
 //! without the suites that compare relic with git, sweep its crash and
 //! cancel points or run its properties (each `_test.zig` and `testing/`
-//! file), which `tests.zig` holds and the release and nightly tiers run; on
-//! macOS it holds the crash sweeps, which run there in Debug alone. It is
-//! its own `relic_core`, as `tests.zig` is: it has every name of `core.zig`,
+//! file), which `tests.zig` holds and the release and nightly tiers run. Of
+//! those it holds the rules every options struct keeps, decided as it
+//! compiles, and on macOS the crash sweeps, which run there in Debug alone.
+//! It is its own `relic_core`, as `tests.zig` is: it has every name of `core.zig`,
 //! as `core.zig` has it.
 const core = @import("core.zig");
 
@@ -76,6 +77,7 @@ test {
 }
 
 test {
+    _ = @import("testing/policy_options.zig");
     // Every module the API reaches, one level down as well as at the top,
     // so that every file under the root is scanned and its tests run.
     namespaces(relic, 1);
