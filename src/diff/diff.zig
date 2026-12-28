@@ -978,7 +978,7 @@ pub const Options = struct {
     /// of the driver its old path names, as git's `run_diff_cmd` and
     /// `run_diffstat` set it, a name git does not know changing nothing.
     /// `a` holds the lookup.
-    fn ofDriver(options: Options, a: Allocator, io: Io, drivers: driver_mod.Drivers, change: Change) attributes.Error!Options {
+    pub fn ofDriver(options: Options, a: Allocator, io: Io, drivers: driver_mod.Drivers, change: Change) attributes.Error!Options {
         if (!options.driver_algorithm) return options;
         const path = if (change.old) |old| old.path else change.path();
         const named = try drivers.algorithm(a, io, path) orelse return options;
@@ -1067,6 +1067,16 @@ pub const FunctionLine = union(enum) {
     /// ` ## <section> ##` and `@@ <hunk>`, with at most one character before
     /// the `@@`.
     section_headers,
+
+    /// The text a hunk shows of the function `line` starts: by `rule`, asked
+    /// of the line as git's `ff_regexp` asks a driver's pattern, without its
+    /// ending, carriage return included; by git's default rule where it is
+    /// `null`.
+    pub fn heading(rule: ?FunctionLine, line: []const u8) ?[]const u8 {
+        const r = rule orelse return parallax.cFunction(line);
+        const bare = if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
+        return r.find(bare);
+    }
 
     pub fn find(rule: FunctionLine, line: []const u8) ?[]const u8 {
         return switch (rule) {
@@ -1799,6 +1809,9 @@ pub const FilePair = struct {
         /// wanted, as a binary patch wants them; `false` leaves them unread
         /// and `FilePair.bytes` empty.
         read_binary: bool = true,
+        /// Old and new: the bytes of a side `db` does not hold, a file of
+        /// the working tree as it would be stored. The pair borrows them.
+        given: [2]?[]const u8 = .{ null, null },
     };
 
     /// Old and new, either absent for a creation or a deletion.
@@ -1817,6 +1830,8 @@ pub const FilePair = struct {
             if (e.mode == .gitlink) {
                 var buf: [labels.gitlink_text_max]u8 = undefined;
                 pair.bytes[i] = try a.dupe(u8, labels.gitlinkText(&buf, e.oid));
+            } else if (sources.given[i]) |bytes| {
+                pair.bytes[i] = bytes;
             } else {
                 const whole = conversion != null or !sources.by_size or sources.read_binary;
                 const limit = if (whole) std.math.maxInt(u64) else try sources.drivers.binaryPast(pair.drivers[i]);
@@ -2178,7 +2193,7 @@ const Lines = struct {
     painter: ?*PatchPainter,
 
     pub fn heading(l: Lines, line: []const u8) ?[]const u8 {
-        return functionHeading(l.rule, line);
+        return FunctionLine.heading(l.rule, line);
     }
 
     pub fn paint(l: Lines, w: *Io.Writer, line: parallax.UnifiedLine) Io.Writer.Error!void {
@@ -2194,22 +2209,13 @@ const WordLines = struct {
     painter: *words.Painter,
 
     pub fn heading(l: WordLines, line: []const u8) ?[]const u8 {
-        return functionHeading(l.rule, line);
+        return FunctionLine.heading(l.rule, line);
     }
 
     pub fn paint(l: WordLines, w: *Io.Writer, line: parallax.UnifiedLine) words.Error!void {
         return l.painter.write(w, line);
     }
 };
-
-/// The text a hunk shows of the function `line` starts: by `rule`, asked of
-/// the line as git's `ff_regexp` asks a driver's pattern, without its
-/// ending, carriage return included; else git's default rule.
-fn functionHeading(rule: ?FunctionLine, line: []const u8) ?[]const u8 {
-    const r = rule orelse return parallax.cFunction(line);
-    const bare = if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
-    return r.find(bare);
-}
 
 /// A diff to write as a word diff, and how: the unified writer's options,
 /// the function line rule, and the painter of the file and hunk lines.

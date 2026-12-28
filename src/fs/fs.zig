@@ -780,6 +780,15 @@ pub fn processUmask() u32 {
     return platform.processUmask();
 }
 
+/// Let whoever may read the file at `sub_path` run it too, or nobody: its
+/// other permissions stay. Nothing where the platform has no executable bit.
+pub fn setExecutable(io: Io, dir: Io.Dir, sub_path: []const u8, executable: bool) (Self.StatError || Io.Dir.SetFilePermissionsError)!void {
+    if (!Io.File.Permissions.has_executable_bit) return;
+    const now = (try permissionsAt(io, dir, sub_path)) orelse return error.FileNotFound;
+    const mode = now.permissions.toMode();
+    return setFilePermissions(io, dir, sub_path, .fromMode(if (executable) mode | ((mode & 0o444) >> 2) else mode & ~@as(std.posix.mode_t, 0o111)));
+}
+
 /// The permissions a blob's mode asks for: 0o777 when executable, 0o666
 /// otherwise, before the process umask — which is what git creates files
 /// with. Where the platform has no executable bit this is the default and

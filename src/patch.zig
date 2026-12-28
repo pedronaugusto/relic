@@ -26,3 +26,7 @@ pub const Tri = @import("patch/patch.zig").Tri;
 pub const FilePatch = @import("patch/patch.zig").FilePatch;
 pub const Patch = @import("patch/patch.zig").Patch;
 pub const parse = @import("patch/patch.zig").parse;
+pub const FileLines = @import("patch/choose.zig").FileLines;
+pub const lines = @import("patch/choose.zig").lines;
+pub const choose = @import("patch/choose.zig").choose;
+pub const ChooseError = @import("patch/choose.zig").Error;

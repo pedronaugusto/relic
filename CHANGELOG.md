@@ -41,6 +41,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rev_walk.Commit.left` and `rev_walk.Walk.pushLeft`: `--left-right`; `repo.rev_parse.range` tells the left of `<a>...<b>`.
 - `rev_walk.aheadBehind`: how many commits one commit is ahead of another, and how many behind.
 - `diff.patch_id.changeOf` and `diff.patch_id.Ids.paths`: a commit's change, and patch ids of what some paths name.
+- `diff.hunks`: a file's diff as hunks and lines, and the text that a choice of its lines makes.
+- `worktree.partial`: hunks or single lines of a file's change staged, unstaged or discarded, as `git add -p`, `git reset -p` and `git checkout -p` do.
+- `patch.lines` and `patch.choose`: the lines of a patch, and the patch of some of them.
+- `diff.FilePair.Sources.given`: the bytes of a side that no object database holds.
+- `worktree.engine.WriteEntryOptions.replacing` and `WriteBytesOptions.replacing`: what the caller last saw at the path, a `worktree.engine.Standing`, and nothing else is replaced.
+- `worktree.convert.Session.meansOf`: by what means a file is converted, among them whether LFS keeps its content apart from its blob.
 - `config.Config.hasSectionIn`: whether a file has a section that its edits find.
 - `submodule.add`, `submodule.setUrl` and `submodule.setBranch`: `git submodule add`, `set-url` and `set-branch`.
 - `transport.clone.SubmoduleOptions.reference` and `.dissociate`: `--reference` and `--dissociate` for the clones of `submodule.add` and `submodule.update`.

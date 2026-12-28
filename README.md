@@ -747,6 +747,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `worktree.engine` | `addAll`, `writeTree`, `checkout`, `resetIndex`, `status`, `list`, `applySparse`: over a directory, an index and an object database, under the `Rules` a repository gives. |
 | `worktree.sparse_checkout` | `git sparse-checkout` as an operation: `set`, `add`, `reapply`, `disable`, `init` and `list`. |
 | `worktree.linked` | `list`, `add`, `remove`, `prune`, `lock`, `unlock`, `move`, `repair`, each worktree's refs in the repository's ref format. |
+| `worktree.partial` | `read`, `stage`, `unstage`, `discard`: hunks and lines of one file's change taken as `git add -p`, `git reset -p` and `git checkout -p` take them, refused where the index or the file is not what was read. |
 | `worktree.snapshot` | `Store`, `capture`, `adoptTree`, `restore`, `diff`: working trees whose complete Git object closure belongs to a private store. |
 | `worktree.renames` | `find`, `configured`: the renames `git status` finds among the staged changes, through diff's rename detection, and what `status.renames` asks for. |
 | `worktree.remove` | `git rm`: the index entries a pathspec names removed, and their files and submodules, after git's check for what the removal would lose. |
@@ -766,6 +767,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `diff.combined` | `paths`, `write` — the combined diff of a merge against all its parents at once, as `git diff-tree -c` and `--cc` and `git show` write it. |
 | `diff.driver` | `Drivers` — the diff driver each side of a diff takes by its `diff` attribute and mode, and what the driver says: binary or not, its `textconv`, the lines that start its functions. |
 | `diff.external` | `External` — an external diff program (`diff.external`, a driver's `command`) run for a file pair in place of its patch, as `git diff` runs it. |
+| `diff.hunks` | `FileDiff`, `Hunk`, `Line`, `Chosen`: a file's diff as values, and the text a choice of its lines makes, for a view that stages or takes back hunks and single lines. |
 | `diff.patch_id` | Patch ids: a name for what a commit changes. |
 | `diff.rename` | Pairing deleted paths with added ones: git's `diffcore-rename`, for `git diff -M` and `-C` and for the merge. |
 | `diff.similarity` | How much of one blob another is made of, scored exactly as git's rename detection scores it. |
@@ -846,7 +848,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 | `submodule` | Submodules: repositories a superproject records by commit, at a path, with `.gitmodules` saying what each is called and where it comes from. |
 | `submodule.gitmodules` | `.gitmodules`: which submodule lives at which path, and where its repository comes from. |
 | `submodule.gitlink` | A gitlink's directory in the working tree: whether a repository is there, and which commit it has checked out. |
-| `patch` | `parse`, `Patch`, `FilePatch`, `Fragment`: git patches and plain unified diffs read as `git apply` reads them, from whatever surrounds them. |
+| `patch` | `parse`, `Patch`, `FilePatch`, `Fragment`: git patches and plain unified diffs read as `git apply` reads them, from whatever surrounds them; `lines` and `choose`, a patch's lines as `diff.hunks` has them and the patch of some of them. |
 | `patch.am` | `start`, `proceed`, `skip`, `abort`, `quit` — `git am` with `--3way`, its state in `rebase-apply` as git keeps it. |
 | `patch.commit_diff` | `parts`, `write`, `configured` — a commit's diff as `git log -p` and `git show` write it: a merge's by `--diff-merges` and `log.diffMerges`, first parent, each parent, combined, dense or the remerge diff. |
 | `patch.mail` | `split`, `info` — `git mailsplit` and `git mailinfo`. |
@@ -968,6 +970,8 @@ retrying.
 - **A driver's `algorithm` is its own files' alone.** git, once one file's `diff.<driver>.algorithm` is taken, goes on with it for the files after it in the same diff.
 - **`grep -P` only through a caller's matcher.** Without one, Perl expressions are refused by name; back-references follow glibc's matcher, which git uses on Linux and builds in for Windows, where macOS's differs.
 - **A deflated zip entry is this package's deflate,** decoding to the same file; a stored zip and every tar are git's bytes. `export-subst` leaves `%N` as it stands, as git does, and refuses `%(describe)`, relative and human dates, wrapping and padding by name; colour is written only where a `%C(always,...)` asks, as git's.
+- **A last line without a newline gets one where a chosen line comes after it.** `diff.hunks`, `worktree.partial` and `patch.choose` keep the two lines apart; a patch of `git add -p` edited to the same choice joins them into one.
+- **A line that was not chosen stays as it is when others are discarded.** Where a file is another one once it is stored and written again, by a filter that strips or by its line endings, `worktree.partial.discard` of some lines is `OtherLinesChange` with nothing written, unless `others` asks for git's way; `git checkout -p` changes the rest of the file and says nothing.
 - **No interactive `clean`.**
 - **`mv` leaves whole what it cannot move.** Under `-k`, a directory the filesystem will not rename keeps its files and its entries, where git 2.56 moves the entries and removes the directory; a missing or unusable parent of the new name is found by the checks, a dry run's too. Without `-k`, a move that fails at a later source puts the earlier ones back, where git leaves them renamed. A directory moved out of the sparse cone keeps the files no entry has, where git removes them with it.
 - **`range-diff` over commits that are not merges.** `--diff-merges` and `--remerge-diff` are not offered; the notes compared are `core.notesRef`'s (or `refs/notes/commits`), not `--notes=<ref>` or `notes.displayRef`, and no `git log` arguments follow the ranges.

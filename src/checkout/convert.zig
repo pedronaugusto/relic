@@ -193,6 +193,24 @@ pub const Session = struct {
         return .none;
     }
 
+    /// What a file's stored bytes do not say of it.
+    pub const Means = struct {
+        /// relic's own LFS keeps the content apart from the blob, which is a
+        /// pointer to it: storing the pointer alone leaves the content out.
+        apart: bool,
+        /// A filter driver's program converts it, where one may run.
+        program: bool,
+        /// It has a `working-tree-encoding`, which only a conversion that
+        /// stores is refused by.
+        encoded: bool,
+    };
+
+    /// By what means a file at `path` is converted.
+    pub fn meansOf(s: *Session, path: []const u8, applied: attributes.Attributes) ErrorNamespace.Error!Means {
+        const resolved = try s.resolve(path, applied);
+        return .{ .apart = resolved == .native, .program = resolved == .program and s.options.programs != null, .encoded = try encodingOf(applied) != null };
+    }
+
     pub const FileInputs = struct { path: []const u8, size: u64, applied: attributes.Attributes };
     pub const GitInputs = struct { path: []const u8, bytes: []const u8, applied: attributes.Attributes };
     pub const WorktreeInputs = struct { path: []const u8, blob: []const u8, applied: attributes.Attributes };

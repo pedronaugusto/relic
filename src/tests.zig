@@ -212,6 +212,8 @@ test {
         _ = @import("testing/remotes.zig");
         _ = @import("testing/submodule_add.zig");
         _ = @import("testing/tree_editor.zig");
+        _ = @import("testing/chosen_lines.zig");
+        _ = @import("testing/partial.zig");
         _ = @import("testing/cherry.zig");
         _ = @import("testing/ref_transactions.zig");
         _ = @import("testing/long_names.zig");

@@ -220,6 +220,15 @@ pub const Rules = struct {
     pub fn statCompare(r: Rules) fs.Stat.Compare {
         return .{ .check = r.check_stat, .trust_ctime = r.trust_ctime, .resolution = r.timestamp_resolution };
     }
+
+    /// The mode of what is on the disk, where the index has the path as
+    /// `tracked`.
+    pub fn modeOnDisk(rules: Rules, found: fs.Entry, tracked: ?object.Mode) object.Mode {
+        if (found.kind == .sym_link) return .symlink;
+        if (!rules.symlinks and tracked == .symlink) return .symlink;
+        if (rules.file_mode) return if (found.executable) .exec else .file;
+        return if (tracked == .exec) .exec else .file;
+    }
 };
 
 /// What `addAll` changed.
@@ -1139,7 +1148,7 @@ const Walker = struct {
             return;
         }
 
-        const mode = modeOnDisk(found, if (tracked) |entry| entry.mode else null, w.options.rules);
+        const mode = w.options.rules.modeOnDisk(found, if (tracked) |entry| entry.mode else null);
 
         if (tracked) |entry| {
             const racy = w.index.isRacy(entry.*);
@@ -1368,7 +1377,7 @@ pub const Tracked = struct {
     /// content as it would be stored. An intent to add matches nothing.
     pub fn matches(t: Tracked, a: Allocator, entry: index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Self.Error!bool {
         if (entry.intent_to_add) return false;
-        if (entry.mode != modeOnDisk(found, entry.mode, t.rules)) return false;
+        if (entry.mode != t.rules.modeOnDisk(found, entry.mode)) return false;
         return t.sameContent(a, entry, path, found);
     }
 
@@ -1411,13 +1420,6 @@ pub const Tracked = struct {
         return input.file(t.io, t.wt.get(), path.bytes, a, .blob);
     }
 };
-
-fn modeOnDisk(found: fs.Entry, tracked: ?object.Mode, rules: Rules) object.Mode {
-    if (found.kind == .sym_link) return .symlink;
-    if (!rules.symlinks and tracked == .symlink) return .symlink;
-    if (rules.file_mode) return if (found.executable) .exec else .file;
-    return if (tracked == .exec) .exec else .file;
-}
 
 /// One entry of a directory, kept while the rest of it is read.
 const Found = struct {
@@ -2440,7 +2442,7 @@ const StatusScan = struct {
 
     /// The file `found` at `path` as it would be stored, in `a`.
     fn readChanged(s: *StatusScan, a: Allocator, entry: *const index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Error!StatusEntry.Changed {
-        const mode = modeOnDisk(found, entry.mode, s.options.rules);
+        const mode = s.options.rules.modeOnDisk(found, entry.mode);
         const files = s.trackedFiles();
         if (try files.streams(a, path, found)) return .{
             .mode = mode,
@@ -2458,7 +2460,7 @@ const StatusScan = struct {
         // An intent to add is the file added, whatever it holds: git's
         // `run_diff_files` under `ita_invisible_in_index`.
         if (entry.intent_to_add) return .added;
-        const mode = modeOnDisk(found, entry.mode, s.options.rules);
+        const mode = s.options.rules.modeOnDisk(found, entry.mode);
 
         if (entry.mode.isBlob() != mode.isBlob() or
             (entry.mode == .symlink) != (mode == .symlink))
@@ -2491,7 +2493,7 @@ const StatusScan = struct {
         if (change != .added or !s.options.added_content) return;
         const bytes = try s.trackedFiles().storedBytes(s.arena, path, found);
         s.entries.getPtr(path.bytes).?.added = .{
-            .mode = modeOnDisk(found, entry.mode, s.options.rules),
+            .mode = s.options.rules.modeOnDisk(found, entry.mode),
             .oid = hash.Hasher.object(s.db.objectFormat(), "blob", bytes),
             .bytes = bytes,
         };
@@ -3360,7 +3362,7 @@ const CheckoutWrite = struct {
                 defer blob.deinit(c.gpa, c.io, c.db);
                 const smudged: native.Content = switch (blob) {
                     .streamed => |*streamed| {
-                        try writeFile(c.io, c.wt.get(), checked, .{ .stream = streamed }, executable);
+                        try writeFile(c.io, c.wt.get(), checked, .{ .stream = streamed }, executable, null);
                         c.outcome.written += 1;
                         return c.changes.written(c.io, c.wt.get(), path, want);
                     },
@@ -3380,7 +3382,7 @@ const CheckoutWrite = struct {
                         }
                         return;
                     },
-                    .file => try writeSmudged(c.io, c.wt.get(), checked, smudged, executable),
+                    .file => try writeSmudged(c.io, c.wt.get(), checked, smudged, executable, null),
                 }
                 c.outcome.written += 1;
             },
@@ -3542,7 +3544,7 @@ fn writeLink(io: Io, wt: Io.Dir, path: safe_path.Checked, target: []const u8, sy
         // below, as git writes one; a cancel is this step's own.
         if (disk_names.symLink(io, wt, target, path.bytes)) |_| return false else |err| if (err == error.Canceled) return error.Canceled;
     }
-    try writeFile(io, wt, path, .{ .bytes = target }, false);
+    try writeFile(io, wt, path, .{ .bytes = target }, false, null);
     return true;
 }
 
@@ -3756,7 +3758,7 @@ const WriteBatch = struct {
     }
 
     fn write(io: Io, wt: Io.Dir, job: *const Job) Error!?fs.Stat {
-        try writeFile(io, wt, job.path, .{ .bytes = job.bytes }, job.executable);
+        try writeFile(io, wt, job.path, .{ .bytes = job.bytes }, job.executable, null);
         const after = try fs.statAt(io, wt, job.path.bytes);
         return if (after) |found| found.stat else null;
     }
@@ -3965,13 +3967,13 @@ pub fn addTreeAttributes(
     }
 }
 
-fn writeSmudged(io: Io, wt: Io.Dir, path: safe_path.Checked, smudged: native.Content, executable: bool) Error!void {
+fn writeSmudged(io: Io, wt: Io.Dir, path: safe_path.Checked, smudged: native.Content, executable: bool, replacing: ?Standing) Error!void {
     var content = smudged;
     switch (content) {
-        .bytes => |bytes| try writeFile(io, wt, path, .{ .bytes = bytes }, executable),
+        .bytes => |bytes| try writeFile(io, wt, path, .{ .bytes = bytes }, executable, replacing),
         .file => |*file| {
             defer file.deinit(io);
-            try writeFile(io, wt, path, .{ .file = .of(file.borrow().*) }, executable);
+            try writeFile(io, wt, path, .{ .file = .of(file.borrow().*) }, executable, replacing);
         },
         .delayed => unreachable,
     }
@@ -3990,7 +3992,7 @@ fn writeLate(io: Io, wt: Io.Dir, leading: *LeadingDirs, path: safe_path.Checked,
         if (refused == .file) refused.file.deinit(io);
         return err;
     };
-    try writeSmudged(io, wt, path, content, options.executable);
+    try writeSmudged(io, wt, path, content, options.executable, null);
 }
 
 /// One path `writePaths` puts into the working tree.
@@ -4339,7 +4341,7 @@ fn writePathFile(
     defer blob.deinit(gpa, io, db);
     const smudged: native.Content = switch (blob) {
         .streamed => |*streamed| {
-            try writeFile(io, wt, checked, .{ .stream = streamed }, executable);
+            try writeFile(io, wt, checked, .{ .stream = streamed }, executable, null);
             if (rules.attrs) |attrs| attrs.written(path);
             return true;
         },
@@ -4350,7 +4352,7 @@ fn writePathFile(
         }) else .{ .bytes = bytes },
     };
     if (smudged == .delayed) return false;
-    try writeSmudged(io, wt, checked, smudged, executable);
+    try writeSmudged(io, wt, checked, smudged, executable, null);
     if (rules.attrs) |attrs| attrs.written(path);
     return true;
 }
@@ -4364,7 +4366,81 @@ pub const Written = struct {
     symlink_as_file: bool = false,
 };
 
-pub const WriteEntryOptions = struct { db: *Odb, conv: *convert.Session, path: []const u8, mode: object.Mode, oid: Oid, rules: Rules };
+pub const WriteEntryOptions = struct {
+    db: *Odb,
+    conv: *convert.Session,
+    path: []const u8,
+    mode: object.Mode,
+    oid: Oid,
+    rules: Rules,
+    /// What the caller last saw at the path. Anything else there once the
+    /// entry is ready to take its place is left, and the write is
+    /// `error.LocalChangesWouldBeOverwritten`. A write by another program
+    /// between that look and the rename right after it is lost.
+    replacing: ?Standing = null,
+};
+
+/// What stands at a path of the working tree, a file by its bytes as they
+/// are on the disk and nothing converted: `WriteEntryOptions.replacing`.
+pub const Standing = union(enum) {
+    pub const Error = ErrorNamespace.Error;
+
+    absent,
+    directory,
+    /// Its bytes hashed as a blob's.
+    file: struct { oid: Oid, executable: bool },
+    /// Its target hashed as a blob's.
+    link: Oid,
+    /// A socket, a device or the like.
+    special,
+
+    /// Look at `path`, hashing by `kind`. A path under a symbolic link has
+    /// nothing at it, being no path of the working tree.
+    pub fn at(io: Io, wt: Io.Dir, kind: hash.Kind, path: safe_path.Checked) Self.Error!Standing {
+        if (!try realLeadingPath(io, wt, path.bytes)) return .absent;
+        const found = (try fs.statAt(io, wt, path.bytes)) orelse return .absent;
+        return switch (found.kind) {
+            .directory => .directory,
+            .file => .{ .file = .{ .oid = try hashFile(io, wt, kind, path), .executable = found.executable } },
+            .sym_link => {
+                var buf: [input.max_link_len]u8 = undefined;
+                return .{ .link = hash.Hasher.object(kind, "blob", try input.link(io, wt, path.bytes, &buf)) };
+            },
+            else => .special,
+        };
+    }
+
+    pub fn eql(a: Standing, b: Standing) bool {
+        return switch (a) {
+            .absent, .directory, .special => std.meta.activeTag(a) == std.meta.activeTag(b),
+            .file => |file| b == .file and file.executable == b.file.executable and file.oid.eql(b.file.oid),
+            .link => |oid| b == .link and oid.eql(b.link),
+        };
+    }
+
+    /// `error.LocalChangesWouldBeOverwritten` where `path` holds anything
+    /// else by now.
+    pub fn require(was: Standing, io: Io, wt: Io.Dir, path: safe_path.Checked) Self.Error!void {
+        const kind = switch (was) {
+            .file => |file| file.oid.kind,
+            .link => |oid| oid.kind,
+            // No name is compared.
+            .absent, .directory, .special => .sha1,
+        };
+        if (!was.eql(try at(io, wt, kind, path))) return error.LocalChangesWouldBeOverwritten;
+    }
+
+    /// What `path` holds once a file can be renamed to it: a directory, once
+    /// it is found there still, is taken away with the empty ones it holds,
+    /// and with anything else in it is
+    /// `error.UntrackedWouldBeOverwritten`.
+    fn cleared(was: Standing, io: Io, wt: Io.Dir, path: safe_path.Checked) Self.Error!Standing {
+        if (was != .directory) return was;
+        try was.require(io, wt, path);
+        try removeEmptyTree(io, wt, path.bytes);
+        return .absent;
+    }
+};
 
 /// Write one tree entry into the working tree the way `checkout` writes it:
 /// a file through `conv` -- `ident`, line endings and the smudge filter or
@@ -4384,6 +4460,7 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
     const rules = options.rules;
     try makeLeadingDirs(io, wt, checked, rules.hide_dot_files);
     defer fs.hideIfAsked(io, wt, path, rules.hide_dot_files);
+    const replacing = if (options.replacing) |was| try was.cleared(io, wt, checked) else null;
     var written: Written = .{ .stat = .none };
     switch (mode) {
         .gitlink => {
@@ -4393,6 +4470,7 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
         .symlink => {
             const found = try db.read(io, oid);
             defer db.allocator().free(found.bytes);
+            if (replacing) |was| try was.require(io, wt, checked);
             written.symlink_as_file = try writeLink(io, wt, checked, found.bytes, rules.symlinks);
         },
         .file, .exec => {
@@ -4409,10 +4487,10 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
             switch (blob) {
                 .whole => |bytes| {
                     const smudged = try conv.toWorktree(a, .{ .path = path, .blob = bytes, .applied = applied }, .{ .blob = oid });
-                    try writeSmudged(io, wt, checked, smudged, executable);
+                    try writeSmudged(io, wt, checked, smudged, executable, replacing);
                 },
-                .filtered => |bytes| try writeFile(io, wt, checked, .{ .bytes = bytes }, executable),
-                .streamed => |*streamed| try writeFile(io, wt, checked, .{ .stream = streamed }, executable),
+                .filtered => |bytes| try writeFile(io, wt, checked, .{ .bytes = bytes }, executable, replacing),
+                .streamed => |*streamed| try writeFile(io, wt, checked, .{ .stream = streamed }, executable, replacing),
             }
             if (rules.attrs) |attrs| attrs.written(path);
         },
@@ -4428,6 +4506,8 @@ pub const WriteBytesOptions = struct {
     mode: object.Mode,
     bytes: []const u8,
     rules: Rules,
+    /// As `WriteEntryOptions.replacing`.
+    replacing: ?Standing = null,
     /// Told what the write puts in the working tree as it does, for a caller
     /// that takes back what a failed one left.
     progress: ?*Progress = null,
@@ -4462,9 +4542,10 @@ pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions
     };
     if (checked.dirname()) |parent| try above.make(io, wt, parent, false, null);
     defer fs.hideIfAsked(io, wt, path, rules.hide_dot_files);
-    if (try fs.statAt(io, wt, path)) |found| {
+    const replacing = if (options.replacing) |was| try was.cleared(io, wt, checked) else null;
+    if (replacing == null) if (try fs.statAt(io, wt, path)) |found| {
         if (found.kind == .directory and mode != .gitlink) try removeEmptyTree(io, wt, path);
-    }
+    };
     var written: Written = .{ .stat = .none };
     switch (mode) {
         .gitlink => {
@@ -4472,6 +4553,7 @@ pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions
             try leading.make(io, wt, checked, false, null);
         },
         .symlink => {
+            if (replacing) |was| try was.require(io, wt, checked);
             written.symlink_as_file = try writeLink(io, wt, checked, bytes, rules.symlinks);
         },
         .file, .exec => {
@@ -4483,7 +4565,7 @@ pub fn writeBytes(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteBytesOptions
                 break :blk try attrs.lookup(a, path, .file);
             } else .{ .items = &.{} };
             const smudged = try conv.toWorktree(a, .{ .path = path, .blob = bytes, .applied = applied }, .{});
-            try writeSmudged(io, wt, checked, smudged, mode == .exec);
+            try writeSmudged(io, wt, checked, smudged, mode == .exec, replacing);
             if (rules.attrs) |attrs| attrs.written(path);
         },
         .tree => return error.UnsupportedEntry,
@@ -5103,7 +5185,7 @@ fn foundDiffers(
     const entry = inputs.entry;
     const rules = if (inputs.db) |db| given.over(index, db) else given;
     if (found.kind == .directory) return true;
-    if (modeOnDisk(found, entry.mode, rules) != entry.mode) return true;
+    if (rules.modeOnDisk(found, entry.mode) != entry.mode) return true;
     if (!index.isRacy(entry) and entry.matchesStat(found.stat, rules.statCompare())) {
         return false;
     }
@@ -5244,7 +5326,7 @@ const FileBlob = union(enum) {
     }
 };
 
-fn writeFile(io: Io, wt: Io.Dir, path: safe_path.Checked, source: Source, executable: bool) Error!void {
+fn writeFile(io: Io, wt: Io.Dir, path: safe_path.Checked, source: Source, executable: bool, replacing: ?Standing) Error!void {
     // A file that is there is replaced rather than opened for writing, so a
     // reader sees the old bytes or the new ones.
     var name_buf: [256]u8 = undefined;
@@ -5302,6 +5384,7 @@ fn writeFile(io: Io, wt: Io.Dir, path: safe_path.Checked, source: Source, execut
         }
         fw.interface.flush() catch return fw.err.?;
     }
+    if (replacing) |was| try was.require(io, wt, path);
     try fs.rename(io, wt, temp_path, path.bytes);
     failed = false;
 }

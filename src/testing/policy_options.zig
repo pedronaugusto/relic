@@ -91,6 +91,8 @@ test "what an operation on a repository may run is one field, said and never lef
         relic.worktree.sparse_checkout.Options,
         relic.worktree.sparse_checkout.DisableOptions,
         relic.worktree.move.Options,
+        relic.worktree.partial.Options,
+        relic.worktree.partial.WriteOptions,
         relic.worktree.remove.Options,
         relic.patch.am.Options,
         relic.patch.apply.Options,

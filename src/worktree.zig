@@ -2,6 +2,7 @@
 
 pub const sparse_checkout = @import("worktree/sparse_checkout.zig");
 pub const linked = @import("checkout.zig").worktrees;
+pub const partial = @import("worktree/partial.zig");
 pub const snapshot = @import("worktree/snapshot.zig");
 pub const renames = @import("worktree/renames.zig");
 pub const sparse = @import("patterns.zig").sparse;
@@ -93,6 +94,7 @@ pub const engine = struct {
     pub const Listing = @import("checkout/checkout.zig").Listing;
     pub const list = @import("checkout/checkout.zig").list;
     pub const WriteEntryOptions = @import("checkout/checkout.zig").WriteEntryOptions;
+    pub const Standing = @import("checkout/checkout.zig").Standing;
     pub const WriteBytesOptions = @import("checkout/checkout.zig").WriteBytesOptions;
     pub const Inputs = @import("checkout/checkout.zig").Inputs;
     pub const CheckoutInputs = @import("checkout/checkout.zig").CheckoutInputs;
