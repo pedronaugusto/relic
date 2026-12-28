@@ -105,6 +105,9 @@ pub const Error = error{
     RunFailed,
     /// `bisect run` was left with only skipped commits.
     RunCannotContinue,
+    /// `bisect run` came back to a commit it had tested: the commit-graph
+    /// is damaged and makes one its own ancestor. git tests them for ever.
+    CommitAncestryCycle,
     /// `git bisect log` with no bisection.
     NoLog,
     /// A `replay` line git does not know.
@@ -1426,6 +1429,8 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u
     quote.sqArgv(&command.writer, argv) catch return error.OutOfMemory;
     const line = std.mem.trimStart(u8, command.written(), " \t\n\r");
     var believed = false;
+    // Each verdict leaves the commit it is of out of what is still to test.
+    var tested: Oid.Set = .empty;
     while (true) {
         const code = try runCommand(&c, line, programs);
         if (!believed and (code == 126 or code == 127)) {
@@ -1453,6 +1458,7 @@ pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u
                 try resetWhenFound(&c, step);
                 return finish(arena, out, step);
             },
+            .testing => |oid| if ((try tested.getOrPut(c.a, oid)).found_existing) return error.CommitAncestryCycle,
             else => {},
         }
     }
@@ -1996,6 +2002,55 @@ test "a bisection goes on where a commit-graph makes a commit its own ancestor" 
         }
     };
     try cancel.expectEnds(io, 10_000, Asked.run, .{&git});
+}
+
+test "bisect run goes on past every commit it skips, as git's does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testgit.programEnviron(gpa);
+    defer env.deinit();
+    const grants: Grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .none };
+    for ([_][]const u8{
+        // One of three skipped, and the first bad one found between two of them.
+        "n=$(cat n); [ $((n % 3)) -ne 1 ] || exit 125; [ $n -lt 12 ]",
+        // All of them: only skipped ones are left.
+        "exit 125",
+    }, [_]bool{ false, true }) |script, only_skipped| {
+        var t: Twin = undefined;
+        try Twin.init(gpa, io, &t, .files, 1);
+        defer t.deinit(io);
+        try expectReport(&t, io, &.{ "start", "HEAD", "HEAD~16" }, start(gpa, io, &t.repo, &.{ "HEAD", "HEAD~16" }, test_options));
+        const asked = run(gpa, io, &t.repo, &.{ "sh", "-c", script }, .{ .who = test_who, .grants = grants });
+        const theirs = try gitOrFailed(io, &t.git, &.{ "bisect", "run", "sh", "-c", script });
+        gpa.free(theirs);
+        if (asked) |found| {
+            var report = found;
+            report.deinit();
+            try std.testing.expect(!only_skipped);
+        } else |err| try expect.equal(error.RunCannotContinue, err);
+        try t.expectSameState(io);
+    }
+}
+
+test "bisect run ends where a commit-graph makes a commit its own ancestor" {
+    const io = std.testing.io;
+    var git = try lying_graph.forked(3, .levels);
+    defer git.deinit();
+    try lying_graph.lie(&git, "main~2", .second_parent, try lying_graph.positionOf(&git, "main"));
+    const Asked = struct {
+        fn run(task_io: Io, r: *testgit.Repo) !void {
+            const gpa = std.testing.allocator;
+            var env = try testgit.programEnviron(gpa);
+            defer env.deinit();
+            var repo = try Repository.open(gpa, task_io, r.dir, .{});
+            defer repo.deinit(task_io);
+            var report = try start(gpa, task_io, &repo, &.{ "--no-checkout", "main", "main~3" }, test_options);
+            report.deinit();
+            // Every commit is bad.
+            try expect.failure(error.CommitAncestryCycle, ErrorNamespace.run(gpa, task_io, &repo, &.{ "exit", "1" }, .{ .who = test_who, .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .none } }));
+        }
+    };
+    try cancel.expectEnds(io, 30_000, Asked.run, .{&git});
 }
 
 test "bisect refuses what git refuses" {

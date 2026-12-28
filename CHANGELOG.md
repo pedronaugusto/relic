@@ -23,6 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.list`, which is `worktree.engine.list`, takes a `worktree.Inputs`. Migration: `.{ .index = &index, .db = db }` for `&index`.
 - `transport.credential.Session.authorization` and `transport.credential.Session.hasInitial` may return `error.OutOfMemory`, where they said that there is no credential. Migration: `try` them.
 - `transport.credential.cache.StartError` and `transport.credential_cache_daemon.InProcess.Error` gain `OutOfMemory`, and with them `transport.credential.cache.Starter.start` and `transport.credential.cache.Starter.VTable.start`. Migration: return it from your `Starter` rather than `CacheDaemonNotStarted`; add the name to a switch without an `else`.
+- `rev_walk.bisect.Error` gains `CommitAncestryCycle`. Migration: add the name to a switch without an `else`.
 
 ### Added
 
@@ -65,6 +66,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A stash keeps a file staged as new whose file is gone from the disk, as git's does, and popped without its index brings it back.
 - A request whose `Authorization` header there is no memory for fails with `error.OutOfMemory`; it was sent without one.
 - The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.
+- `rev_walk.bisect.run` ends with `error.CommitAncestryCycle` where a damaged commit-graph makes a commit its own ancestor and the command calls every commit bad; it went on for ever.
 
 ## [0.32.1] - 2026-12-27
 

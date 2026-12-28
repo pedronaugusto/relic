@@ -91,7 +91,11 @@ fn written(gpa: Allocator, result: last_modified.Result) ![]u8 {
 }
 
 fn compareAll(gpa: Allocator, io: Io, repo: *testgit.Repo) !void {
-    for (cases) |case| {
+    try compareCases(gpa, io, repo, &cases);
+}
+
+fn compareCases(gpa: Allocator, io: Io, repo: *testgit.Repo, compared: []const Case) !void {
+    for (compared) |case| {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
         try args.appendSlice(gpa, &.{ "last-modified", "-z" });
@@ -156,6 +160,63 @@ test "last_modified walks by generation, and places every path where the clock a
         try std.testing.expect(graph.hasGenerations());
     }
     try compareAll(gpa, io, &repo);
+}
+
+test "last_modified gives a boundary what comes to it late too, under a clock that runs backwards" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    // `d` is dated before its parent `c`. The merge of both has `i` from
+    // `c`, and `j` from `d`, which has it from `c`, walked by then.
+    gpa.free(try repo.runInput(io, &.{ "fast-import", "--quiet", "--done" },
+        \\commit refs/heads/main
+        \\mark :1
+        \\committer C <c@example.com> 1700000000 +0000
+        \\data 0
+        \\M 100644 inline i
+        \\data 2
+        \\1
+        \\M 100644 inline j
+        \\data 2
+        \\1
+        \\commit refs/heads/c
+        \\mark :2
+        \\committer C <c@example.com> 1700000900 +0000
+        \\data 0
+        \\from :1
+        \\M 100644 inline i
+        \\data 2
+        \\2
+        \\M 100644 inline j
+        \\data 2
+        \\2
+        \\commit refs/heads/d
+        \\mark :3
+        \\committer C <c@example.com> 1700000100 +0000
+        \\data 0
+        \\from :2
+        \\M 100644 inline i
+        \\data 2
+        \\3
+        \\commit refs/heads/main
+        \\mark :4
+        \\committer C <c@example.com> 1700001000 +0000
+        \\data 0
+        \\from :3
+        \\merge :2
+        \\M 100644 inline i
+        \\data 2
+        \\2
+        \\done
+        \\
+    ));
+    try compareCases(gpa, io, &repo, &.{
+        .{ .args = &.{ "-n", "1" }, .options = .{ .max_count = 1 } },
+        .{ .args = &.{ "-n", "2" }, .options = .{ .max_count = 2 } },
+        .{ .args = &.{ "main", "^c" }, .inputs = .{ .revision = "main", .exclude = &.{"c"} } },
+        .{ .args = &.{ "main", "^d" }, .inputs = .{ .revision = "main", .exclude = &.{"d"} } },
+    });
 }
 
 test "last_modified's result holds its paths, however many commits were walked for them" {
