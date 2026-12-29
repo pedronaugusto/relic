@@ -60,7 +60,9 @@ pub const Options = struct {
     submodule_filters: submodule.FilterSource = .configured,
     /// The submodule's own hooks, as `submodule.UpdateOptions.hooks`. A
     /// failed `post-checkout` is `error.HookRejected`, and the submodule is
-    /// cloned and not added, as with git. `null` runs none.
+    /// cloned and not added, as with git. Where the submodule is not at the
+    /// path already they need `grants.programs`, and are
+    /// `error.ProgramsNotGranted` before anything is cloned. `null` runs none.
     submodule_hooks: ?hooks_mod.Options,
     /// Filled in when a hook fails the add.
     hook_failure: ?*hooks_mod.Failure = null,
@@ -207,7 +209,9 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: 
         if (!options.force) return refuse(options, path, clone.git_dir, error.GitDirExists);
         break :left true;
     };
-    if (there) try refuseCommit(gpa, io, repo, wt, path, options);
+    if (there) {
+        try refuseCommit(gpa, io, repo, wt, path, options);
+    } else if (options.submodule_hooks != null and options.grants.programs == null) return error.ProgramsNotGranted;
     try placing.nameGitDir(gpa, io, repo);
     const how: How = if (there) .existing else switch (try placing.place(gpa, io, repo, .{
         .who = options.who,

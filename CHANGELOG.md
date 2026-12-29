@@ -98,6 +98,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `commit.sequencer.resetMerge`, `commit.rebase.skip` and `commit.rebase.abort` take the sequence away with its last pick, and a `--skip` of the apply backend `CHERRY_PICK_HEAD` and `REVERT_HEAD`.
 - A `Retry-After` date with a day of one digit, or with names in other capitals, is waited for, and the year 70 of two digits is 2070, as git's curl reads them.
 - `submodule.update` looks at a submodule's path once more when its clone is made, before it writes there. What came to it meanwhile is left as it is: a `.git`, or under `init` anything else, is `error.DirectoryNotEmpty`, and a link in the path `error.SymlinkInPath`.
+- `submodule.update` with `hooks` and without `programs` is `error.ProgramsNotGranted` before it clones a submodule.
 - A stash keeps a file staged as new whose file is gone from the disk, as git's does, and popped without its index brings it back.
 - A request whose `Authorization` header there is no memory for fails with `error.OutOfMemory`; it was sent without one.
 - The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.

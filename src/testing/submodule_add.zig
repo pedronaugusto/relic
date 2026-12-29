@@ -215,6 +215,8 @@ const Case = struct {
     meanwhile: ?Deed = null,
     /// What the refusal says decided.
     setting: []const u8 = "",
+    /// Run with no permission to run a program.
+    hooks: ?hooks.Options = null,
 };
 
 const Deed = union(enum) {
@@ -247,17 +249,18 @@ const Meanwhile = struct {
     }
 };
 
-/// `submodule.update` with relic's own clone, and `deed` done while it runs.
-fn relicUpdate(pair: *Pair, init: bool, deed: ?Deed, refusal: *submodule.Refusal) !submodule.UpdateOutcome {
+/// `submodule.update` with relic's own clone, and `updating.deed` done while
+/// it runs.
+fn relicUpdate(pair: *Pair, updating: struct { init: bool = false, deed: ?Deed = null, hooks: ?hooks.Options = null }, refusal: *submodule.Refusal) !submodule.UpdateOutcome {
     var env = try testgit.programEnviron(gpa);
     defer env.deinit();
     try env.put("GIT_ALLOW_PROTOCOL", "file");
     var t: clone.SubmoduleTransport = .init(.{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
     defer t.deinit();
-    var meanwhile: Meanwhile = .{ .inner = t.transport(), .repo = &pair.ours, .deed = deed };
+    var meanwhile: Meanwhile = .{ .inner = t.transport(), .repo = &pair.ours, .deed = updating.deed };
     var repo = try pair.open(io);
     defer repo.deinit(io);
-    return submodule.update(gpa, io, &repo, .{ .init = init, .hooks = null, .programs = null, .transport = &meanwhile.interface, .refusal = refusal });
+    return submodule.update(gpa, io, &repo, .{ .init = updating.init, .hooks = updating.hooks, .programs = null, .transport = &meanwhile.interface, .refusal = refusal });
 }
 
 /// Every submodule's path a case leaves.
@@ -308,7 +311,7 @@ fn relicAdd(pair: *Pair, case: Case, refusal: *submodule.Refusal) !void {
         .force = case.force,
         .who = who,
         .grants = .none,
-        .submodule_hooks = null,
+        .submodule_hooks = case.hooks,
         .transport = &meanwhile.interface,
         .refusal = refusal,
     }) catch |err| {
@@ -613,7 +616,7 @@ test "an update leaves what came to a submodule's path while it was cloned, and 
         try prepare(&pair.ours, .added);
         for ([_][]const u8{ "lib", ".git/modules/lib" }) |path| try pair.ours.dir.deleteTree(io, path);
         var refusal: submodule.Refusal = .{};
-        try expect.failure(error.DirectoryNotEmpty, relicUpdate(&pair, case.init, .{ .file = case.path }, &refusal));
+        try expect.failure(error.DirectoryNotEmpty, relicUpdate(&pair, .{ .init = case.init, .deed = .{ .file = case.path } }, &refusal));
         try std.testing.expectEqualStrings("lib", refusal.path());
         try std.testing.expectEqualStrings(case.name, refusal.setting());
         const kept = try pair.ours.readFile(io, case.path);
@@ -621,12 +624,39 @@ test "an update leaves what came to a submodule's path while it was cloned, and 
         try std.testing.expectEqualStrings("mine\n", kept);
 
         try pair.ours.dir.deleteTree(io, "lib");
-        const outcome = try relicUpdate(&pair, case.init, null, &refusal);
+        const outcome = try relicUpdate(&pair, .{ .init = case.init }, &refusal);
         try expect.equal(@as(u32, 1), outcome.reconnected);
         const made = try pair.ours.readFile(io, "lib/l");
         defer gpa.free(made);
         try std.testing.expectEqualStrings("up/lib", made);
     }
+}
+
+test "hooks with no permission to run programs are refused before the submodule is cloned" {
+    // Under `extensions.submodulePathConfig` a setting names the clone.
+    for ([_]Setup{ .none, .path_config }) |setup| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, script);
+        defer pair.deinit();
+        try prepare(&pair.ours, setup);
+        const before = try state(&pair.ours, &places);
+        defer gpa.free(before);
+        var refusal: submodule.Refusal = .{};
+        try expect.failure(error.ProgramsNotGranted, relicAdd(&pair, .{ .path = "lib", .hooks = .{}, .refused = error.ProgramsNotGranted }, &refusal));
+        const after = try state(&pair.ours, &places);
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+        try expect.failure(error.FileNotFound, pair.ours.dir.access(io, ".git/modules/lib", .{}));
+        try relicAdd(&pair, .{ .path = "lib" }, &refusal);
+    }
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    try prepare(&pair.ours, .added);
+    for ([_][]const u8{ "lib", ".git/modules/lib" }) |path| try pair.ours.dir.deleteTree(io, path);
+    var refusal: submodule.Refusal = .{};
+    try expect.failure(error.ProgramsNotGranted, relicUpdate(&pair, .{ .hooks = .{} }, &refusal));
+    try expect.failure(error.FileNotFound, pair.ours.dir.access(io, ".git/modules/lib", .{}));
 }
 
 test "a tag named as the remote's branch does not keep a submodule's branch from being made" {

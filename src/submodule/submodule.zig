@@ -2168,7 +2168,9 @@ pub const UpdateOptions = struct {
     /// merge or a rebase, is `error.HookRejected` too and stops the update
     /// there. The caller of an operation on a
     /// repository hands it a `*hooks.Runner`; a submodule's repository is
-    /// opened here, so the update makes each one's. `null` runs none.
+    /// opened here, so the update makes each one's. Without `programs` they
+    /// are `error.ProgramsNotGranted` before anything is cloned. `null` runs
+    /// none.
     hooks: ?hooks_mod.Options,
     /// Filled in when a hook fails the update, whichever runner it was run
     /// by: see `hooks`. `refusal` says in which submodule.
@@ -2329,6 +2331,7 @@ fn updateIn(
             .just_cloned = try fs.statAt(io, wt, try arena.print("{s}/.git", .{entry.path})) == null,
         });
     }
+    if (pending.items.len != 0 and options.hooks != null and options.programs == null) return error.ProgramsNotGranted;
     try populateAll(gpa, io, repo, pending.items, try jobs(repo, &listing.gitmodules, options.jobs, null), options, outcome);
 
     for (pending.items) |*item| try updateOne(arena, gpa, io, repo, wt, item, options, depth, outcome, failed);
@@ -2793,6 +2796,7 @@ pub const Placing = struct {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         defer arena_instance.deinit();
         const arena = arena_instance.allocator();
+        if (options.hooks != null and options.programs == null) return error.ProgramsNotGranted;
         const where = try moduleDir(arena, io, repo, placing.name, placing.path, options.refusal);
         if (!placing.reuse and try fs.statAt(io, where.base.get(), where.path) != null) return refuse(options.refusal, placing.path, where.path, error.GitDirExists);
 
