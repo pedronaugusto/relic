@@ -77,6 +77,7 @@ const lfsssh = @import("ssh.zig");
 const custom = @import("custom.zig");
 const byte_order = core.text.order;
 const remote_mod = core.wire.remote;
+const url_mod = core.wire.url;
 const rev_walk = core.walk.engine;
 const diff_mod = core.diff;
 const config_mod = core.config;
@@ -1581,7 +1582,7 @@ const Partial = struct {
         const status = ex.status();
         if (status.class() != .success) {
             p.keep = p.from > 0;
-            const why = try scratch.print("HTTP {d} from {s}", .{ @backingInt(status), lfsapi.stripQuery(href) });
+            const why = try scratch.print("HTTP {d} from {f}", .{ @backingInt(status), url_mod.forMessage(href) });
             if (status == .too_many_requests) return .{ .retry = .{ .message = try state.dupe(why), .after = ex.retryAfter() } };
             return .{ .retry = .{ .message = try state.dupe(why) } };
         }
@@ -1747,7 +1748,7 @@ fn attemptUpload(moved: *Moved, r: *Result, action: Action, verify: ?Action, aut
     const after = if (status == .too_many_requests) ex.retryAfter() else null;
     ex.deinit(state.io());
     if (status.class() != .success) {
-        const why = try state.dupe(try scratch.print("HTTP {d} from {s}", .{ @backingInt(status), lfsapi.stripQuery(action.href) }));
+        const why = try state.dupe(try scratch.print("HTTP {d} from {f}", .{ @backingInt(status), url_mod.forMessage(action.href) }));
         return switch (status) {
             .unprocessable_entity => .{ .fail = why },
             else => .{ .retry = .{ .message = why, .after = after } },

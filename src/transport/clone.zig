@@ -881,7 +881,7 @@ fn takeBundles(
     if (options.bundle_uri) |uri| {
         const got = try bundle_uri.fetch(gpa, io, repo, uri, fetching);
         if (!got.ok) {
-            try warning.note(options.warnings, .{ .bundle_uri_clone_failed = uri });
+            try warning.note(options.warnings, .{ .bundle_uri_clone_failed = try arena.print("{f}", .{url_mod.forMessage(uri)}) });
         } else if (got.heuristic) {
             _ = try repo.writeConfig(io, .local, &.{.{ .set = .{ .name = "fetch.bundleuri", .value = uri } }}, .{});
         }
@@ -898,7 +898,7 @@ fn takeBundles(
         error.OutOfMemory => return error.OutOfMemory,
         // git keeps what it read before the line, and says so.
         error.InvalidBundleList => {
-            try warning.note(options.warnings, .{ .bundle_uri = try arena.print("error on bundle-uri response line {d}: {s}", .{ number, line }) });
+            try warning.note(options.warnings, .{ .bundle_uri = try arena.print("error on bundle-uri response line {d}: {f}", .{ number, url_mod.forMessage(line) }) });
             try warning.note(options.warnings, .{ .bundle_uri = "could not retrieve server-advertised bundle-uri list" });
             break;
         },

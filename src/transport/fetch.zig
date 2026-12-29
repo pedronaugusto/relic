@@ -545,7 +545,10 @@ fn takeBundleUri(gpa: Allocator, io: Io, repo: *Repository, options: Options) Er
         .hooks = options.hooks,
         .from_user = options.from_user,
     } });
-    if (!got.ok) try warning.note(options.warnings, .{ .bundle_uri_fetch_failed = uri });
+    if (got.ok) return;
+    const shown = try gpa.print("{f}", .{url_mod.forMessage(uri)});
+    defer gpa.free(shown);
+    try warning.note(options.warnings, .{ .bundle_uri_fetch_failed = shown });
 }
 
 /// What the fetch brought, as git's `check_for_new_submodule_commits` is

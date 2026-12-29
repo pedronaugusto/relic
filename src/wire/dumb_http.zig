@@ -948,12 +948,12 @@ fn readAlternatesImpl(r: *Remote, io: Io) Self.Error!void {
         if (!okay) continue;
         const target = try std.mem.concat(a, u8, &.{ base[0..server_len], line });
         if (!std.mem.endsWith(u8, target, "objects")) {
-            try r.warn("ignoring alternate that does not end in 'objects': {s}", .{target});
+            try r.warn("ignoring alternate that does not end in 'objects': {f}", .{url_mod.forMessage(target)});
             continue;
         }
         const alt = target[0 .. target.len - "objects".len];
         if (!try r.alternateAllowed(alt)) continue;
-        try r.warn("adding alternate object store: {s}", .{alt});
+        try r.warn("adding alternate object store: {f}", .{url_mod.forMessage(alt)});
         // An alternate that is no URL relic reads is passed over.
         const parsed: url_mod.Url = (url_mod.Url.parse(alt) catch null) orelse continue;
         const files = try r.options.network.openFiles(r.gpa, io, parsed, r.options.http);
@@ -970,23 +970,23 @@ fn readAlternatesImpl(r: *Remote, io: Io) Self.Error!void {
 /// and ftps, which git reaches through curl, relic does not speak.
 fn alternateAllowedImpl(r: *Remote, alt: []const u8) Self.Error!bool {
     if (r.files.follow_redirects != .always) {
-        try r.warn("alternate disabled by http.followRedirects: {s}", .{alt});
+        try r.warn("alternate disabled by http.followRedirects: {f}", .{url_mod.forMessage(alt)});
         return false;
     }
     const scheme = for ([_][]const u8{ "http", "https", "ftp", "ftps" }) |name| {
         if (std.mem.startsWith(u8, alt, name) and std.mem.startsWith(u8, alt[name.len..], "://")) break name;
     } else {
-        try r.warn("ignoring alternate with unknown protocol: {s}", .{alt});
+        try r.warn("ignoring alternate with unknown protocol: {f}", .{url_mod.forMessage(alt)});
         return false;
     };
     var from = r.options.policy;
     from.from_user = false;
     if (!policy.allowed(scheme, from)) {
-        try r.warn("ignoring alternate with restricted protocol: {s}", .{alt});
+        try r.warn("ignoring alternate with restricted protocol: {f}", .{url_mod.forMessage(alt)});
         return false;
     }
     if (scheme[0] == 'f') {
-        try r.warn("ignoring alternate over {s}, which relic does not speak: {s}", .{ scheme, alt });
+        try r.warn("ignoring alternate over {s}, which relic does not speak: {f}", .{ scheme, url_mod.forMessage(alt) });
         return false;
     }
     return true;

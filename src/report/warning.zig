@@ -28,7 +28,8 @@ pub const Warning = union(enum) {
     /// conversation that went on to succeed.
     ssh_said: []const u8,
     /// What git says of an alternate a dumb HTTP server names, which it
-    /// borrows from or passes over: the text.
+    /// borrows from or passes over: the text, its URL as
+    /// `transport.url.forMessage` writes it.
     dumb_alternate: []const u8,
     /// A ref from a shallow remote left alone, because taking it would move
     /// this repository's boundary and the fetch did not say to: the local
@@ -66,9 +67,10 @@ pub const Warning = union(enum) {
     /// not know, and the default is used: the value.
     ssl_version_unknown: []const u8,
     /// A clone's `bundle_uri` brought nothing in; the clone went on
-    /// without it.
+    /// without it: the URI, as `transport.url.forMessage` writes it.
     bundle_uri_clone_failed: []const u8,
-    /// `fetch.bundleURI` brought nothing in; the fetch went on without it.
+    /// `fetch.bundleURI` brought nothing in; the fetch went on without it:
+    /// the URI, as `transport.url.forMessage` writes it.
     bundle_uri_fetch_failed: []const u8,
     /// The bundles a server listed for a clone under `transfer.bundleURI`
     /// brought nothing in; the clone went on without them.
@@ -76,7 +78,7 @@ pub const Warning = union(enum) {
     /// What git says of one bundle URI on the way and goes on from: a
     /// download that failed, a file that is neither a bundle nor a list, a
     /// `creationToken` that does not parse, a server's list it could not
-    /// read. The text.
+    /// read. The text, its URI as `transport.url.forMessage` writes it.
     bundle_uri: []const u8,
     /// `http.cookieFile` is `-`, curl's standard input, which git does not
     /// read cookies from.
@@ -155,7 +157,8 @@ pub const Warning = union(enum) {
     /// object `oid` (hex).
     remote_head_detached: struct { remote: []const u8, head: []const u8, oid: []const u8 },
     /// `promisor.acceptFromServerUrl` configured a remote the server
-    /// advertised.
+    /// advertised: its name, and its URL as `transport.url.forMessage`
+    /// writes it.
     promisor_auto_created: struct { name: []const u8, url: []const u8 },
     /// `remote.<name>.followRemoteHEAD` names no setting git knows, and is
     /// passed over: the value.

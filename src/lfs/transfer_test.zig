@@ -707,6 +707,44 @@ test "a refused credential is erased, as git-lfs erases it, and the transfer say
     try testing.expectEqualStrings(theirs_log, ours_log);
 }
 
+test "a failed transfer's message holds no user part of the action's URL" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{ .href_base = "http://ada:s3cret@objects.invalid" });
+    defer fx.deinit();
+    const content = try noise(gpa, 8 * 1024, 61);
+    defer gpa.free(content);
+    var ours = try committed(fx, "ours", "!false", &.{.{ "a.bin", content }});
+    defer ours.close(io);
+    const key = try gpa.print("url.http://127.0.0.1:{d}.insteadOf", .{fx.server.port});
+    defer gpa.free(key);
+    try fx.config(ours, key, "http://ada:s3cret@objects.invalid");
+    try fx.config(ours, "lfs.transfer.enablehrefrewrite", "true");
+    try fx.config(ours, "lfs.transfer.maxretries", "1");
+    const want = try gpa.print("HTTP 403 from http://objects.invalid/repo.git/info/lfs/objects/{s}", .{&testlfs.sha256Hex(content)});
+    defer gpa.free(want);
+
+    for (0..2) |_| try fx.server.fail(.{ .route = .upload, .status = 403 });
+    {
+        var pushed = try relicUploadHead(fx, ours, .{});
+        defer pushed.deinit();
+        try expect.equal(@as(usize, 1), pushed.failures());
+        try testing.expectEqualStrings(want, pushed.results[0].message.?);
+    }
+
+    try fx.server.putObject(&testlfs.sha256Hex(content), content);
+    try emptyStore(fx, ours);
+    for (0..2) |_| try fx.server.fail(.{ .route = .download, .status = 403 });
+    var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+    defer repo.deinit(io);
+    const server = try openServer(fx, &repo);
+    defer server.deinit(io);
+    var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+    defer fetched.deinit();
+    try expect.equal(@as(usize, 1), fetched.failures());
+    try testing.expectEqualStrings(want, fetched.results[0].message.?);
+}
+
 test "an action's URL is rewritten by insteadOf when git-lfs's setting asks, and an adapter relic lacks is refused by name" {
     const gpa = testing.allocator;
     const io = testing.io;

@@ -258,13 +258,13 @@ const Run = struct {
         };
         if (b.file == null) b.file = try run.tempFile() orelse return false;
         if (!try run.copy(uri, b.file.?)) {
-            try run.warn("failed to download bundle from URI '{s}'", .{uri});
+            try run.warn("failed to download bundle from URI '{f}'", .{url_mod.forMessage(uri)});
             return false;
         }
         const objects = run.repo.objectDatabase().objectsDirectory();
         if (!bundle.isBundle(run.gpa, run.io, objects, b.file.?)) {
             if (try run.followList(b, depth, global)) return true;
-            try run.warn("file at URI '{s}' is not a bundle or bundle list", .{uri});
+            try run.warn("file at URI '{f}' is not a bundle or bundle list", .{url_mod.forMessage(uri)});
             return false;
         }
         try global.bundles.append(run.arena, .{ .id = b.id, .file = b.file });
@@ -366,17 +366,17 @@ const Run = struct {
                     if (try run.tempFile()) |file| {
                         b.file = file;
                         fetched = try run.copy(uri, file);
-                        if (!fetched) try run.warn("failed to download bundle from URI '{s}'", .{uri});
+                        if (!fetched) try run.warn("failed to download bundle from URI '{f}'", .{url_mod.forMessage(uri)});
                     }
                 } else try run.warn("bundle '{s}' has no uri", .{b.id});
                 // What is neither a bundle nor a list fails to download,
                 // to git; a list where a bundle is expected ends the walk.
                 if (fetched and !bundle.isBundle(run.gpa, run.io, objects, b.file.?)) {
                     if (try run.isList(b.uri.?, b.file.?)) {
-                        try run.warn("file downloaded from '{s}' is not a bundle", .{b.uri.?});
+                        try run.warn("file downloaded from '{f}' is not a bundle", .{url_mod.forMessage(b.uri.?)});
                         break;
                     }
-                    try run.warn("file at URI '{s}' is not a bundle or bundle list", .{b.uri.?});
+                    try run.warn("file at URI '{f}' is not a bundle or bundle list", .{url_mod.forMessage(b.uri.?)});
                     fetched = false;
                 }
                 if (!fetched) {

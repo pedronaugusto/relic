@@ -1602,7 +1602,7 @@ pub const Client = struct {
                 .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                     const location = ex.location() orelse {
                         ex.deinit(io);
-                        return c.fail("redirect with no location from {s}", io, .{stripQuery(url)}, error.HttpStatus);
+                        return c.fail("redirect with no location from {f}", io, .{url_mod.forMessage(url)}, error.HttpStatus);
                     };
                     const resolved = resolveLocation(scratch, url, location);
                     ex.deinit(io);
@@ -1735,12 +1735,12 @@ pub const Client = struct {
                     else => if (refusal.attempts > 0) .refused else .no_credential,
                 }, 401, url, refusal.said, cr);
                 if (err == error.CredentialsUnavailable)
-                    return c.fail("no credential for {s}", io, .{stripQuery(cred_url)}, error.AuthenticationFailed);
+                    return c.fail("no credential for {f}", io, .{url_mod.forMessage(cred_url)}, error.AuthenticationFailed);
                 return err;
             };
             if (!filled) {
                 try c.describeRefusal(.declined, 401, url, refusal.said, cr);
-                return c.fail("no credential for {s}", io, .{stripQuery(cred_url)}, error.AuthenticationFailed);
+                return c.fail("no credential for {f}", io, .{url_mod.forMessage(cred_url)}, error.AuthenticationFailed);
             }
         }
         const h = try cr.session.authorization() orelse return error.AuthenticationFailed;
@@ -1805,7 +1805,7 @@ pub const Client = struct {
             // take.
             dropSshAuth(shared, operation);
             try c.describeRefusal(.refused, 401, url, refusal.said, null);
-            return c.fail("HTTP 401 from {s}", io, .{stripQuery(url)}, error.AuthenticationFailed);
+            return c.fail("HTTP 401 from {f}", io, .{url_mod.forMessage(url)}, error.AuthenticationFailed);
         }
         if (attempt.access == .none) {
             if (!offers.basic and offers.other) return error.LfsAccessUnsupported;
@@ -1815,7 +1815,7 @@ pub const Client = struct {
         refusal.attempts += 1;
         if (refusal.attempts >= 3) {
             try c.describeRefusal(.refused, 401, url, refusal.said, attempt.cred);
-            return c.fail("HTTP 401 from {s}", io, .{stripQuery(url)}, error.AuthenticationFailed);
+            return c.fail("HTTP 401 from {f}", io, .{url_mod.forMessage(url)}, error.AuthenticationFailed);
         }
     }
 
@@ -1828,9 +1828,9 @@ pub const Client = struct {
         const a = ex.arena.allocator();
 
         const request_url = try a.dupe(u8, try stripUserinfo(a, url));
-        const parsed = url_mod.Url.parse(request_url) catch return c.fail("malformed URL {s}", io, .{stripQuery(request_url)}, error.MalformedUrl);
+        const parsed = url_mod.Url.parse(request_url) catch return c.fail("malformed URL {f}", io, .{url_mod.forMessage(request_url)}, error.MalformedUrl);
         if ((parsed.scheme != .http and parsed.scheme != .https) or parsed.host.len == 0) {
-            return c.fail("malformed URL {s}", io, .{stripQuery(request_url)}, error.MalformedUrl);
+            return c.fail("malformed URL {f}", io, .{url_mod.forMessage(request_url)}, error.MalformedUrl);
         }
 
         // Go's order, as git-lfs's client writes a request: its user
@@ -1943,37 +1943,37 @@ pub const Client = struct {
     /// the message. A timeout is a connection that failed, which git-lfs
     /// retries as it retries any.
     fn clientFailed(c: *Client, io: Io, diagnostics: *const uplink.Diagnostics, err: ClientError, url: []const u8) ErrorNamespace.Error {
-        const where = stripQuery(url);
+        const where = url_mod.forMessage(url);
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
-            error.ConnectionFailed => c.fail("the connection failed ({t}): {s}", io, .{ diagnostics.stage, where }, error.ConnectionFailed),
-            error.InvalidHostName => c.fail("not a host name: {s}", io, .{where}, error.ConnectionFailed),
-            error.UnknownHostName => c.fail("no such host: {s}", io, .{where}, error.ConnectionFailed),
-            error.NoAddressReturned => c.fail("the host has no address: {s}", io, .{where}, error.ConnectionFailed),
-            error.NameServerFailure => c.fail("no name server answered: {s}", io, .{where}, error.ConnectionFailed),
-            error.DetectingNetworkConfigurationFailed, error.ResolvConfParseFailed => c.fail("the system's name configuration could not be read: {s}", io, .{where}, error.ConnectionFailed),
-            error.SystemResources => c.fail("out of resources looking the host up: {s}", io, .{where}, error.ConnectionFailed),
-            error.FileNotFound => c.fail("the socket's path names no file: {s}", io, .{where}, error.ConnectionFailed),
-            error.ConcurrencyUnavailable => c.fail("no task to look the host up with: {s}", io, .{where}, error.ConnectionFailed),
-            error.AccessDenied, error.OptionUnsupported, error.AddressFamilyMismatch => |named| c.fail("the connection failed ({s}): {s}", io, .{ @errorName(named), where }, error.ConnectionFailed),
-            error.TimedOut => c.fail("timed out: {s}", io, .{where}, error.ConnectionFailed),
-            error.BodyIncomplete, error.BodyTooLong => c.fail("upload cut short: {s}", io, .{where}, error.ConnectionFailed),
-            error.TlsFailed => c.fail("TLS: {s}: {s}", io, .{ if (diagnostics.tls_error) |e| @errorName(e) else "handshake failed", where }, error.ConnectionFailed),
-            error.ProxyAuthenticationRequired => c.fail("the proxy wants credentials: {s}", io, .{where}, error.ProxyAuthenticationRequired),
-            error.ProxyRefused => c.fail("the proxy answered {d}: {s}", io, .{ diagnostics.proxy_status orelse 0, where }, error.ProxyRefused),
-            error.ProxyAuthMethodUnsupported => c.fail("the proxy asks for {s}: {s}", io, .{ if (diagnostics.proxy_offered.len != 0) diagnostics.proxy_offered.slice() else "?", where }, error.ProxyAuthMethodUnsupported),
-            error.ProxyHostUnreachable, error.ProxyAddressUnsupported, error.ProxyProtocolError => |named| c.fail("{s}: {s}", io, .{ @errorName(named), where }, switch (named) {
+            error.ConnectionFailed => c.fail("the connection failed ({t}): {f}", io, .{ diagnostics.stage, where }, error.ConnectionFailed),
+            error.InvalidHostName => c.fail("not a host name: {f}", io, .{where}, error.ConnectionFailed),
+            error.UnknownHostName => c.fail("no such host: {f}", io, .{where}, error.ConnectionFailed),
+            error.NoAddressReturned => c.fail("the host has no address: {f}", io, .{where}, error.ConnectionFailed),
+            error.NameServerFailure => c.fail("no name server answered: {f}", io, .{where}, error.ConnectionFailed),
+            error.DetectingNetworkConfigurationFailed, error.ResolvConfParseFailed => c.fail("the system's name configuration could not be read: {f}", io, .{where}, error.ConnectionFailed),
+            error.SystemResources => c.fail("out of resources looking the host up: {f}", io, .{where}, error.ConnectionFailed),
+            error.FileNotFound => c.fail("the socket's path names no file: {f}", io, .{where}, error.ConnectionFailed),
+            error.ConcurrencyUnavailable => c.fail("no task to look the host up with: {f}", io, .{where}, error.ConnectionFailed),
+            error.AccessDenied, error.OptionUnsupported, error.AddressFamilyMismatch => |named| c.fail("the connection failed ({s}): {f}", io, .{ @errorName(named), where }, error.ConnectionFailed),
+            error.TimedOut => c.fail("timed out: {f}", io, .{where}, error.ConnectionFailed),
+            error.BodyIncomplete, error.BodyTooLong => c.fail("upload cut short: {f}", io, .{where}, error.ConnectionFailed),
+            error.TlsFailed => c.fail("TLS: {s}: {f}", io, .{ if (diagnostics.tls_error) |e| @errorName(e) else "handshake failed", where }, error.ConnectionFailed),
+            error.ProxyAuthenticationRequired => c.fail("the proxy wants credentials: {f}", io, .{where}, error.ProxyAuthenticationRequired),
+            error.ProxyRefused => c.fail("the proxy answered {d}: {f}", io, .{ diagnostics.proxy_status orelse 0, where }, error.ProxyRefused),
+            error.ProxyAuthMethodUnsupported => c.fail("the proxy asks for {s}: {f}", io, .{ if (diagnostics.proxy_offered.len != 0) diagnostics.proxy_offered.slice() else "?", where }, error.ProxyAuthMethodUnsupported),
+            error.ProxyHostUnreachable, error.ProxyAddressUnsupported, error.ProxyProtocolError => |named| c.fail("{s}: {f}", io, .{ @errorName(named), where }, switch (named) {
                 error.ProxyHostUnreachable => error.ProxyHostUnreachable,
                 error.ProxyAddressUnsupported => error.ProxyAddressUnsupported,
                 else => error.ProxyProtocolError,
             }),
-            error.HttpProtocolError => c.fail("not an HTTP answer, or an encoding it cannot read: {s}", io, .{where}, error.MalformedResponse),
+            error.HttpProtocolError => c.fail("not an HTTP answer, or an encoding it cannot read: {f}", io, .{where}, error.MalformedResponse),
             error.CertificateBundleUnreadable => c.fail("the system's certificates", io, .{}, error.SslCertificateUnreadable),
-            error.ClientCertificateRejected => c.fail("the server refused the client certificate ({s}): {s}", io, .{ if (diagnostics.tls_error) |e| @errorName(e) else "?", where }, error.ClientCertificateRejected),
-            error.ClientCertificateSchemeUnsupported => c.fail("no signature scheme the server takes: {s}", io, .{where}, error.ClientCertificateSchemeUnsupported),
-            error.InvalidUrl, error.UnsupportedScheme => c.fail("malformed URL {s}", io, .{where}, error.MalformedUrl),
-            error.InvalidHeader => c.fail("a header no request can carry: {s}", io, .{where}, error.InvalidHttpHeader),
+            error.ClientCertificateRejected => c.fail("the server refused the client certificate ({s}): {f}", io, .{ if (diagnostics.tls_error) |e| @errorName(e) else "?", where }, error.ClientCertificateRejected),
+            error.ClientCertificateSchemeUnsupported => c.fail("no signature scheme the server takes: {f}", io, .{where}, error.ClientCertificateSchemeUnsupported),
+            error.InvalidUrl, error.UnsupportedScheme => c.fail("malformed URL {f}", io, .{where}, error.MalformedUrl),
+            error.InvalidHeader => c.fail("a header no request can carry: {f}", io, .{where}, error.InvalidHttpHeader),
             error.InvalidBody, error.BodyReadFailed, error.ExchangeOver, error.InvalidProxy, error.BodyNotReplayable, error.TooManyRedirects, error.InsecureRedirect, error.InvalidRedirect, error.CredentialsUnavailable, error.PrepareFailed, error.NamedPipeUnsupported, error.ExtendedConnectUnsupported => aegis.assert.never("a whole body is bytes, an object's is written as it comes, `finish` runs once, the proxy is fixed, no redirect, retry, credential or hook is uplink's, and no named pipe or extended CONNECT is asked for"),
         };
     }
@@ -2013,11 +2013,11 @@ pub const Client = struct {
     /// (`timeoutsFor`), and git-lfs's client certificate for the host
     /// (`clientCertificate`).
     fn transportFor(c: *Client, scratch: Allocator, io: Io, request_url: []const u8) ErrorNamespace.Error!*uplink.Client {
-        const url = url_mod.Url.parse(request_url) catch return c.fail("malformed URL {s}", io, .{stripQuery(request_url)}, error.MalformedUrl);
+        const url = url_mod.Url.parse(request_url) catch return c.fail("malformed URL {f}", io, .{url_mod.forMessage(request_url)}, error.MalformedUrl);
         const environ: ?*const std.process.Environ.Map = if (c.options.means.programs) |p| p.environ else null;
         const settings = http_settings.resolve(scratch, io, url, .{ .config = c.settings.config, .environ = environ }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidHttpSetting => return c.fail("an http.* setting for {s} does not parse", io, .{stripQuery(request_url)}, error.InvalidHttpSetting),
+            error.InvalidHttpSetting => return c.fail("an http.* setting for {f} does not parse", io, .{url_mod.forMessage(request_url)}, error.InvalidHttpSetting),
             error.Canceled => return error.Canceled,
         };
         var ca_info: ?[]const u8 = null;
@@ -2255,7 +2255,7 @@ pub const Client = struct {
         while (true) {
             const base = try c.apiBase(io, operation);
             const e = try c.endpoint(io, operation);
-            if (e.isLocal()) return c.fail("{s} is a repository on this machine and has no LFS API", io, .{e.url}, error.LfsEndpointUnknown);
+            if (e.isLocal()) return c.fail("{f} is a repository on this machine and has no LFS API", io, .{url_mod.forMessage(e.url)}, error.LfsEndpointUnknown);
             const url = blk: {
                 var guard = try c.shared.acquire(io);
                 defer guard.deinit(io);
@@ -2914,11 +2914,6 @@ pub fn stripUserinfo(a: Allocator, url: []const u8) Allocator.Error![]const u8 {
     const path_at = std.mem.findAnyPos(u8, url, start, "/?#") orelse url.len;
     const at = std.mem.findScalarLast(u8, url[start..path_at], '@') orelse return url;
     return std.mem.concat(a, u8, &.{ url[0..start], url[start + at + 1 ..] });
-}
-
-/// The URL without its query, which may hold a token, for a message.
-pub fn stripQuery(url: []const u8) []const u8 {
-    return url[0 .. std.mem.findScalar(u8, url, '?') orelse url.len];
 }
 
 /// `prefix` and `suffix` with one slash between them, as git-lfs joins

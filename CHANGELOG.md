@@ -32,6 +32,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.resetIndex` takes a `worktree.engine.ResetInputs`: the index, the object database, the tree, and the sparse patterns, which have no default. Migration: `.{ .index = &index, .db = db, .tree = tree, .patterns = rules.sparse }` with the rules of `Repository.loadWorktree`, or `.patterns = null` where nothing is sparse.
 - `repo.Repository.ConfigEdit` gains `replace`. Migration: none where you make one; add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
+- `relic_lfs.api.stripQuery` is gone. Migration: print `transport.url.forMessage(url)` with `{f}`, which leaves out the user part too.
 
 ### Added
 
@@ -63,6 +64,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.tree_editor.Editor`: files put into a tree and removed from it at any depth, without an index.
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 - `relic_lfs.api.Exchange.isOutOfMemory`: whether a read of the body failed for want of memory.
+- `transport.url.forMessage` writes a URL for a message, by `{f}`: with neither its user part nor its query. What it returns is a `transport.url.ForMessage`.
 - `wire.credential.basicHeader` makes an `Authorization` value of the `Basic` scheme from a user and a password.
 
 ### Changed
@@ -109,6 +111,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rev_walk.bisect.run` ends with `error.CommitAncestryCycle` where a damaged commit-graph makes a commit its own ancestor and the command calls every commit bad; it went on for ever.
 - A Git LFS answer in zstd is given memory for what relic takes of it, not for the window it asks for, and an object longer than its pointer says is refused without another attempt.
 - A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory`. It was `error.ConnectionFailed` or `error.RemoteHungUp`, and a Git LFS transfer was tried again.
+- A URL in a message holds neither its user part, `user:password@` or a token in its place, nor its query: in every message of `relic_lfs`, in `transport.auth.Failure.url`, and in the warnings about a bundle URI, an alternate of a dumb HTTP server and a promisor remote. Where a URL is written so that a password in it has no certain end, only its scheme is shown.
 
 ## [0.32.1] - 2026-12-27
 

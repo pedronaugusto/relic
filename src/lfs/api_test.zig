@@ -301,6 +301,34 @@ test "the helpers are asked once for a host, however many of its URLs an operati
     }
 }
 
+test "what is said of a refused request holds neither the user part of its URL nor its query" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Script = struct {
+        fn refused(_: *Scripted, _: Io, _: Scripted.Asked) lfsapi.Error!Scripted.Answer {
+            return .{ .status = .unauthorized };
+        }
+    };
+    var a = try Asking.init(gpa, io, &.{}, "[lfs]\n\turl = http://ada:s3cret@lfs.example/r.git/info/lfs\n", Script.refused);
+    defer a.deinit();
+    a.grant();
+    var failure: core.wire.auth.Failure = .{};
+    defer failure.deinit();
+    a.scripted.client.options.auth_failure = &failure;
+    for ([_]struct { url: []const u8, said: []const u8 }{
+        // The password is what the server refuses.
+        .{ .url = "http://ada:s3cret@lfs.example/r.git/info/lfs/locks?path=s3cret", .said = "HTTP 401 from http://lfs.example/r.git/info/lfs/locks" },
+        // A token in the place of the user, and no helper that knows more.
+        .{ .url = "http://t0ken@storage.example/objects/a?sig=s3cret", .said = "no credential for http://storage.example/objects/a" },
+    }) |case| {
+        try expect.failure(error.AuthenticationFailed, a.scripted.client.send(io, .{ .method = .GET, .url = case.url }));
+        const said = try a.scripted.client.message(io, gpa);
+        defer gpa.free(said);
+        try testing.expectEqualStrings(case.said, said);
+        try testing.expect(std.mem.endsWith(u8, case.said, failure.url));
+    }
+}
+
 test "a body that goes out again is counted once" {
     const gpa = testing.allocator;
     const io = testing.io;

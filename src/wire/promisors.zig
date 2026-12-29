@@ -28,6 +28,7 @@ const Allocator = std.mem.Allocator;
 const config_mod = @import("../config/config.zig");
 const filter_spec = @import("filter_spec.zig");
 const remote_mod = @import("remote.zig");
+const url_mod = @import("url.zig");
 const urlmatch = @import("../text.zig").urlmatch;
 const glob = @import("../text.zig").glob;
 const warning = @import("../report.zig").warning;
@@ -378,7 +379,7 @@ fn allowedUrls(arena: Allocator, config: *const config_mod.Config, warnings: ?*w
             name = value[0..eq];
             pattern = value[eq + 1 ..];
             if (!remote_mod.validName(name.?)) {
-                if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("invalid remote name '{s}' before '=' sign in '{s}' from promisor.acceptFromServerUrl config", .{ name.?, value }) });
+                if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("invalid remote name '{f}' before '=' sign in '{f}' from promisor.acceptFromServerUrl config", .{ url_mod.forMessage(name.?), url_mod.forMessage(value) }) });
                 continue;
             }
         }
@@ -390,7 +391,7 @@ fn allowedUrls(arena: Allocator, config: *const config_mod.Config, warnings: ?*w
             else => null,
         };
         try out.append(arena, .{ .remote_name = name, .pattern = normalized orelse {
-            if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("invalid url pattern '{s}' in '{s}' from promisor.acceptFromServerUrl config", .{ pattern, value }) });
+            if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("invalid url pattern '{f}' in '{f}' from promisor.acceptFromServerUrl config", .{ url_mod.forMessage(pattern), url_mod.forMessage(value) }) });
             continue;
         } });
     }
@@ -470,7 +471,7 @@ fn nameFromUrl(arena: Allocator, url: []const u8, warnings: ?*warning.Warnings) 
     const info = urlmatch.normalize(arena, url, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("couldn't normalize advertised url '{s}', ignoring this remote", .{url}) });
+            if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("couldn't normalize advertised url '{f}', ignoring this remote", .{url_mod.forMessage(url)}) });
             return null;
         },
     };
@@ -493,11 +494,11 @@ fn nameFromUrl(arena: Allocator, url: []const u8, warnings: ?*warning.Warnings) 
     }
     if (name.items.len != 0 and name.items[name.items.len - 1] == '-') name.items.len -= 1;
     if (name.items.len == "promisor-auto-".len) {
-        if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("couldn't generate a valid remote name from advertised url '{s}', ignoring this remote", .{url}) });
+        if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("couldn't generate a valid remote name from advertised url '{f}', ignoring this remote", .{url_mod.forMessage(url)}) });
         return null;
     }
     if (!remote_mod.validName(name.items)) {
-        if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("generated remote name '{s}' from advertised url '{s}' is invalid, ignoring this remote", .{ name.items, url }) });
+        if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("generated remote name '{s}' from advertised url '{f}' is invalid, ignoring this remote", .{ name.items, url_mod.forMessage(url) }) });
         return null;
     }
     return name.items;
@@ -574,7 +575,7 @@ fn shouldAccept(arena: Allocator, accept: Accept, advertised: Info, configured_i
     if (accept == .known_name) return allFieldsMatch(advertised, configured_infos, fields, mine);
     if (accept == .none) return false;
     if (!std.mem.eql(u8, mine.url, advertised.url)) {
-        if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("known remote named '{s}' but with URL '{s}' instead of '{s}', ignoring this remote", .{ advertised.name, mine.url, advertised.url }) });
+        if (warnings) |w| try w.add(.{ .promisor = try w.arena.allocator().print("known remote named '{s}' but with URL '{f}' instead of '{f}', ignoring this remote", .{ advertised.name, url_mod.forMessage(mine.url), url_mod.forMessage(advertised.url) }) });
         return false;
     }
     return allFieldsMatch(advertised, configured_infos, fields, mine);
@@ -702,6 +703,29 @@ test "a client takes what promisor.acceptFromServer and checkFields allow, and s
     try expect.equal(Field.partial_clone_filter, r.stores[0].field);
     try testing.expectEqualStrings("blob:limit=1k", r.stores[0].new);
     try testing.expectEqualStrings("blob:limit=1024", (try autoFilter(arena, &config, r.accepted)).?);
+}
+
+test "what is said of a promisor remote holds neither the user part of a URL nor its query" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = try config_mod.Config.parseText(testing.allocator,
+        \\[promisor]
+        \\    acceptFromServer = KnownUrl
+        \\    acceptFromServerUrl = "not a name=https://ada:s3cret@example.com/*"
+        \\[remote "lop"]
+        \\    promisor = true
+        \\    url = https://ada:s3cret@example.com/lop
+        \\
+    , .local);
+    defer config.deinit();
+    var warnings: warning.Warnings = .init(testing.allocator);
+    defer warnings.deinit();
+    const r = try reply(arena, &config, "name=lop,url=https://t0ken@example.com/moved?sig=s3cret", &warnings);
+    try expect.equal(@as(usize, 0), r.accepted.len);
+    try expect.equal(@as(usize, 2), warnings.items.items.len);
+    try testing.expectEqualStrings("invalid remote name 'not a name' before '=' sign in 'not a name=https://example.com/*' from promisor.acceptFromServerUrl config", try warnings.items.items[0].message(arena));
+    try testing.expectEqualStrings("known remote named 'lop' but with URL 'https://example.com/lop' instead of 'https://example.com/moved', ignoring this remote", try warnings.items.items[1].message(arena));
 }
 
 /// All errors reported by this namespace.

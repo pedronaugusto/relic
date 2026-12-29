@@ -42,6 +42,7 @@ const warning = @import("../report.zig").warning;
 const rev_index = @import("../odb/rev_index.zig");
 const filter_spec = @import("../wire.zig").filter_spec;
 const remote_mod = @import("../wire.zig").remote;
+const url_mod = @import("../wire.zig").url;
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -89,7 +90,7 @@ pub fn storeAdvertised(io: Io, repo: *Repository, creates: []const promisors.Cre
     var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
     for (creates) |c| {
         if (!c.reuse) {
-            try warning.note(warnings, .{ .promisor_auto_created = .{ .name = c.name, .url = c.url } });
+            try warning.note(warnings, .{ .promisor_auto_created = .{ .name = c.name, .url = try arena.print("{f}", .{url_mod.forMessage(c.url)}) } });
             try edits.append(arena, .{ .set = .{ .name = try arena.print("remote.{s}.url", .{c.name}), .value = c.url } });
         }
         try edits.append(arena, .{ .set = .{ .name = try arena.print("remote.{s}.promisor", .{c.name}), .value = "true" } });

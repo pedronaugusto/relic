@@ -19,6 +19,7 @@ const win32 = @import("../names.zig").path;
 const shakedown = @import("shakedown");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 /// The transport a URL is reached through.
 pub const Scheme = enum {
@@ -543,22 +544,78 @@ fn isSpace(c: u8) bool {
 /// git's `transport_anonymize_url`: a path is copied as it is; a URL loses
 /// the user part of its authority; the scp-like form loses everything up to
 /// the `@` before its colon.
+///
+/// It is for what git keeps: a message is written by `forMessage`, which
+/// leaves out the query too.
 pub fn anonymize(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
-    if (schemeEnd(text)) |sep| {
-        const start = sep + 3;
-        const path_at = std.mem.findScalarPos(u8, text, start, '/') orelse text.len;
-        if (std.mem.findScalarLast(u8, text[start..path_at], '@')) |at| {
-            return std.mem.concat(gpa, u8, &.{ text[0..start], text[start + at + 1 ..] });
-        }
-        return gpa.dupe(u8, text);
-    }
-    if (isLocal(text)) return gpa.dupe(u8, text);
-    const colon = std.mem.findScalar(u8, text, ':').?;
-    if (std.mem.findScalar(u8, text[0..colon], '@')) |at| {
-        return gpa.dupe(u8, text[at + 1 ..]);
-    }
-    return gpa.dupe(u8, text);
+    const sep = schemeEnd(text) orelse return gpa.dupe(u8, text[scpUserEnd(text)..]);
+    const start = sep + "://".len;
+    return std.mem.concat(gpa, u8, &.{ text[0..start], text[userEnd(text, start)..] });
 }
+
+/// Where the `user[:password]@` of the authority at `start` ends; `start`
+/// where it has none.
+fn userEnd(text: []const u8, start: usize) usize {
+    const path_at = std.mem.findScalarPos(u8, text, start, '/') orelse text.len;
+    const at = std.mem.findScalarLast(u8, text[start..path_at], '@') orelse return start;
+    return start + at + 1;
+}
+
+/// Where the `user@` of the scp-like form ends; 0 where `text` has none or
+/// is a path.
+fn scpUserEnd(text: []const u8) usize {
+    if (isLocal(text)) return 0;
+    const colon = std.mem.findScalar(u8, text, ':') orelse return 0;
+    const at = std.mem.findScalar(u8, text[0..colon], '@') orelse return 0;
+    return at + 1;
+}
+
+/// `text`, a URL or a path, as every message of relic's writes it, by
+/// `{f}`: an error's, a warning's, a refused credential's. It holds neither
+/// the `user[:password]@` nor the query, either of which may be a password
+/// or a token.
+pub fn forMessage(text: []const u8) ForMessage {
+    return .{ .text = text };
+}
+
+/// What `forMessage` returns.
+pub const ForMessage = struct {
+    /// The URL as it is written. Borrowed.
+    text: []const u8,
+
+    /// Write the URL as `forMessage` says. A `://` anywhere starts one, so
+    /// that a helper's address and a setting's `<name>=<url>` are written
+    /// alike. Where an `@` further on may be the one that ends a password,
+    /// one with a `/` or a `?` in it that is not escaped, what follows the
+    /// scheme is `<not shown>`.
+    pub fn format(shown: ForMessage, w: *Io.Writer) Io.Writer.Error!void {
+        const text = shown.text;
+        const sep = std.mem.find(u8, text, "://") orelse return w.writeAll(text[scpUserEnd(text)..]);
+        const start = sep + "://".len;
+        const host_at = userEnd(text, start);
+        const user = text[start..host_at];
+        const rest = text[host_at..];
+        try w.writeAll(text[0..start]);
+        if (std.mem.findScalar(u8, user, '?') != null or mayHoldPassword(user, rest))
+            return w.writeAll("<not shown>");
+        try w.writeAll(rest[0 .. std.mem.findScalar(u8, rest, '?') orelse rest.len]);
+    }
+
+    /// Whether `rest`, from the host on, has an `@` that may end a password:
+    /// one that began in `user`, or in what would be the port and is none.
+    fn mayHoldPassword(user: []const u8, rest: []const u8) bool {
+        const end = std.mem.findAny(u8, rest, "/?#") orelse return false;
+        if (std.mem.findScalarPos(u8, rest, end, '@') == null) return false;
+        if (std.mem.findScalar(u8, user, ':') != null) return true;
+        const colon = std.mem.findScalarLast(u8, rest[0..end], ':') orelse return false;
+        // The colon is one of an address in brackets.
+        if (std.mem.findScalar(u8, rest[colon..end], ']') != null) return false;
+        for (rest[colon + 1 .. end]) |c| {
+            if (!std.ascii.isDigit(c)) return true;
+        }
+        return false;
+    }
+};
 
 const testing = std.testing;
 
@@ -651,6 +708,38 @@ test "a URL shown to a person loses its credentials" {
     };
     for (cases) |case| {
         const out = try anonymize(gpa, case[0]);
+        defer gpa.free(out);
+        try testing.expectEqualStrings(case[1], out);
+    }
+}
+
+test "a URL in a message has neither its user part nor its query" {
+    const gpa = testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "https://ada:secret@example.com/repo.git", "https://example.com/repo.git" },
+        .{ "https://t0ken@example.com:8443/repo.git?sig=s3cret", "https://example.com:8443/repo.git" },
+        .{ "https://example.com?sig=s3cret", "https://example.com" },
+        .{ "https://example.com/a@b/c#d", "https://example.com/a@b/c#d" },
+        .{ "https://example.com:8443/a@b", "https://example.com:8443/a@b" },
+        .{ "https://ada@[::1]/a@b", "https://[::1]/a@b" },
+        .{ "HTTPS://ada:s%2Fcret@example.com/r", "HTTPS://example.com/r" },
+        .{ "ada@example.com:repo", "example.com:repo" },
+        .{ "foo::https://ada:secret@example.com/r?sig=s3cret", "foo::https://example.com/r" },
+        .{ "lop=https://ada:secret@example.com/r", "lop=https://example.com/r" },
+        // A password with a separator that is not escaped, and a query that
+        // may be one.
+        .{ "https://ada:s3/cret@example.com/r", "https://<not shown>" },
+        .{ "https://ada:s3@cr/et@example.com/r", "https://<not shown>" },
+        .{ "https://ada:s3?cret@example.com/r", "https://<not shown>" },
+        .{ "https://ada:s3?cret/r@example.com/r", "https://<not shown>" },
+        .{ "https://example.com?sig=s3@cret", "https://<not shown>" },
+        .{ "file:///srv/at@sign/repo", "file:///srv/at@sign/repo" },
+        .{ "/srv/at@sign/what?/repo", "/srv/at@sign/what?/repo" },
+        .{ "../repo", "../repo" },
+        .{ "", "" },
+    };
+    for (cases) |case| {
+        const out = try gpa.print("{f}", .{forMessage(case[0])});
         defer gpa.free(out);
         try testing.expectEqualStrings(case[1], out);
     }

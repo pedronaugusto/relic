@@ -28,7 +28,8 @@ pub const Failure = struct {
     arena: ?std.heap.ArenaAllocator = null,
     /// What went wrong. `.none` while nothing has.
     reason: Reason = .none,
-    /// The remote, with any credential the URL carried taken out.
+    /// The remote, with neither the user part of its URL nor its query
+    /// (`url.forMessage`).
     url: []const u8 = "",
     /// How the remote was reached.
     scheme: url_mod.Scheme = .local,
@@ -117,13 +118,13 @@ pub const Failure = struct {
     }
 
     /// Start describing a failure: what was there before is released.
-    /// `url` is anonymized here.
+    /// `url` is written as a message has it (`url.forMessage`).
     pub fn begin(f: *Failure, gpa: Allocator, reason: Reason, scheme: url_mod.Scheme, url: []const u8) Allocator.Error!void {
         f.release();
         f.arena = .init(gpa);
         f.reason = reason;
         f.scheme = scheme;
-        f.url = try url_mod.anonymize(f.allocator(), url);
+        f.url = try f.allocator().print("{f}", .{url_mod.forMessage(url)});
     }
 
     /// The failure's own allocator, for the values `begin` did not set.
@@ -146,6 +147,8 @@ test "a failure keeps no credential in its URL and releases what it holds" {
     try std.testing.expectEqualStrings("https://git.example.com/repo.git", f.url);
     try f.setServerMessage("  Invalid username or token.\n");
     try std.testing.expectEqualStrings("Invalid username or token.", f.server_message);
+    try f.begin(std.testing.allocator, .refused, .https, "https://t0ken@git.example.com/objects/a?sig=s3cret");
+    try std.testing.expectEqualStrings("https://git.example.com/objects/a", f.url);
     // Beginning again starts from nothing.
     try f.begin(std.testing.allocator, .host_key, .ssh, "git@example.com:repo.git");
     try std.testing.expectEqualStrings("", f.server_message);
