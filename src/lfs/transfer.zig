@@ -1500,7 +1500,9 @@ fn attemptDownload(moved: *Moved, r: *Result, action: Action, authenticated: boo
 
     // The download goes into `<lfs>/incomplete`, as git-lfs's does, and a
     // download that breaks off leaves `<oid>.part` there for the next
-    // attempt — this operation's or a later one's — to go on from.
+    // attempt — this operation's or a later one's — to go on from. What is
+    // there is kept however this attempt ends, unless it is found not to be
+    // the object's.
     const incomplete = try scratch.print("{s}/incomplete", .{store.root});
     try store.makeDirs(io, incomplete);
     const part_path = try scratch.print("{s}/{s}.part", .{ incomplete, &r.oid });
@@ -1511,22 +1513,27 @@ fn attemptDownload(moved: *Moved, r: *Result, action: Action, authenticated: boo
         error.FileNotFound => resumed = false,
         else => |e| return e,
     };
-    var partial: Partial = .{ .file = .init(if (resumed)
-        try store.base.get().openFile(io, temp_path, .{ .mode = .read_write })
-    else
-        try store.base.get().createFile(io, temp_path, .{ .exclusive = true, .read = true })) };
+    var partial: Partial = .{
+        .keep = resumed,
+        .file = .init(if (resumed)
+            store.base.get().openFile(io, temp_path, .{ .mode = .read_write }) catch |err| {
+                // One that cannot be opened at all is of no use to the next
+                // attempt; one this attempt had no room or time to open is.
+                switch (err) {
+                    error.Canceled, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => keepPart(io, store, temp_path, part_path),
+                    else => fs.removeLeftover(io, store.base.get(), temp_path),
+                }
+                return err;
+            }
+        else
+            try store.base.get().createFile(io, temp_path, .{ .exclusive = true, .read = true })),
+    };
     var installed = false;
     defer {
         partial.file.deinit(io);
         if (!installed) {
             if (partial.keep) {
-                // A partial that cannot be kept for a resume goes as an
-                // unkept one does; the download's own error is the one to
-                // report, and a cancel is put back for the task.
-                fs.rename(io, store.base.get(), temp_path, part_path) catch |err| {
-                    if (err == error.Canceled) io.recancel();
-                    fs.removeLeftover(io, store.base.get(), temp_path);
-                };
+                keepPart(io, store, temp_path, part_path);
             } else {
                 // The download's error is the one to report; a temporary left in the store is what git-lfs prune removes.
                 fs.removeLeftover(io, store.base.get(), temp_path);
@@ -1538,26 +1545,32 @@ fn attemptDownload(moved: *Moved, r: *Result, action: Action, authenticated: boo
     if (resumed) try partial.hashResumed(io, r.size) else try fs.adjustShared(io, store.base.get(), temp_path, store.shared);
     const resumed_from = partial.from;
 
-    const ex = switch (try requestFrom(state, scratch, &partial, .{
-        .href = href,
-        .action_href = action.href,
-        .headers = headers,
-        .accept = accept,
-        .authenticated = authenticated,
-        .oid = &r.oid,
-        .size = r.size,
-    })) {
-        .exchange => |ex| ex,
-        .done => |attempt| return attempt,
-    };
-    defer ex.deinit(io);
-    if (try partial.receive(scratch, moved, ex, r.size, action.href)) |attempt| return attempt;
+    if (partial.from != 0 and partial.from == r.size) {
+        // All of it had come: only its name is left to check.
+        moved.add(partial.from);
+    } else {
+        const ex = switch (try requestFrom(state, scratch, &partial, .{
+            .href = href,
+            .action_href = action.href,
+            .headers = headers,
+            .accept = accept,
+            .authenticated = authenticated,
+            .oid = &r.oid,
+            .size = r.size,
+        })) {
+            .exchange => |ex| ex,
+            .done => |attempt| return attempt,
+        };
+        defer ex.deinit(io);
+        if (try partial.receive(scratch, moved, ex, r.size, action.href)) |attempt| return attempt;
+    }
 
     var digest: [32]u8 = undefined;
     partial.sha.final(&digest);
     var hex: [64]u8 = undefined;
     _ = std.mem.print(&hex, "{x}", .{&digest}) catch aegis.assert.never("a SHA-256 digest is 32 bytes, 64 hex digits");
     if (!std.mem.eql(u8, &hex, &r.oid)) {
+        partial.keep = false;
         // A partial file that was not the start of this object: it is
         // thrown away, and the next attempt starts from nothing.
         if (resumed_from > 0) return .{ .retry = .{ .message = "a partial download was not the object's beginning" } };
@@ -1565,7 +1578,19 @@ fn attemptDownload(moved: *Moved, r: *Result, action: Action, authenticated: boo
     }
 
     installed = try store.place(io, temp_path, &.{ .oid = r.oid, .size = r.size });
+    // Where it was not, the store has the object from someone else.
+    partial.keep = false;
     return .ok;
+}
+
+/// Leave a download's file as the `<oid>.part` the next attempt goes on
+/// from. One that cannot be left so goes, and why is not said: the error
+/// the attempt ends in is the one to report. A cancel that lands here waits
+/// for the task's next cancelation point.
+fn keepPart(io: Io, store: *const lfs.Store, temp_path: []const u8, part_path: []const u8) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    fs.rename(io, store.base.get(), temp_path, part_path) catch fs.removeLeftover(io, store.base.get(), temp_path);
 }
 
 /// The encoding a download asks for, or why it cannot be asked.
@@ -1586,27 +1611,34 @@ const Partial = struct {
     /// The hash of the file's first `from` bytes.
     sha: std.crypto.hash.sha2.Sha256 = .init(.{}),
     from: u64 = 0,
-    /// Whether the file is kept as `<oid>.part` for the next attempt.
-    keep: bool = false,
+    /// Whether the file is kept as `<oid>.part` for the next attempt: from
+    /// when it holds a byte of the object until it is found to hold one
+    /// that is not.
+    keep: bool,
 
     /// What an earlier attempt left is hashed again, so the name is taken
-    /// over the whole object whichever attempt brought each byte. More than
-    /// a partial object can be starts again.
+    /// over the whole object whichever attempt brought each byte. A file
+    /// longer than the object starts again, and one that cannot be read
+    /// back is not kept.
     fn hashResumed(p: *Partial, io: Io, size: u64) Error!void {
         aegis.assert.invariant(p.from == 0, "a resumed partial is hashed from its start");
         var buf: [64 * 1024]u8 = undefined;
         while (true) {
-            const n = try lfs_input.at(io, p.file.borrow().*, &buf, p.from);
+            const n = lfs_input.at(io, p.file.borrow().*, &buf, p.from) catch |err| {
+                if (err != error.Canceled) p.keep = false;
+                return err;
+            };
             if (n == 0) break;
             p.sha.update(buf[0..n]);
             p.from += n;
             if (n < buf.len) break;
         }
-        if (p.from >= size) try p.restart(io);
+        if (p.from == 0 or p.from > size) try p.restart(io);
     }
 
     /// Start again from nothing.
     fn restart(p: *Partial, io: Io) Error!void {
+        p.keep = false;
         try p.file.borrow().*.setLength(io, 0);
         p.from = 0;
         p.sha = .init(.{});
@@ -1620,7 +1652,6 @@ const Partial = struct {
         const io = state.io();
         const status = ex.status();
         if (status.class() != .success) {
-            p.keep = p.from > 0;
             const why = try scratch.print("HTTP {d} from {f}", .{ @backingInt(status), url_mod.forMessage(href) });
             if (status == .too_many_requests) return .{ .retry = .{ .message = try state.dupe(why), .after = ex.retryAfter() } };
             return .{ .retry = .{ .message = try state.dupe(why) } };
@@ -1649,14 +1680,18 @@ const Partial = struct {
                     error.WriteFailed => aegis.assert.never("the limit is the room the writer has"),
                 };
             }
-            if (at + n > size) return .{ .fail = too_long };
+            if (at + n > size) {
+                p.keep = false;
+                return .{ .fail = too_long };
+            }
             p.sha.update(buf[0..n]);
             try p.file.borrow().*.writePositionalAll(io, buf[0..n], at);
             at += n;
+            if (n != 0) p.keep = true;
             if (broken) {
                 // Broken off: what came is kept for the next attempt, unless
                 // more than the object was coming.
-                p.keep = at > 0 and !ex.isTooLong();
+                if (ex.isTooLong()) p.keep = false;
                 return switch (body.settle(error.ReadFailed)) {
                     error.Canceled => error.Canceled,
                     error.ReadFailed => if (ex.isOutOfMemory()) error.OutOfMemory else if (ex.isTooLong()) .{ .fail = too_long } else .{ .retry = .{ .message = try state.dupe(ex.bodyError()) } },
@@ -1667,7 +1702,6 @@ const Partial = struct {
         counting.flush();
         if (at < size) {
             // The body ended early: what came is kept for the next attempt.
-            p.keep = true;
             return .{ .retry = .{ .message = "the download broke off" } };
         }
         aegis.assert.invariant(at == size, "at == size");
@@ -1707,7 +1741,7 @@ fn requestFrom(state: *Run, scratch: Allocator, partial: *Partial, req: Download
     while (true) {
         var all: std.ArrayList(http.Header) = .empty;
         try all.appendSlice(scratch, req.headers);
-        // `hashResumed` starts again from a file as long as the object.
+        // A file as long as the object asks for nothing.
         if (attempt_range) aegis.assert.invariant(partial.from < req.size, "partial.from < req.size");
         if (attempt_range) try all.append(scratch, .{ .name = "Range", .value = try std.mem.print(&range_buf, "bytes={d}-{d}", .{ partial.from, req.size - 1 }) });
         const sent = server.client.send(io, .{
@@ -1723,10 +1757,7 @@ fn requestFrom(state: *Run, scratch: Allocator, partial: *Partial, req: Download
             // Nothing answered: git-lfs tries a request again whenever no
             // response came, the TLS handshake and the proxy refusing it
             // as much as the connection failing.
-            error.ConnectionFailed, error.AuthenticationFailed, error.TooManyRedirects, error.ClientCertificateRejected, error.ClientCertificateSchemeUnsupported, error.ProxyRefused, error.ProxyAuthenticationRequired, error.ProxyAuthMethodUnsupported, error.ProxyHostUnreachable, error.ProxyAddressUnsupported, error.ProxyProtocolError, error.MalformedResponse => {
-                partial.keep = partial.from > 0;
-                return .{ .done = .{ .retry = .{ .message = try state.message() } } };
-            },
+            error.ConnectionFailed, error.AuthenticationFailed, error.TooManyRedirects, error.ClientCertificateRejected, error.ClientCertificateSchemeUnsupported, error.ProxyRefused, error.ProxyAuthenticationRequired, error.ProxyAuthMethodUnsupported, error.ProxyHostUnreachable, error.ProxyAddressUnsupported, error.ProxyProtocolError, error.MalformedResponse => return .{ .done = .{ .retry = .{ .message = try state.message() } } },
             error.OutOfMemory, error.Canceled => |e| return e,
             else => |e| return .{ .done = .{ .fail = @errorName(e) } },
         };

@@ -1185,6 +1185,93 @@ test "a download that breaks off goes on from where it stopped, as git-lfs's doe
     }
 }
 
+test "what a partial download holds is kept wherever a cancel stops the one that goes on from it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    const content = try noise(gpa, 300 * 1024, 21);
+    defer gpa.free(content);
+    const oid = testlfs.sha256Hex(content);
+    try fx.server.putObject(&oid, content);
+    const d = try committed(fx, "ours", nobody, &.{.{ "a.bin", content }});
+    defer d.close(io);
+    var part_buf: [160]u8 = undefined;
+    var stored_buf: [128]u8 = undefined;
+    const Fetch = struct {
+        fx: *Fixture,
+        d: Io.Dir,
+        content: []const u8,
+        part: []const u8,
+        stored: []const u8,
+
+        // A fetch that starts with half of the object left by an earlier one.
+        pub fn run(f: *const @This(), run_io: Io) !void {
+            try emptyStore(f.fx, f.d);
+            try f.d.createDirPath(testing.io, ".git/lfs/incomplete");
+            try f.d.writeFile(testing.io, .{ .sub_path = f.part, .data = f.content[0..half] });
+            f.fetch(run_io) catch |err| {
+                if (err == error.Canceled) try f.expectKept();
+                return err;
+            };
+        }
+
+        const half = 150 * 1024;
+
+        fn fetch(f: *const @This(), run_io: Io) !void {
+            var repo = try repo_mod.Repository.open(gpa, run_io, f.d, .{});
+            defer repo.deinit(run_io);
+            const server = try lfsapi.Server.open(gpa, run_io, &repo, "origin", .{ .means = .{ .programs = f.fx.programs(), .network = &testlfs.network } });
+            defer server.deinit(run_io);
+            var fetched = try lfstransfer.fetch(run_io, server, &repo, .{});
+            defer fetched.deinit();
+            try expectNoFailures(&fetched);
+        }
+
+        fn expectKept(f: *const @This()) !void {
+            const held = f.d.readFileAlloc(testing.io, f.part, gpa, .unlimited) catch |err| switch (err) {
+                // The cancel came once the object was in its place.
+                error.FileNotFound => return f.d.access(testing.io, f.stored, .{}) catch error.PartialLost,
+                else => |e| return e,
+            };
+            defer gpa.free(held);
+            if (held.len < half or !std.mem.startsWith(u8, f.content, held)) return error.PartialLost;
+        }
+    };
+    const fetch: Fetch = .{
+        .fx = fx,
+        .d = d,
+        .content = content,
+        .part = try std.mem.print(&part_buf, ".git/lfs/incomplete/{s}.part", .{&oid}),
+        .stored = try std.mem.print(&stored_buf, ".git/lfs/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid }),
+    };
+    for ([_]shakedown.IoCall{ .net_write, .net_read, .fileReadPositional, .fileWritePositional }) |call| {
+        try testing_io.eachCallCanceled(gpa, io, &fetch, call);
+    }
+    // The opening of what is there, under the name it is written on by.
+    {
+        const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirOpenFile, .n = 1, .path = .{ .contains = "/dl-" } } }, .fault = .cancel, .times = 1 }};
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        try expect.failure(error.Canceled, fetch.run(faults.io()));
+        try expect.equal(@as(usize, 1), faults.fired().len);
+    }
+
+    // One that has all of the object only has its name checked.
+    try emptyStore(fx, d);
+    try d.createDirPath(io, ".git/lfs/incomplete");
+    try d.writeFile(io, .{ .sub_path = fetch.part, .data = content });
+    fx.server.clearLog();
+    try fetch.fetch(io);
+    try expectFile(fx, d, fetch.stored, content);
+    const seen = try fx.server.requests(gpa);
+    defer gpa.free(seen);
+    try expect.equal(@as(usize, 0), std.mem.count(u8, seen, "GET /objects/"));
+    try expect.failure(error.FileNotFound, d.access(io, fetch.part, .{}));
+}
+
 /// The object names in the store of the repository at `d`, sorted, one per
 /// line. The caller's.
 pub fn storeListing(fx: *Fixture, d: Io.Dir) ![]u8 {
