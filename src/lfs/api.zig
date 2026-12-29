@@ -1318,6 +1318,9 @@ pub const Client = struct {
         var first = alone;
         var rest = alone;
         var control_dir: ?[]const u8 = null;
+        // Whatever stops this, the directory goes: only a `Transfer` that
+        // opened keeps it, and removes it itself.
+        errdefer if (control_dir) |d| fs.removeLeftoverTree(io, Io.Dir.cwd(), d);
         const prog = try sshProgram(arena, programs.environ, c.settings);
         if (prog.variant == .ssh and c.settings.getBool("lfs.ssh.automultiplex", builtin.target.os.tag != .windows)) {
             if (try controlDir(arena, io, programs.environ)) |dir| {

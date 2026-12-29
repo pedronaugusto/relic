@@ -82,6 +82,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The directory of an LFS transfer's shared ssh session is removed when memory runs out before the session starts.
 - An LFS object longer than its pointer says is refused over git-lfs-transfer after one byte too many, as over HTTP, and the conversation ends there.
 - relic's own Git LFS filter keeps a pointer as it is only below 1024 bytes, as git-lfs does: a longer file that begins with one is content, stored as an object and replaced by its pointer.
 - An LFS transfer ends within `relic_lfs.api.Options.agent_end_limit` of its last object whatever its custom transfer agents do: all are told `terminate` at once, and one still running when the time is up is stopped.

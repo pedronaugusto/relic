@@ -505,6 +505,37 @@ test "a first connection that breaks again and again holds the files of two, how
     }
 }
 
+test "the directory of the shared ssh session's socket goes with a transfer that memory runs out for" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var s = try Ssh.init("");
+    defer s.deinit();
+    var d = try s.repo("ours", &.{});
+    defer d.close(io);
+    try s.fx.gitIn(d, &.{ "config", "lfs.ssh.automultiplex", "true" });
+    var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+    defer repo.deinit(io);
+    var home = try s.fx.tmp.dir.openDir(io, "home", .{ .iterate = true });
+    defer home.close(io);
+    var refused: usize = 0;
+    while (true) : (refused += 1) {
+        errdefer std.debug.print("memory for {d} allocations\n", .{refused});
+        var failing = testing.FailingAllocator.init(gpa, .{});
+        {
+            const server = try lfsapi.Server.open(failing.allocator(), io, &repo, "origin", .{ .means = .{ .programs = s.fx.programs(), .network = &testlfs.network } });
+            defer server.deinit(io);
+            failing.fail_index = failing.alloc_index + refused;
+            if (server.client.sshTransfer(io, .download)) |transfer| {
+                if (!failing.has_induced_failure) try testing.expect(transfer != null);
+            } else |err| try expect.equal(error.OutOfMemory, err);
+        }
+        var it = home.iterate();
+        while (try it.next(io)) |entry| try testing.expect(!std.mem.startsWith(u8, entry.name, "sock-"));
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(refused > 0);
+}
+
 test "a batch refused with a reason longer than a message says its status and the start of the reason" {
     const gpa = testing.allocator;
     const io = testing.io;
