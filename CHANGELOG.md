@@ -65,7 +65,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 - `relic_lfs.api.Exchange.isOutOfMemory`: whether a read of the body failed for want of memory.
 - `transport.url.forMessage` writes a URL for a message, by `{f}`: with neither its user part nor its query. What it returns is a `transport.url.ForMessage`.
-- `wire.credential.basicHeader` makes an `Authorization` value of the `Basic` scheme from a user and a password.
+- `wire.credential.basicHeader` makes an `Authorization` value of the `Basic` scheme from a user and a password, and `wire.credential.basicHeaderFromUrl` from those a URL has, which it decodes.
 
 ### Changed
 
@@ -112,6 +112,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A Git LFS answer in zstd is given memory for what relic takes of it, not for the window it asks for, and an object longer than its pointer says is refused without another attempt.
 - A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory`. It was `error.ConnectionFailed` or `error.RemoteHungUp`, and a Git LFS transfer was tried again.
 - A URL in a message holds neither its user part, `user:password@` or a token in its place, nor its query: in every message of `relic_lfs`, in `transport.auth.Failure.url`, and in the warnings about a bundle URI, an alternate of a dumb HTTP server and a promisor remote. Where a URL is written so that a password in it has no certain end, only its scheme is shown.
+- The user and the password in a Git LFS URL are sent decoded, as git sends a remote's: `p%40ss` as `p@ss`. An escape that is none, and `%00`, are sent as they are written.
 
 ## [0.32.1] - 2026-12-27
 

@@ -663,6 +663,37 @@ test "the endpoint and its access are the ones git lfs env names" {
     }
 }
 
+test "the user and the password of lfs.url and of the remote's URL are sent decoded, and no helper is asked" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{ .users = &.{.{ .name = "ada", .password = "p@ss" }} });
+    defer fx.deinit();
+    const helper = try testlfs.credentialHelper(gpa, io, fx.tools, "helper", "ada", "p@ss");
+    defer gpa.free(helper);
+    const content = try noise(gpa, 8 * 1024, 62);
+    defer gpa.free(content);
+    try fx.server.putObject(&testlfs.sha256Hex(content), content);
+    var ours = try committed(fx, "ours", helper, &.{.{ "a.bin", content }});
+    defer ours.close(io);
+    const remote = try gpa.print("http://%61da:p%40ss@127.0.0.1:{d}/repo.git", .{fx.server.port});
+    defer gpa.free(remote);
+    const lfs_url = try gpa.print("{s}/info/lfs", .{remote});
+    defer gpa.free(lfs_url);
+    for ([_][2][]const u8{ .{ "remote.origin.url", remote }, .{ "lfs.url", lfs_url } }) |setting| {
+        try fx.config(ours, setting[0], setting[1]);
+        try emptyStore(fx, ours);
+        var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+        defer repo.deinit(io);
+        const server = try openServer(fx, &repo);
+        defer server.deinit(io);
+        var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+        defer fetched.deinit();
+        try expect.equal(@as(usize, 1), fetched.results.len);
+        try expectNoFailures(&fetched);
+    }
+    try expect.failure(error.FileNotFound, fx.tools.access(io, "helper.log", .{}));
+}
+
 test "a refused credential is erased, as git-lfs erases it, and the transfer says so" {
     const gpa = testing.allocator;
     const io = testing.io;

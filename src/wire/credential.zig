@@ -179,6 +179,18 @@ pub fn basicHeader(gpa: Allocator, user: []const u8, password: []const u8) Alloc
     return header;
 }
 
+/// `basicHeader` of the user and the password a URL has, each decoded first
+/// as git decodes a URL's: `%40` is `@`, and an escape that is none, as `%4`
+/// or `%zz`, and `%00` are sent as they are written. What is decoded is
+/// wiped.
+pub fn basicHeaderFromUrl(gpa: Allocator, user: []const u8, password: []const u8) Allocator.Error!SecretBytes {
+    var plain_user = try parts_mod.decodeSecret(gpa, user);
+    defer plain_user.deinit(gpa);
+    var plain_password = try parts_mod.decodeSecret(gpa, password);
+    defer plain_password.deinit(gpa);
+    return basicHeader(gpa, plain_user.expose(), plain_password.expose());
+}
+
 /// The credential for one URL, over the life of one conversation.
 ///
 /// It speaks git's helper protocol as git 2.55 speaks it, capabilities
@@ -1593,6 +1605,30 @@ test "a URL's parts are read or let go, whichever allocation fails" {
     // which can fail.
     var no_resize = shakedown.alloc.NoResize.init(testing.allocator);
     try testing.checkAllAllocationFailures(no_resize.allocator(), Read.run, .{});
+}
+
+test "a URL's user and password are decoded for the header as git decodes them, whichever allocation fails" {
+    const Make = struct {
+        fn run(gpa: Allocator, user: []const u8, password: []const u8, want: []const u8) !void {
+            var header = try basicHeaderFromUrl(gpa, user, password);
+            defer header.deinit(gpa);
+            var plain: [64]u8 = undefined;
+            const encoded = header.expose()["Basic ".len..];
+            const len = try std.base64.standard.Decoder.calcSizeForSlice(encoded);
+            try std.base64.standard.Decoder.decode(plain[0..len], encoded);
+            try testing.expectEqualStrings(want, plain[0..len]);
+        }
+    };
+    for ([_][3][]const u8{
+        .{ "ada", "p%40ss", "ada:p@ss" },
+        .{ "ada%40example.com", "%3A%2f", "ada@example.com::/" },
+        .{ "", "", ":" },
+        // No escapes, and a NUL.
+        .{ "a%4", "%zz%", "a%4:%zz%" },
+        .{ "ada", "p%00ss", "ada:p%00ss" },
+    }) |case| {
+        try testing.checkAllAllocationFailures(testing.allocator, Make.run, .{ case[0], case[1], case[2] });
+    }
 }
 
 test "a URL whose user decodes to a newline is refused before any helper is asked, as git refuses it" {

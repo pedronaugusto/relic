@@ -79,18 +79,6 @@ pub const UrlParts = struct {
         return p;
     }
 
-    /// `percent.decode` into a secret's owner: `decode` shrinks its
-    /// allocation afterwards, which may move it and free the first copy as
-    /// it was.
-    fn decodeSecret(gpa: Allocator, text: []const u8) Allocator.Error!SecretBytes {
-        var secret = try SecretBytes.init(gpa, text.len);
-        errdefer secret.deinit(gpa);
-        secret.resizeWithinCapacity(text.len) catch aegis.assert.never("the owner was made with the text's length");
-        const len = percent.decodeInto(secret.exposeMut(), text, .literal);
-        secret.resizeWithinCapacity(len) catch aegis.assert.never("a decoded text is no longer than the text");
-        return secret;
-    }
-
     /// git's `credential_match` without the password: every part the
     /// pattern has is the credential's. `have` is anything with the same
     /// optional parts.
@@ -98,6 +86,19 @@ pub const UrlParts = struct {
         return credentialMatch(want, have, false);
     }
 };
+
+/// A user or a password as a URL writes it, `percent.decode`d as git decodes
+/// one, into an owner that wipes it: an escape that is none, and `%00`, stay
+/// as they are written. `decode` itself shrinks its allocation afterwards,
+/// which may move it and free the first copy as it was.
+pub fn decodeSecret(gpa: Allocator, text: []const u8) Allocator.Error!SecretBytes {
+    var secret = try SecretBytes.init(gpa, text.len);
+    errdefer secret.deinit(gpa);
+    secret.resizeWithinCapacity(text.len) catch aegis.assert.never("the owner was made with the text's length");
+    const len = percent.decodeInto(secret.exposeMut(), text, .literal);
+    secret.resizeWithinCapacity(len) catch aegis.assert.never("a decoded text is no longer than the text");
+    return secret;
+}
 
 /// `parts` after `text`'s live bytes, in order: a credential's text built a
 /// piece at a time, held nowhere but in wiped storage.

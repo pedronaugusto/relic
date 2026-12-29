@@ -1705,13 +1705,13 @@ pub const Client = struct {
             // A password in the URL is sent whatever the access mode, as
             // git-lfs sends it.
             if (UrlParts.parse(url)) |parts| {
-                if (parts.password) |password| attempt.header = try credential.basicHeader(c.gpa, parts.user orelse "", password);
+                if (parts.password) |password| attempt.header = try credential.basicHeaderFromUrl(c.gpa, parts.user orelse "", password);
             }
             return attempt;
         }
         const found = try c.credentialUrl(shared, url, operation);
         if (found.inline_auth) |u| {
-            attempt.header = try credential.basicHeader(c.gpa, u.user, u.password);
+            attempt.header = try credential.basicHeaderFromUrl(c.gpa, u.user, u.password);
             return attempt;
         }
         if (try c.netrcAuth(shared, scratch, found.url.?)) |n| {
