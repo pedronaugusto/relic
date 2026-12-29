@@ -304,7 +304,7 @@ const Session = struct {
     }
 
     fn exists(s: *Session, name: []const u8) Error!bool {
-        return try state_file.exists(s.io, s.repo.gitDirectory(), try s.path(name));
+        return state_file.exists(s.io, s.repo.gitDirectory(), try s.path(name));
     }
 
     fn msgnum(s: *Session) Allocator.Error![]const u8 {

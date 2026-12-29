@@ -109,7 +109,7 @@ test "clone --bundle-uri and fetch.bundleURI take bundles before the server as g
     for ([_]Case{ .{ .uri = bundles[0], .name = "one" }, .{ .uri = list, .name = "list" }, .{ .uri = strayed, .name = "strayed" }, .{ .uri = "/nowhere/at/all.bundle", .name = "missing" } }) |case| {
         const by_git = try std.Io.Dir.path.join(arena, &.{ outside, try arena.print("git-{s}", .{case.name}) });
         const by_relic = try std.Io.Dir.path.join(arena, &.{ outside, try arena.print("relic-{s}", .{case.name}) });
-        const said = src.run(io, &.{ "clone", "-q", try arena.print("--bundle-uri={s}", .{case.uri}), url, by_git }) catch |err| return err;
+        const said = try src.run(io, &.{ "clone", "-q", try arena.print("--bundle-uri={s}", .{case.uri}), url, by_git });
         gpa.free(said);
         try out.dir.createDirPath(io, std.Io.Dir.path.basename(by_relic));
         var dir = try out.dir.openDir(io, std.Io.Dir.path.basename(by_relic), .{});

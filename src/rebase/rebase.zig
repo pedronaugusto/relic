@@ -516,7 +516,7 @@ const Run = struct {
     }
 
     fn hasState(r: *Run, comptime name: []const u8) Io.Cancelable!bool {
-        return try state_file.exists(r.io, r.repo.gitDirectory(), r.statePath(name));
+        return state_file.exists(r.io, r.repo.gitDirectory(), r.statePath(name));
     }
 
     fn appendState(r: *Run, comptime name: []const u8, bytes: []const u8) Error!void {

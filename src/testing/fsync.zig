@@ -67,8 +67,8 @@ test "a received pack, its indexes and a ref update are synced as core.fsync say
         var received = try repo.objectDatabase().receivePack(fault_io, &reader, .{});
         defer received.deinit(fault_io);
         const dir_syncs = h.count(.sync_dir) - before_dir;
-        expectSyncs(case.pack, h.syncs() - before_pack - dir_syncs, case) catch |err| return err;
-        expectSyncs(case.pack_dir, dir_syncs, case) catch |err| return err;
+        try expectSyncs(case.pack, h.syncs() - before_pack - dir_syncs, case);
+        try expectSyncs(case.pack_dir, dir_syncs, case);
 
         const before_ref = h.syncs();
         var tx = repo.refStore().begin(gpa, null);
@@ -76,7 +76,7 @@ test "a received pack, its indexes and a ref update are synced as core.fsync say
         try tx.create("refs/heads/synced", .{ .direct = try Oid.parse(.sha1, head) });
         try tx.prepare(fault_io);
         try tx.commit(fault_io, null);
-        expectSyncs(case.ref, h.syncs() - before_ref, case) catch |err| return err;
+        try expectSyncs(case.ref, h.syncs() - before_ref, case);
     }
 }
 
@@ -103,7 +103,7 @@ test "a repack syncs the directory its pack lands in before the loose objects go
         const before_dir = h.count(.sync_dir);
         const report = try repo.objectDatabase().repack(fault_io, .{});
         try expect.equal(@as(u32, 3), report.loose_removed);
-        expectSyncs(case.pack_dir, h.count(.sync_dir) - before_dir, case) catch |err| return err;
+        try expectSyncs(case.pack_dir, h.count(.sync_dir) - before_dir, case);
     }
 }
 

@@ -383,11 +383,7 @@ fn block(script: []const u8, key: []const u8) ?[]const u8 {
         }
         const eol = std.mem.findScalarPos(u8, script, start, '\n') orelse return null;
         const body = eol + 1;
-        var end = body;
-        while (std.mem.findPos(u8, script, end, "\n== ")) |next| {
-            end = next + 1;
-            break;
-        } else end = script.len;
+        const end = if (std.mem.findPos(u8, script, body, "\n== ")) |next| next + 1 else script.len;
         if (std.mem.eql(u8, script[start + 3 .. eol], key)) return script[body..end];
         at = eol;
     }

@@ -1673,12 +1673,9 @@ fn mergeFromDiffs(
             const pos = pairPosition(pairs.items, obj);
             if (!pos.occupied) continue;
             const mp = &pairs.items[pos.index];
-            const one = if (c.old) |e| e.oid else zero;
             const two = if (c.new) |e| e.oid else zero;
             if (two.isZero()) {
                 if (mp.local.eql(unset)) mp.local = zero;
-            } else if (one.isZero()) {
-                mp.local = two;
             } else {
                 mp.local = two;
             }
