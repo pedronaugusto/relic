@@ -408,6 +408,16 @@ fn hideDotFilesOf(config: *const config_mod.Config) ErrorNamespace.Error!fs.Hide
     return if (try config_mod.parseBool(value)) .all else .none;
 }
 
+/// `core.logAllRefUpdates` as git's `git_default_core_config` reads it:
+/// `always` in any case, else a boolean, a name with no value true. `null`
+/// where it is not set.
+fn logRefsOf(config: *const config_mod.Config) ErrorNamespace.Error!?refs_mod.LogPolicy {
+    const entry = config.find("core.logallrefupdates") orelse return null;
+    const value = entry.value orelse return .standard;
+    if (std.ascii.eqlIgnoreCase(value, "always")) return .always;
+    return if (try config_mod.parseBool(value)) .standard else .existing_only;
+}
+
 pub const Settings = struct {
     /// `core.ignoreCase`: the working tree folds case.
     ignore_case: bool,
@@ -436,6 +446,10 @@ pub const Settings = struct {
     config_lock: fs.OnContention,
     /// `core.preferSymlinkRefs`: a symbolic ref written as a symbolic link.
     prefer_symlink_refs: bool,
+    /// `core.logAllRefUpdates`: which ref updates are logged. `null` unset,
+    /// where it goes by whether the repository is bare
+    /// (`Repository.reflogPolicy`).
+    log_refs: ?refs_mod.LogPolicy,
     /// `core.createObject`: how a new loose object takes its name.
     create_object: odb_policy.CreateObject,
     /// git for Windows' `core.hideDotFiles`: what is made hidden. Read on
@@ -488,6 +502,7 @@ pub const Settings = struct {
             .config_lock = try Repository.lockTimeout(config, "core.configlocktimeout", 1000),
             .hide_dot_files = try hideDotFilesOf(config),
             .prefer_symlink_refs = try config.getBool("core.prefersymlinkrefs", false),
+            .log_refs = try logRefsOf(config),
             .create_object = try createObjectOf(config),
             .use_commit_graph = try config.getBool("core.commitgraph", true),
             .max_tree_depth = @intCast(depth),
@@ -2964,8 +2979,7 @@ pub const Repository = struct {
     /// branches; a bare one defaults to writing them only where one already
     /// exists, which is git's rule.
     pub fn reflogPolicy(repo: *const Repository) refs_mod.LogPolicy {
-        if (repo.configuration().get("core.logallrefupdates")) |text| return refs_mod.LogPolicy.parse(text);
-        return if (repo.isBare()) .existing_only else .standard;
+        return repo.data().settings.log_refs orelse if (repo.isBare()) .existing_only else .standard;
     }
 
     /// Begin a ref transaction over this repository.

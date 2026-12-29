@@ -57,23 +57,9 @@ pub const Entry = struct {
 /// `core.logAllRefUpdates` decides, and the three values mean different
 /// things: `false` appends only where a log file already exists, `true`
 /// creates one under `refs/heads`, `refs/remotes`, `refs/notes` and for
-/// `HEAD`, and `always` creates one for anything under `refs/`.
-pub const Policy = enum {
-    never,
-    existing_only,
-    standard,
-    always,
-
-    /// The policy a `core.logAllRefUpdates` value names. A missing setting is
-    /// `standard` in a repository with a working tree and `existing_only` in
-    /// a bare one, which the caller decides.
-    pub fn parse(text: []const u8) Policy {
-        if (std.ascii.eqlIgnoreCase(text, "always")) return .always;
-        if (std.ascii.eqlIgnoreCase(text, "true") or std.ascii.eqlIgnoreCase(text, "yes") or
-            std.ascii.eqlIgnoreCase(text, "on") or std.mem.eql(u8, text, "1")) return .standard;
-        return .existing_only;
-    }
-};
+/// `HEAD`, and `always` creates one for anything under `refs/`. A
+/// repository reads the setting (`Repository.reflogPolicy`).
+pub const Policy = enum { never, existing_only, standard, always };
 
 /// Whether a log should be written for `ref` under `policy`, given whether a
 /// log file is already there.

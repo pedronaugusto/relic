@@ -3062,6 +3062,46 @@ test "a commit-graph is given only where git would read one: shallow, replaced a
     try expect.failure(error.NotABoolean, repo_mod.Repository.open(gpa, io, git.dir, .{}));
 }
 
+test "core.logAllRefUpdates is read as git reads it: always, any boolean, or a value that refuses the repository" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const start = try git.readFile(io, ".git/config");
+    defer gpa.free(start);
+    // A name with no `=`, and every spelling of a boolean, integers too.
+    for ([_][]const u8{ "", " = true", " = YES", " = 1", " = 2", " = -1", " = 1k", " = always", " = ALWAYS", " =", " = false", " = off", " = 0" }, 0..) |value, i| {
+        errdefer std.log.err("logallrefupdates{s}", .{value});
+        const text = try gpa.print("{s}[core]\n\tlogallrefupdates{s}\n", .{ start, value });
+        defer gpa.free(text);
+        try git.writeFile(io, ".git/config", text);
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        const head = (try repo.refStore().readOid(gpa, io, "HEAD")).?;
+        for ([_][]const u8{ "refs/heads", "refs/tags" }) |kind| {
+            var theirs_buffer: [32]u8 = undefined;
+            var ours_buffer: [32]u8 = undefined;
+            const theirs = try std.mem.print(&theirs_buffer, "{s}/git{d}", .{ kind, i });
+            const ours = try std.mem.print(&ours_buffer, "{s}/relic{d}", .{ kind, i });
+            try git.exec(io, &.{ "update-ref", "-m", "made", theirs, "HEAD" });
+            var tx = repo.beginRefs(null);
+            defer tx.deinit(io);
+            try tx.create(ours, .{ .direct = head });
+            try tx.commit(io, .{ .who = fixture_who, .message = "made", .policy = repo.reflogPolicy() });
+            try expect.equal(try repo.refStore().logExists(gpa, io, theirs), try repo.refStore().logExists(gpa, io, ours));
+        }
+    }
+    // A value git dies on refuses the repository.
+    const text = try gpa.print("{s}[core]\n\tlogallrefupdates = perhaps\n", .{start});
+    defer gpa.free(text);
+    try git.writeFile(io, ".git/config", text);
+    var theirs = try git.capture(io, &.{ "update-ref", "refs/heads/never", "HEAD" });
+    defer theirs.deinit(gpa);
+    try std.testing.expect(theirs.code != 0);
+    try expect.failure(error.NotABoolean, repo_mod.Repository.open(gpa, io, git.dir, .{}));
+}
+
 test "the working tree is where core.worktree says, and none where core.bare says there is none, as git has it" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

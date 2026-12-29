@@ -34,6 +34,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.ConfigEdit` gains `replace`. Migration: none where you make one; add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
 - `relic_lfs.api.stripQuery` is gone. Migration: print `transport.url.forMessage(url)` with `{f}`, which leaves out the user part too.
+- `refs.LogPolicy.parse` is gone: `repo.Repository.reflogPolicy` says what `core.logAllRefUpdates` asks for. Migration: call that.
+- `repo.Settings` gains `log_refs`. Migration: none for one from `repo.Repository.settings`.
 - `relic_lfs.custom.Agent` gains the field `end_limit`. Migration: none for one from `relic_lfs.custom.Agent.open`; set `end_limit` in one made by hand.
 
 ### Added
@@ -139,6 +141,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - relic's credential cache daemon (`transport.credential_cache_daemon`) forgets and wipes what it holds as it ends, however it ends, one run by its `InProcess` too.
 - With `core.preferSymlinkRefs`, a ref written as a symbolic link is there whenever its update is canceled: the old one, or the new one with the cancel kept for the task.
 - `refs.Transaction.delete` deletes a ref with a bad name, such as `refs/heads/a..b`, as `git update-ref -d` does, and as `refs.Store.deleteRefs` does.
+- `core.logAllRefUpdates` is read as git reads it: `always`, or any of git's booleans, a name with no value and an integer among them. Any other value refuses the repository with `error.NotABoolean`.
 
 ## [0.32.1] - 2026-12-27
 
