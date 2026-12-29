@@ -329,6 +329,35 @@ test "what is said of a refused request holds neither the user part of its URL n
     }
 }
 
+test "a request the server called authenticated ends at its 401, and nothing is learned of it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Script = struct {
+        fn refused(_: *Scripted, _: Io, asked: Scripted.Asked) lfsapi.Error!Scripted.Answer {
+            if (asked.authorization != null) return error.HttpStatus;
+            return .{ .status = .unauthorized };
+        }
+    };
+    var a = try Asking.init(gpa, io, &.{.{ .name = "helper", .password = "secret" }}, "", Script.refused);
+    defer a.deinit();
+    a.grant();
+    // One host with basic access already, and one whose access nothing says.
+    for ([_][]const u8{ "http://storage.example/objects/a", "http://other.example/objects/a" }, 1..) |url, requests| {
+        try expect.failure(error.AuthenticationFailed, a.scripted.client.send(io, .{ .method = .GET, .url = url, .authenticated = true }));
+        try expect.equal(requests, a.scripted.requests);
+        try expect.equal(@as(usize, 0), a.scripted.open);
+    }
+    const said = try a.scripted.client.message(io, gpa);
+    defer gpa.free(said);
+    try testing.expectEqualStrings("HTTP 401 from http://other.example/objects/a", said);
+    const log = try a.log("helper");
+    defer gpa.free(log);
+    try testing.expectEqualStrings("", log);
+    var guard = try a.scripted.client.shared.acquire(io);
+    defer guard.deinit(io);
+    try expect.equal(@as(usize, 0), guard.value().learned.items.len);
+}
+
 test "a body that goes out again is counted once" {
     const gpa = testing.allocator;
     const io = testing.io;

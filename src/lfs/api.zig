@@ -1469,7 +1469,8 @@ pub const Client = struct {
         /// `git-lfs-authenticate` answer a refusal ends; `null` reads the
         /// method, as git-lfs does for the credential.
         operation: ?Operation = null,
-        /// The server said the request needs no credential of ours.
+        /// The server said the request needs no credential of ours: none is
+        /// sent, and a 401 to it is the end of the request.
         authenticated: bool = false,
         /// The URL whose `lfs.<url>.access` decides whether a credential is
         /// sent. The request's own when `null`.
@@ -1568,11 +1569,12 @@ pub const Client = struct {
             // request's own too: git-lfs adds it before it looks for a
             // credential, and then asks for none.
             const carried = has_auth or hasHeader(try c.extraHeaders(scratch, try stripUserinfo(scratch, url)), "authorization");
+            const whose: Authorization = if (carried) .request else if (request.authenticated) .server else .client;
             var attempt: Attempt = blk: {
                 var guard = try c.shared.acquire(io);
                 defer guard.deinit(io);
                 const shared = guard.value();
-                break :blk try c.authorize(shared, scratch, io, url, access_url, operation, request.authenticated or carried, refusal);
+                break :blk try c.authorize(shared, scratch, io, url, access_url, operation, whose, refusal);
             };
             defer attempt.deinit(c.gpa);
 
@@ -1588,7 +1590,7 @@ pub const Client = struct {
             };
             const status = ex.status();
             if (status == .unauthorized) {
-                try c.refused(scratch, io, ex, url, access_url, request.operation orelse operation, carried, &attempt, &refusal);
+                try c.refused(scratch, io, ex, url, access_url, request.operation orelse operation, whose, &attempt, &refusal);
                 continue;
             }
             if (status.class() == .success) {
@@ -1652,6 +1654,18 @@ pub const Client = struct {
         attempts: u8 = 0,
     };
 
+    /// Who sees to a request's authorization.
+    const Authorization = enum {
+        /// The client: a URL's own, `.netrc`'s or the helpers'.
+        client,
+        /// The request, which carries a header: an action's,
+        /// `git-lfs-authenticate`'s, or `http.<url>.extraHeader`'s.
+        request,
+        /// The server, which called the request authenticated
+        /// (`Request.authenticated`): nothing is sent.
+        server,
+    };
+
     /// What one attempt of a request is sent with.
     const Attempt = struct {
         /// Its own copy, wiped when the attempt is let go: the credential
@@ -1684,10 +1698,10 @@ pub const Client = struct {
     };
 
     /// The authorization for an attempt at `url`, as git-lfs chooses it:
-    /// none when the request carries its own (`carried`), from the server or
-    /// from `http.<url>.extraHeader`; under basic access a URL's own, else
-    /// `.netrc`'s, else the helpers', told the last refusal's challenges;
-    /// under none, only a password written in the URL. Holds `c.shared`.
+    /// none unless it is the client's to see to (`whose`); under basic
+    /// access a URL's own, else `.netrc`'s, else the helpers', told the last
+    /// refusal's challenges; under none, only a password written in the URL.
+    /// Holds `c.shared`.
     fn authorize(
         c: *Client,
         shared: *Shared,
@@ -1696,11 +1710,11 @@ pub const Client = struct {
         url: []const u8,
         access_url: []const u8,
         operation: Operation,
-        carried: bool,
+        whose: Authorization,
         refusal: Refusal,
     ) ErrorNamespace.Error!Attempt {
         var attempt: Attempt = .{ .access = try c.accessFor(shared, access_url) };
-        if (carried) return attempt;
+        if (whose != .client) return attempt;
         if (attempt.access != .basic) {
             // A password in the URL is sent whatever the access mode, as
             // git-lfs sends it.
@@ -1765,8 +1779,9 @@ pub const Client = struct {
     /// A 401 to `attempt`: its credential rejected, unless another task has
     /// had it refused already, and the next attempt prepared — another
     /// `.netrc` host, basic access, or another credential — or the request
-    /// failed, after three credentials or a header of the request's own
-    /// (`carried`); what `git-lfs-authenticate` handed over, `operation`'s
+    /// failed: after three credentials, and at once where the authorization
+    /// was not the client's to see to (`whose`), of which nothing is
+    /// learned. What `git-lfs-authenticate` handed over, `operation`'s
     /// requests are not sent with again.
     fn refused(
         c: *Client,
@@ -1776,7 +1791,7 @@ pub const Client = struct {
         url: []const u8,
         access_url: []const u8,
         operation: Operation,
-        carried: bool,
+        whose: Authorization,
         attempt: *const Attempt,
         refusal: *Refusal,
     ) ErrorNamespace.Error!void {
@@ -1799,11 +1814,11 @@ pub const Client = struct {
             try shared.netrc_refused.append(c.gpa, try shared.arena.allocator().dupe(u8, h));
             return;
         }
-        if (carried) {
+        if (whose != .client) {
             // A header the server itself handed over — an action's, or
             // git-lfs-authenticate's — or one configured, that it does not
-            // take.
-            dropSshAuth(shared, operation);
+            // take, or a request it said needs none.
+            if (whose == .request) dropSshAuth(shared, operation);
             try c.describeRefusal(.refused, 401, url, refusal.said, null);
             return c.fail("HTTP 401 from {f}", io, .{url_mod.forMessage(url)}, error.AuthenticationFailed);
         }

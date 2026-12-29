@@ -114,6 +114,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A URL in a message holds neither its user part, `user:password@` or a token in its place, nor its query: in every message of `relic_lfs`, in `transport.auth.Failure.url`, and in the warnings about a bundle URI, an alternate of a dumb HTTP server and a promisor remote. Where a URL is written so that a password in it has no certain end, only its scheme is shown.
 - The user and the password in a Git LFS URL are sent decoded, as git sends a remote's: `p%40ss` as `p@ss`. An escape that is none, and `%00`, are sent as they are written.
 - `worktree.ignore.Checker` reads a directory's `.gitignore` once the directory is there, however often a path below it was asked about before, and none below a link in the middle of a path, as git follows none.
+- A Git LFS transfer that the server called authenticated and answers with a 401 fails at that answer, once an attempt, and no `lfs.<url>.access` is written for it.
 
 ## [0.32.1] - 2026-12-27
 
