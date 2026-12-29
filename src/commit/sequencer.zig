@@ -1155,8 +1155,10 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
 /// working tree back to where it began -- unless something else has moved
 /// `HEAD` since the sequence last did, in which case `HEAD` is left where it
 /// is, as git leaves it. The state goes either way.
-pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: ResetOptions) Self.Error!void {
+pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: ResetOptions) Self.Error!void {
     try initConfig(repo);
+    var options = given;
+    options.target_name = null;
     const text = (try state_file.read(gpa, io, repo.gitDirectory(), head_path)) orelse {
         if (!try under_way.isPicking(io, repo)) return error.NoSequencerInProgress;
         return resetMerge(gpa, io, repo, try currentHead(gpa, io, repo), options);
@@ -1208,6 +1210,11 @@ pub const ResetOptions = struct {
     /// has them, and the `reference-transaction` hook, told of `ORIG_HEAD`,
     /// `HEAD` and the root refs removed.
     grants: Grants,
+    /// What the reflog says `resetMerge` moved to, as git writes there what
+    /// the person typed: `topic`, `HEAD~2`. With `null` it is the commit's
+    /// name, or `HEAD` without a target. An abort names the commit whatever
+    /// this says.
+    target_name: ?[]const u8 = null,
 };
 
 /// `git reset --merge <commit>`, `HEAD` when `target` is `null`: the index
@@ -1227,18 +1234,15 @@ pub fn resetMerge(
     defer head.deinit(gpa);
     const current = head.oid orelse return error.UnbornBranch;
     const to = target orelse current;
+    var hex: [hash.max_hex_len]u8 = undefined;
+    const log = try gpa.print("reset: moving to {s}", .{options.target_name orelse if (target) |oid| oid.hex(&hex) else "HEAD"});
+    defer gpa.free(log);
     var locked_index = try repo.lockIndex(io);
     defer locked_index.deinit(io);
     const index = &locked_index.index;
     try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, to), .mode = .merge, .blocked = blocked, .grants = options.grants });
     try locked_index.commit(io);
     try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = current, .hooks = options.grants.hooks });
-    var buf: ["reset: moving to ".len + hash.max_hex_len]u8 = undefined;
-    var hex: [hash.max_hex_len]u8 = undefined;
-    const log = if (target) |oid|
-        std.mem.print(&buf, "reset: moving to {s}", .{oid.hex(&hex)}) catch aegis.assert.never("the buffer is the words and the longest hex name")
-    else
-        "reset: moving to HEAD";
     try head_mod.advance(io, repo, head, to, .{ .who = who, .message = log, .hooks = options.grants.hooks });
     try removeBranchState(io, repo, who, options.grants.hooks);
 }

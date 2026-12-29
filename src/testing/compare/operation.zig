@@ -510,7 +510,7 @@ fn resetTo(gpa: Allocator, io: Io, repo: *Repository, mode: Op.Mode, name: []con
     defer head.deinit(gpa);
     const current = head.oid orelse return error.UnbornBranch;
     const to = if (std.mem.eql(u8, name, "HEAD")) current else try named(gpa, io, repo, "refs/heads/topic");
-    if (mode == .merge) return sequencer.resetMerge(gpa, io, repo, if (to.eql(current)) null else to, .{ .who = who, .grants = grants });
+    if (mode == .merge) return sequencer.resetMerge(gpa, io, repo, if (to.eql(current)) null else to, .{ .who = who, .grants = grants, .target_name = name });
     if (mode == .soft) {
         // git resets nothing softly while a merge waits or a path is in
         // conflict.

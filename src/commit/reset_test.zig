@@ -404,13 +404,17 @@ test "a reset in a sparse checkout keeps what is outside the cone off the disk, 
         // To a commit whose changes are on both sides of the cone.
         const topic = try pair.ours.line(io, &.{ "rev-parse", "topic" });
         defer gpa.free(topic);
-        try pair.git.exec(io, &.{ "reset", "-q", "--merge", topic });
-        {
-            var repo = try pair.open(io);
-            defer repo.deinit(io);
-            try sequencer.resetMerge(gpa, io, &repo, try hash.Oid.parse(.sha1, topic), .{ .who = history.who, .grants = .none });
+        // The log says it as the person did: by the commit's name, and then
+        // by a branch's, which it is on already.
+        for ([_]?[]const u8{ null, "topic" }) |name| {
+            try pair.git.exec(io, &.{ "reset", "-q", "--merge", name orelse topic });
+            {
+                var repo = try pair.open(io);
+                defer repo.deinit(io);
+                try sequencer.resetMerge(gpa, io, &repo, try hash.Oid.parse(.sha1, topic), .{ .who = history.who, .grants = .none, .target_name = name });
+            }
+            try history.expectSameState(&pair, io, &.{"ORIG_HEAD"}, &main_logs);
         }
-        try history.expectSameState(&pair, io, &.{"ORIG_HEAD"}, &main_logs);
         try expect.failure(error.FileNotFound, pair.ours.dir.statFile(io, "b", .{}));
         try expectFile(io, &pair.ours, "a/new", "new\n");
     }

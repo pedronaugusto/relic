@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.merging.Options.not_put_back`, and `submodule.MergeOptions.not_put_back` for a merge inside a submodule, lists the files a stopped merge could not put back, a `merge.three_way.NotPutBack`.
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
 - `worktree.engine.AddOptions.sparse` is `git add --sparse`: what a sparse checkout leaves out is staged too. `worktree.engine.AddOutcome.outside_sparse` counts the new files and repositories left alone.
+- `commit.sequencer.ResetOptions.target_name` is what the reflog says a merge reset moved to, as `git reset --merge topic` says `topic`.
 
 ### Changed
 
