@@ -885,9 +885,7 @@ const Walker = struct {
     /// Whether the sparse patterns leave `path` out, asked of it as of a
     /// file, a submodule too, as git's `path_in_sparse_checkout` is.
     fn outside(w: *const Walker, path: []const u8) bool {
-        if (w.options.sparse) return false;
-        const patterns = w.options.rules.sparse orelse return false;
-        return !patterns.includes(path, .file);
+        return !w.options.sparse and sparse.leavesOut(w.options.rules.sparse, path);
     }
 
     /// `outside` for a repository the index has nothing for, which git asks
@@ -2981,11 +2979,9 @@ fn takeLeftOut(
             entry.path = path;
             if (inputs.force) if (inputs.left_out.patterns) |patterns| if (patterns.includes(path, .file)) break :out false;
             break :out try staysOut(io, wt, old.*, inputs.left_out.strays);
-        } else if (inputs.left_out.patterns) |patterns|
+        } else
             // A conflicted path has files on the disk, and is written.
-            unmergedEntry(inputs.index, path) == null and !patterns.includes(path, .file)
-        else
-            false;
+            unmergedEntry(inputs.index, path) == null and sparse.leavesOut(inputs.left_out.patterns, path);
         if (out) {
             try staying.append(arena, entry);
         } else {
@@ -3634,7 +3630,7 @@ fn keeps(index: *const Index, path: []const u8, want: TreeEntry) bool {
 fn leavesSkipped(index: *const Index, path: []const u8, want: TreeEntry, left_out: ?LeftOut) bool {
     if (!keeps(index, path, want) or !index.find(path).?.skip_worktree) return false;
     const patterns = (left_out orelse return true).patterns orelse return true;
-    return !patterns.includes(path, .file);
+    return sparse.leavesOut(patterns, path);
 }
 
 /// What a checkout does at the paths the index has as the tree has them.
