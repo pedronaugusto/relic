@@ -200,7 +200,7 @@
       "rules": [
         "A009"
       ],
-      "reason": "the ref store's input seam: the loose refs and the symbolic links that stand for them, packed-refs and the reftable tables' headers, footers and blocks are read here, each held to a limit named there (a caller's buffer, 256 MiB for a file read whole, a block's most for a table); everything else in the ref store parses the bytes it hands back"
+      "reason": "the ref store's input seam: the loose refs and the symbolic links that stand for them, packed-refs and the reftable tables' headers, footers and blocks are read here, each held to a limit named there (a caller's buffer, 16 MiB for a reftable's list, 256 MiB for any other file read whole, a block's most for a table); everything else in the ref store parses the bytes it hands back"
     },
     {
       "file": "src/repo/input.zig",

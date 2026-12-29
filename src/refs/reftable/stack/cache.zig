@@ -39,6 +39,7 @@ const hash = @import("../../../hash/hash.zig");
 const object = @import("../../../object/object.zig");
 const fs = @import("../../../fs/fs.zig");
 const disk_names = @import("../../../fs.zig").disk_names;
+const input = @import("../../input.zig");
 const reftable = @import("../table.zig");
 const reflog = @import("../../reflog.zig");
 const ref_names = @import("../../../names.zig").ref;
@@ -115,7 +116,7 @@ pub const Stack = struct {
         var stack: Stack = .empty(gpa, io, kind);
         errdefer stack.arena.deinit();
         const arena = stack.arena.allocator();
-        const text = (try fs.readFileAlloc(arena, io, dir, "tables.list", 1 << 24)) orelse {
+        const text = (try input.tablesList(io, dir, "tables.list", arena)) orelse {
             if (old) |o| o.closeUnclaimed(&.{});
             return stack;
         };

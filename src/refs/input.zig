@@ -14,11 +14,15 @@ const Io = std.Io;
 pub const Limit = enum {
     /// `packed-refs`, which git reads whole: 256 MiB holds millions of refs.
     packed_refs,
+    /// A reftable's `tables.list`, by whichever part of the ref store reads
+    /// it: 16 MiB holds hundreds of thousands of tables.
+    tables_list,
     /// Any file of a ref store read whole, as a test's before and after of the store.
     store_file,
 
     fn bytes(limit: Limit) usize {
         return switch (limit) {
+            .tables_list => 1 << 24,
             .packed_refs, .store_file => 1 << 28,
         };
     }
@@ -64,11 +68,36 @@ pub fn whole(io: Io, dir: Io.Dir, path: []const u8, gpa: Allocator, limit: Limit
     return aegis.own.readFile(io, dir, path, gpa, .fromRaw(limit.bytes()));
 }
 
+/// The reftable's list at `path` under `dir`, the caller's, or `null` where there is none.
+pub fn tablesList(io: Io, dir: Io.Dir, path: []const u8, gpa: Allocator) aegis.own.ReadFileError!?[]u8 {
+    return whole(io, dir, path, gpa, .tables_list) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.IsDir => return null,
+        else => |e| return e,
+    };
+}
+
 /// The bytes of a table's file, `held`, at `offset` into `buffer`, at most `max_table_read` of
 /// them; how many it read, fewer where the file ends first.
 pub fn table(io: Io, held: aegis.own.Unowned(Io.File), buffer: []u8, offset: u64) Io.File.ReadPositionalError!usize {
     aegis.assert.invariant(buffer.len <= max_table_read, "a table is read a block at most at a time");
     return held.get().readPositionalAll(io, buffer, offset);
+}
+
+test "a tables.list of 16 MiB is read whole and a longer one refused, and none is none" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expect.equal(@as(?[]u8, null), try tablesList(io, tmp.dir, "tables.list", gpa));
+    const most = try gpa.alloc(u8, (1 << 24) + 1);
+    defer gpa.free(most);
+    @memset(most, '\n');
+    try tmp.dir.writeFile(io, .{ .sub_path = "tables.list", .data = most[0 .. 1 << 24] });
+    const bytes = (try tablesList(io, tmp.dir, "tables.list", gpa)).?;
+    defer gpa.free(bytes);
+    try expect.equal(@as(usize, 1 << 24), bytes.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tables.list", .data = most });
+    try expect.failure(error.StreamTooLong, tablesList(io, tmp.dir, "tables.list", gpa));
 }
 
 test "each read is the file's bytes, no more than its limit takes" {

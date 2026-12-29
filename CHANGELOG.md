@@ -145,6 +145,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `core.logAllRefUpdates` is read as git reads it: `always`, or any of git's booleans, a name with no value and an integer among them. Any other value refuses the repository with `error.NotABoolean`.
 - In a reftable, a symbolic ref that names a ref with a name of more than 1,024 bytes is updated and logged like any other, as git does it.
 - A branch moved by its own name moves although `HEAD` goes from it to another branch meanwhile, in both ref formats: `HEAD`'s log then has no line of it. An update asked for through `HEAD` is refused there, with `error.ExpectedValueMismatch`.
+- A reftable whose `tables.list` is longer than 1 MiB is compacted: one limit, 16 MiB, holds wherever the list is read.
 
 ## [0.32.1] - 2026-12-27
 

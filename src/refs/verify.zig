@@ -24,6 +24,7 @@ const decimal = @import("../text.zig").decimal;
 const names = @import("../names.zig").ref;
 const fsck = @import("../object/fsck.zig");
 const refs = @import("refs.zig");
+const input = @import("input.zig");
 const stack_engine = @import("reftable/stack/transaction.zig");
 
 const Kind = hash.Kind;
@@ -372,7 +373,7 @@ const Checker = struct {
     /// `reftable_be_fsck`: the stack's table names, then every ref it holds.
     fn reftableStack(c: *Checker) Error!void {
         const dir = if (c.options.worktree == null) c.store.commonDir() else c.store.gitDir();
-        if (try fs.readFileAlloc(c.a, c.io, dir, "reftable/tables.list", 1 << 24)) |list| {
+        if (try input.tablesList(c.io, dir, "reftable/tables.list", c.a)) |list| {
             var tables = std.mem.splitScalar(u8, list, '\n');
             while (tables.next()) |table| {
                 if (table.len == 0) continue;
