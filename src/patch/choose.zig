@@ -14,8 +14,9 @@ const labels = @import("../diff/labels.zig");
 
 /// Errors from `lines` and `choose`.
 pub const Error = Allocator.Error || error{
-    /// The file's change is a binary one, which has no lines: it is applied
-    /// whole or not at all.
+    /// The file's change is a binary one, which has no lines, or some were
+    /// chosen of a symbolic link's or a submodule's, whose text is one
+    /// target or one commit: it is applied whole or not at all.
     NotByLines,
     /// A hunk numbers its lines past 2^32, which no text of 1023 MiB has.
     LineNumberTooLarge,
@@ -115,7 +116,9 @@ fn lineLen(text: []const u8) usize {
 /// hunk with nothing chosen in it goes. The file is made, renamed, copied or
 /// changed in mode with the first line chosen, and deleted only with all of
 /// them. With none chosen the patch is empty, and there is nothing to apply;
-/// a file that has no lines keeps the whole of its patch.
+/// a file that has no lines keeps the whole of its patch. A symbolic link's
+/// change and a submodule's is taken with all of its lines or with none, and
+/// anything between is `error.NotByLines`.
 ///
 /// Where the old file's last line has no ending and a line chosen comes
 /// after it, the patch gives it one, the first that a line of the patch has.
@@ -124,9 +127,13 @@ pub fn choose(gpa: Allocator, file: *const patch.FilePatch, chosen: *const hunks
     defer all.deinit();
     chosen.assertFor(all.lines);
     if (all.lines.len != 0 and !chosen.hasAny(all.lines)) return gpa.dupe(u8, "");
+    const whole = chosen.hasAll(all.lines);
+    if (!whole) for ([_]patch.Mode{ file.old_mode, file.new_mode }) |mode| {
+        if (patch.isSymlink(mode) or patch.isGitlink(mode)) return error.NotByLines;
+    };
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try writeHeader(gpa, &out, file, chosen.hasAll(all.lines), all.lines.len != 0);
+    try writeHeader(gpa, &out, file, whole, all.lines.len != 0);
     // How many lines the hunks before have added to the file, less those
     // they took.
     var shift: i64 = 0;

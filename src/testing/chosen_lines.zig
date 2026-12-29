@@ -382,3 +382,56 @@ test "a plain diff is taken in part as one with git's headers is" {
     chosen.toggle(0);
     try expectText("--- a/f\n+++ b/f\n@@ -1,2 +1,1 @@\n a\n-b\n", try choosing.choose(gpa, &parsed.files[0], &chosen));
 }
+
+test "a symbolic link's change and a submodule's is taken whole or not at all" {
+    const ones: [40]u8 = @splat('1');
+    const twos: [40]u8 = @splat('2');
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    // By the index alone, for a system that makes no links.
+    try git.writeFile(io, "old", "old");
+    try git.writeFile(io, "new", "new");
+    const old = try git.line(io, &.{ "hash-object", "-w", "old" });
+    defer gpa.free(old);
+    const new = try git.line(io, &.{ "hash-object", "-w", "new" });
+    defer gpa.free(new);
+    for ([_][2][]const u8{ .{ old, &ones }, .{ new, &twos } }, 0..) |side, i| {
+        const link = try gpa.print("120000,{s},link", .{side[0]});
+        defer gpa.free(link);
+        const sub = try gpa.print("160000,{s},sub", .{side[1]});
+        defer gpa.free(sub);
+        try git.exec(io, &.{ "update-index", "--add", "--cacheinfo", link, "--cacheinfo", sub });
+        if (i == 0) try git.exec(io, &.{ "commit", "-q", "-m", "old" });
+    }
+    const staged = try git.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(staged);
+    const theirs = try git.run(io, &.{ "diff", "--cached", "--no-ext-diff", "--submodule=short", "HEAD" });
+    defer gpa.free(theirs);
+    var parsed = try patch.parse(gpa, theirs, .{});
+    defer parsed.deinit();
+    try expect.equal(2, parsed.files.len);
+    try git.exec(io, &.{ "reset", "-q" });
+    for (parsed.files) |*file| {
+        errdefer std.debug.print("{s}\n", .{file.name()});
+        var listed = try choosing.lines(gpa, file);
+        defer listed.deinit();
+        try expect.equal(2, listed.lines.len);
+        for ([_]u32{ 0, 1 }) |i| {
+            var one: Chosen = try .none(gpa, listed.lines);
+            defer one.deinit(gpa);
+            one.toggle(i);
+            try expect.failure(error.NotByLines, choosing.choose(gpa, file, &one));
+        }
+        var none: Chosen = try .none(gpa, listed.lines);
+        defer none.deinit(gpa);
+        try expectText("", try choosing.choose(gpa, file, &none));
+        var all: Chosen = try .all(gpa, listed.lines);
+        defer all.deinit(gpa);
+        const whole = try choosing.choose(gpa, file, &all);
+        defer gpa.free(whole);
+        gpa.free(try git.runInput(io, &.{ "apply", "--cached", "-" }, whole));
+    }
+    const applied = try git.run(io, &.{ "ls-files", "-s" });
+    defer gpa.free(applied);
+    try std.testing.expectEqualStrings(staged, applied);
+}
