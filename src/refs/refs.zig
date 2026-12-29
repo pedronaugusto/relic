@@ -2380,9 +2380,11 @@ pub const Transaction = struct {
     /// their locks are held: each still names the next ref of its chain,
     /// and the ref at the end is still not symbolic. git reads them under
     /// their locks; a `HEAD` a concurrent checkout retargeted in between
-    /// would otherwise have the branch it left moved.
+    /// would otherwise have the branch it left moved. A `HEAD` that only
+    /// `follows` a branch moved by its own name is no part of what the
+    /// caller asked: once it names another, the move is not `HEAD`'s to log.
     fn checkSplitUnchanged(tx: *Transaction, io: Io) TransactionError!void {
-        for (tx.edits.items) |e| {
+        for (tx.edits.items) |*e| {
             const own_new_symbolic = if (e.new) |n| n == .symbolic else false;
             if (e.via == null and (!e.deref or own_new_symbolic)) continue;
             const own = try tx.store.readOwnValue(tx.gpa, io, e.ref);
@@ -2395,6 +2397,10 @@ pub const Transaction = struct {
                 if (target != null) return error.ExpectedValueMismatch;
                 continue;
             };
+            if (e.follows) {
+                e.rejected = target == null or !std.mem.eql(u8, target.?, tx.edits.items[at].name);
+                continue;
+            }
             const next = target orelse return error.ExpectedValueMismatch;
             // The end of the chain, or another ref on the way to it.
             const met = tx.by_name.get(next) orelse return error.ExpectedValueMismatch;
@@ -2582,6 +2588,7 @@ pub const Transaction = struct {
             .new = e.new,
             .expected = .any,
             .via = at,
+            .follows = true,
         });
     }
 
@@ -3551,6 +3558,52 @@ test "an update through HEAD is refused when HEAD moves between the split and th
     try expect.failure(error.ExpectedValueMismatch, tx.lockAndCheck(io));
     const main = (try store.read(gpa, io, "refs/heads/main")).?;
     try std.testing.expect(main.direct.eql(try Oid.parse(.sha1, &@as([40]u8, @splat('1')))));
+}
+
+test "a branch moved by its own name moves while HEAD goes to another branch, and HEAD's log says nothing of it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    const two = try Oid.parse(.sha1, &@as([40]u8, @splat('2')));
+    const log: LogMessage = .{ .who = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 }, .message = "moved" };
+    for ([_]Format{ .files, .reftable }) |format| for ([_]bool{ false, true }) |leaves| {
+        errdefer std.log.err("{t}, HEAD leaves: {}", .{ format, leaves });
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try create(io, tmp.dir, format, .{});
+        var store: Store = try .init(gpa, .sha1, tmp.dir, tmp.dir, .{ .format = format });
+        defer store.deinit();
+        for ([_][]const u8{ "refs/heads/main", "refs/heads/other" }) |name| {
+            var made = store.begin(gpa, null);
+            defer made.deinit(io);
+            try made.create(name, .{ .direct = one });
+            try made.commit(io, null);
+        }
+        var attached = store.begin(gpa, null);
+        defer attached.deinit(io);
+        try attached.change("HEAD", .{ .symbolic = "refs/heads/main" }, .any, .{ .no_deref = true });
+        try attached.commit(io, null);
+
+        var tx = store.begin(gpa, null);
+        defer tx.deinit(io);
+        try tx.update("refs/heads/main", .{ .direct = two }, .{ .matches = one });
+        try tx.splitSymbolic(io);
+        // A checkout elsewhere moves HEAD to another branch.
+        if (leaves) {
+            var elsewhere = store.begin(gpa, null);
+            defer elsewhere.deinit(io);
+            try elsewhere.change("HEAD", .{ .symbolic = "refs/heads/other" }, .any, .{ .no_deref = true });
+            try elsewhere.commit(io, null);
+        }
+        try tx.lockAndCheck(io);
+        try tx.commit(io, log);
+        try std.testing.expect((try store.read(gpa, io, "refs/heads/main")).?.direct.eql(two));
+        for ([_][]const u8{ "refs/heads/main", "HEAD" }, [_]usize{ 1, if (leaves) 0 else 1 }) |name, count| {
+            var entries = try store.readLog(gpa, io, name);
+            defer entries.deinit();
+            try expect.equal(count, entries.entries.len);
+        }
+    };
 }
 
 test "a ref name ending in .lock is refused" {

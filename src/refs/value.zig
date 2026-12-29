@@ -291,6 +291,11 @@ pub const Edit = struct {
     /// log gains the line, and its own value is left alone. The line's
     /// values are those of the edit at `via`.
     via: ?usize = null,
+    /// Set by `prepare` with `via` on a `HEAD` that is there only because it
+    /// names the branch at `via`: one that names another by the time its
+    /// lock is held is left out, where a symbolic ref the caller's edit went
+    /// through refuses the transaction.
+    follows: bool = false,
     /// Set by `prepare` when the ref is not symbolic and already holds the
     /// new value: git's no-op update, which writes neither the ref nor a
     /// log line for it (a ref logged through it still gains its line).
@@ -303,8 +308,8 @@ pub const Edit = struct {
     /// edit it was split from, whose name git's messages give.
     origin: ?usize = null,
     /// Set by `prepare` when a transaction that allows failure refused
-    /// this edit: it is left out of the commit, and so is every ref
-    /// logged through it.
+    /// this edit, or its ref no longer `follows` the one at `via`: it is
+    /// left out of the commit, and so is every ref logged through it.
     rejected: bool = false,
 };
 

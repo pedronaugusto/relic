@@ -36,6 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.api.stripQuery` is gone. Migration: print `transport.url.forMessage(url)` with `{f}`, which leaves out the user part too.
 - `refs.LogPolicy.parse` is gone: `repo.Repository.reflogPolicy` says what `core.logAllRefUpdates` asks for. Migration: call that.
 - `repo.Settings` gains `log_refs`. Migration: none for one from `repo.Repository.settings`.
+- `refs.Transaction.Edit` gains `follows`. Migration: none where the transaction makes the edits; every field added has a default.
 - `relic_lfs.custom.Agent` gains the field `end_limit`. Migration: none for one from `relic_lfs.custom.Agent.open`; set `end_limit` in one made by hand.
 
 ### Added
@@ -143,6 +144,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.Transaction.delete` deletes a ref with a bad name, such as `refs/heads/a..b`, as `git update-ref -d` does, and as `refs.Store.deleteRefs` does.
 - `core.logAllRefUpdates` is read as git reads it: `always`, or any of git's booleans, a name with no value and an integer among them. Any other value refuses the repository with `error.NotABoolean`.
 - In a reftable, a symbolic ref that names a ref with a name of more than 1,024 bytes is updated and logged like any other, as git does it.
+- A branch moved by its own name moves although `HEAD` goes from it to another branch meanwhile, in both ref formats: `HEAD`'s log then has no line of it. An update asked for through `HEAD` is refused there, with `error.ExpectedValueMismatch`.
 
 ## [0.32.1] - 2026-12-27
 
