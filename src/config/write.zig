@@ -2,7 +2,9 @@
 //! `repo_config_set_multivar_in_file_gently` writes it: take `<file>.lock`,
 //! read the file again under it, apply only the edits asked for to its
 //! lossless form, keep its mode, and put the result in its place. What
-//! another process wrote since this one read the file stays.
+//! another process wrote since this one read the file stays. Edits worked
+//! out from what the file said say so (`prepareSeen`), and are not applied
+//! to a file that says something else.
 //!
 //! Reached only from `config` and `repo`: `Repository.writeConfig` is the
 //! one public way to write a repository's configuration, and it checks the
@@ -45,6 +47,13 @@ pub const Edit = union(enum) {
 pub const Error = errors: {
     break :errors config.Config.SectionError || fs.LockError || fs.CommitError ||
         aegis.own.ReadFileError;
+};
+
+/// Errors from `prepareSeen`.
+pub const SeenError = Error || error{
+    /// The file no longer holds what the edits were worked out from:
+    /// another process wrote it since. Nothing is written.
+    ConfigChanged,
 };
 
 /// What a write did beside setting values.
@@ -124,6 +133,43 @@ pub fn prepare(
     lock_options: LockOptions,
     edits: []const Edit,
 ) Error!Pending {
+    return prepareOver(gpa, io, dir, sub_path, level, lock_options, null, edits) catch |err| switch (err) {
+        error.ConfigChanged => aegis.assert.never("nothing was expected of the file"),
+        else => |e| return e,
+    };
+}
+
+/// `prepare`, for edits that rest on what the file said: a section it has or
+/// has not, the value an edit takes out, how many there are of a setting.
+/// `seen` is the file's whole text as the caller read it, empty for one that
+/// was not there, and the text read under the lock must be the same, so
+/// everything the caller saw in it still holds when the edits are applied,
+/// and until `Pending.commit` puts them in place or `Pending.deinit` lets
+/// the lock go. A file that differs is `ConfigChanged`: read it again and
+/// work the edits out again.
+pub fn prepareSeen(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    sub_path: []const u8,
+    level: config.Level,
+    lock_options: LockOptions,
+    seen: []const u8,
+    edits: []const Edit,
+) SeenError!Pending {
+    return prepareOver(gpa, io, dir, sub_path, level, lock_options, seen, edits);
+}
+
+fn prepareOver(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    sub_path: []const u8,
+    level: config.Level,
+    lock_options: LockOptions,
+    seen: ?[]const u8,
+    edits: []const Edit,
+) SeenError!Pending {
     for (edits) |edit| switch (edit) {
         .set => |e| _ = try config.checkKey(e.name),
         .unset => |e| _ = try config.checkKey(e.name),
@@ -138,6 +184,7 @@ pub fn prepare(
 
     const text = (try fs.readFileNoDirectory(gpa, io, dir, sub_path, config.max_file_bytes)) orelse try gpa.alloc(u8, 0);
     defer gpa.free(text);
+    if (seen) |was| if (!std.mem.eql(u8, was, text)) return error.ConfigChanged;
     var file = try config.Config.parseText(gpa, text, level);
     defer file.deinit();
     // The one file read is the one written.
@@ -213,6 +260,40 @@ test "an edit lands in the file as it is under the lock, every other line kept" 
     // A key git refuses is refused before the lock is taken.
     try expect.failure(error.InvalidKey, editFile(gpa, io, tmp.dir, "config", .local, .{}, &.{.{ .set = .{ .name = "nodot", .value = "x" } }}));
     try expect.failure(error.FileNotFound, tmp.dir.access(io, "config.lock", .{}));
+}
+
+test "edits worked out from a file are applied only while it holds what was seen, and hold until they are in place" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const seen = "[remote \"o\"]\n\turl = a\n";
+    const added = seen ++ "\turl = b\n";
+    const edits = [_]Edit{.{ .rename_section = .{ .old = "remote.o", .new = "remote.n" } }};
+    var buf: [256]u8 = undefined;
+
+    // A file that is not there yet was seen as an empty one.
+    try expect.failure(error.ConfigChanged, prepareSeen(gpa, io, tmp.dir, "config", .local, .{}, seen, &edits));
+    {
+        var pending = try prepareSeen(gpa, io, tmp.dir, "config", .local, .{}, "", &.{.{ .set = .{ .name = "remote.o.url", .value = "a" } }});
+        defer pending.deinit(io);
+        try pending.commit(io);
+    }
+    try std.testing.expectEqualStrings(seen, try tmp.dir.readFile(io, "config", &buf));
+
+    // Any other text is refused, the file as it was and its lock let go.
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = added });
+    try expect.failure(error.ConfigChanged, prepareSeen(gpa, io, tmp.dir, "config", .local, .{}, seen, &edits));
+    try std.testing.expectEqualStrings(added, try tmp.dir.readFile(io, "config", &buf));
+    try expect.failure(error.FileNotFound, tmp.dir.access(io, "config.lock", .{}));
+
+    // From the check to the commit the lock keeps every other writer out.
+    var pending = try prepareSeen(gpa, io, tmp.dir, "config", .local, .{}, added, &edits);
+    defer pending.deinit(io);
+    try expect.failure(error.LockHeld, editFile(gpa, io, tmp.dir, "config", .local, .{ .on_contention = .fail }, &edits));
+    try std.testing.expectEqualStrings(added, try tmp.dir.readFile(io, "config", &buf));
+    try pending.commit(io);
+    try std.testing.expectEqualStrings("[remote \"n\"]\n\turl = a\n\turl = b\n", try tmp.dir.readFile(io, "config", &buf));
 }
 
 test "a value is replaced where it stands, by its bytes, and the others stay" {

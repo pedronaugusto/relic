@@ -7,6 +7,16 @@
 //! `remote.pushDefault`. Each call here writes what it changes in the
 //! repository's own `config` in one write, where git writes the file once
 //! for each setting, so a call that fails leaves no half of it there.
+//!
+//! Each call goes by what the configuration's files say as it begins, read
+//! again where another process changed one, and puts its change in place only
+//! over the `config` it was worked out from (`Repository.prepareConfig`).
+//! Where another process writes the file in between, the change is worked out
+//! again from what it says then, so a call answers as it would have had the
+//! other come first: a remote that is gone by then is `NoSuchRemote`, one
+//! that is there `RemoteExists`, a URL that is gone `NoSuchUrl` and one that
+//! is the last by then `LastUrl`.
+//!
 //! Reading a remote is `transport.remote`'s, and reaching one is a
 //! `transport.Session`'s: nothing here goes to the network.
 
@@ -43,8 +53,9 @@ pub const Error = error{
     RemoteNamesOverlap,
     /// The remote is configured in a file the repository's `config`
     /// includes, or in `config.worktree`, and not in `config` itself, the
-    /// one file written here, or its section is not spelled `remote` there,
-    /// which git's edits of a section do not find: "Could not rename config
+    /// one file written here, or its section is one that git's edits of a
+    /// section do not find there, not spelled `remote` or not at the start
+    /// of its line (`Config.hasSectionIn`): "Could not rename config
     /// section". Of `setUrl`, the URL to replace or to remove is in no
     /// other file than such a one.
     RemoteNotInConfig,
@@ -60,7 +71,19 @@ pub const Error = error{
     SeveralUrls,
     /// "Will not delete all non-push URLs".
     LastUrl,
-} || remote_mod.Error || Repository.WriteConfigError || refs_mod.Store.ReadLogError || refs_mod.TransactionError;
+} || remote_mod.Error || Repository.PrepareConfigError || refs_mod.Store.ReadLogError || refs_mod.TransactionError;
+
+/// How many times a call works its change out where another process writes the
+/// configuration each time before the change is in place. After the last the
+/// call is `ConfigChanged`, and has changed nothing.
+const max_tries = 5;
+
+/// `err` given on, unless it is `ConfigChanged` and a try is left: then the
+/// caller goes round once more.
+fn orAgain(tries: *usize, err: Self.Error) Self.Error!void {
+    tries.* += 1;
+    if (err != error.ConfigChanged or tries.* == max_tries) return err;
+}
 
 /// Which way a mirror goes: `--mirror=fetch` or `--mirror=push`.
 pub const Mirror = enum {
@@ -97,8 +120,17 @@ pub const AddInputs = struct { name: []const u8, url: []const u8 };
 
 /// `git remote add`: the remote `name` at `url`, with git's fetch refspec
 /// for every branch or one for each tracked. Nothing is fetched, which is
-/// git's `-f`.
+/// git's `-f`. A remote that the repository's configuration says anything of
+/// by the time the new one is written is `RemoteExists`.
 pub fn add(gpa: Allocator, io: Io, repo: *Repository, inputs: AddInputs, options: AddOptions) Self.Error!void {
+    var tries: usize = 0;
+    while (true) return addOnce(gpa, io, repo, inputs, options) catch |err| {
+        try orAgain(&tries, err);
+        continue;
+    };
+}
+
+fn addOnce(gpa: Allocator, io: Io, repo: *Repository, inputs: AddInputs, options: AddOptions) Self.Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -107,6 +139,7 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, inputs: AddInputs, options
         if (options.head != null) return error.InvalidMirror;
         if (mirror == .push and options.track.len != 0) return error.InvalidMirror;
     }
+    _ = try repo.refreshConfig(io, .{});
     const config = repo.configuration();
     if (inRepository(config, name)) return error.RemoteExists;
     if (!remote_mod.validName(name)) return error.InvalidRemoteName;
@@ -132,10 +165,7 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, inputs: AddInputs, options
         .all => try edits.append(arena, .{ .set = .{ .name = try key(arena, name, "tagOpt"), .value = "--tags" } }),
         .none => try edits.append(arena, .{ .set = .{ .name = try key(arena, name, "tagOpt"), .value = "--no-tags" } }),
     }
-    const head = options.head orelse {
-        _ = try repo.writeConfig(io, .local, edits.items, .{});
-        return;
-    };
+    const head = options.head orelse return writeSettings(io, repo, edits.items);
     // Checked and locked before the configuration is written, so a branch
     // that is no ref's name leaves no remote behind.
     var tx = repo.refStore().begin(gpa, head.hooks);
@@ -146,8 +176,15 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, inputs: AddInputs, options
     try io.checkCancel();
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    _ = try repo.writeConfig(io, .local, edits.items, .{});
+    try writeSettings(io, repo, edits.items);
     try tx.commit(io, .{ .who = head.who, .message = "remote add", .policy = repo.reflogPolicy() });
+}
+
+/// `edits`, worked out from the published configuration, put in `config`.
+fn writeSettings(io: Io, repo: *Repository, edits: []const Repository.ConfigEdit) Self.Error!void {
+    var write = try repo.prepareConfig(io, .local, edits, .{});
+    defer write.deinit(io);
+    _ = try write.commit(io);
 }
 
 /// Which remote `rename` renames, and to what.
@@ -200,6 +237,10 @@ pub const Renamed = struct {
 /// `RemoteNamesOverlap`, as in `add`: a branch of each could be fetched to
 /// one ref. git renames.
 ///
+/// An old name the configuration does not have is `NoSuchRemote`, and one
+/// whose section in `config` no edit finds `RemoteNotInConfig`; either way
+/// nothing is written.
+///
 /// Where the refs cannot be written once the configuration is, the remote has
 /// its new name, and the refs that did not move stand under
 /// `refs/remotes/<old>/` as they were. They are no remote's any more, so
@@ -207,9 +248,18 @@ pub const Renamed = struct {
 /// under the new name, and what is left under the old is the caller's to
 /// delete. No log is lost.
 pub fn rename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, options: RenameOptions) Self.Error!Renamed {
+    var tries: usize = 0;
+    while (true) return renameOnce(gpa, io, repo, inputs, options) catch |err| {
+        try orAgain(&tries, err);
+        continue;
+    };
+}
+
+fn renameOnce(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, options: RenameOptions) Self.Error!Renamed {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
+    _ = try repo.refreshConfig(io, .{});
     const config = repo.configuration();
     var renamed: Renamed = .{ .gpa = gpa, .arena = undefined };
     if (!inRepository(config, inputs.old)) return error.NoSuchRemote;
@@ -250,7 +300,7 @@ pub fn rename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, o
         if (branch.pushes) try edits.append(arena, .{ .set = .{ .name = try arena.print("branch.{s}.pushRemote", .{branch.name}), .value = inputs.new } });
     }
     if (!moves_refs) {
-        _ = try repo.writeConfig(io, .local, edits.items, .{});
+        try writeSettings(io, repo, edits.items);
         renamed.arena = arena_state.state;
         return renamed;
     }
@@ -294,7 +344,7 @@ pub fn rename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, o
     try io.checkCancel();
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    _ = try repo.writeConfig(io, .local, edits.items, .{});
+    try writeSettings(io, repo, edits.items);
     written = true;
     try tx.commit(io, null);
     renamed.refs = moving.refs.items.len;
@@ -443,13 +493,28 @@ pub const Removed = struct {
 /// `git remote remove`: the refs under `refs/remotes/` the remote's fetch
 /// refspecs land on and no other remote's do, its section, and the settings
 /// that name it: `branch.<name>.remote` with its `.merge`, `.pushRemote`,
-/// and `remote.pushDefault`. The refs go first, so a call that fails can be
-/// made again. A branch with several `.merge` settings loses them all,
-/// where git leaves them for a remote that is gone.
+/// and `remote.pushDefault`. A branch with several `.merge` settings loses
+/// them all, where git leaves them for a remote that is gone.
+///
+/// A name the configuration does not have is `NoSuchRemote`, and one whose
+/// section in `config` no edit finds `RemoteNotInConfig`. The refs are locked
+/// and `config` with them, what it says checked under its lock, before
+/// either is changed: whatever refuses one leaves both as they were. Then the
+/// refs go and `config` after them, the task not canceled from the one to the
+/// other, so a call that fails between them can be made again.
 pub fn remove(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, options: RemoveOptions) Self.Error!Removed {
+    var tries: usize = 0;
+    while (true) return removeOnce(gpa, io, repo, name, options) catch |err| {
+        try orAgain(&tries, err);
+        continue;
+    };
+}
+
+fn removeOnce(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, options: RemoveOptions) Self.Error!Removed {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
+    _ = try repo.refreshConfig(io, .{});
     const config = repo.configuration();
     var removed: Removed = .{ .gpa = gpa, .arena = undefined };
     if (!inRepository(config, name)) return error.NoSuchRemote;
@@ -494,8 +559,19 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, optio
         .system, .global => removed.push_default_kept = level,
         .command => {},
     };
-    if (doomed.items.len != 0) try repo.refStore().deleteRefs(gpa, io, doomed.items, .{ .hooks = options.hooks });
-    _ = try repo.writeConfig(io, .local, edits.items, .{});
+
+    var tx = repo.refStore().begin(gpa, options.hooks);
+    defer tx.deinit(io);
+    // Each ref goes itself, not a ref it names.
+    for (doomed.items) |ref| try tx.change(ref, null, .any, .{ .no_deref = true });
+    if (doomed.items.len != 0) try tx.prepare(io);
+    try io.checkCancel();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    var write = try repo.prepareConfig(io, .local, edits.items, .{});
+    defer write.deinit(io);
+    if (doomed.items.len != 0) try tx.commit(io, null);
+    _ = try write.commit(io);
     removed.arena = arena_state.state;
     return removed;
 }
@@ -526,8 +602,19 @@ pub const UrlInputs = struct { name: []const u8, change: UrlChange };
 /// `insteadOf`. An old URL is named whole, where git's command takes an
 /// extended regular expression that may match more than one. One that only
 /// another file has is `RemoteNotInConfig`: git adds the new URL beside it,
-/// or fails to remove it.
+/// or fails to remove it. The URLs are the ones there are as the change is
+/// written: of two calls that each remove one of the last two, one is
+/// `LastUrl`.
 pub fn setUrl(gpa: Allocator, io: Io, repo: *Repository, inputs: UrlInputs, options: UrlOptions) Self.Error!void {
+    var tries: usize = 0;
+    while (true) return setUrlOnce(gpa, io, repo, inputs, options) catch |err| {
+        try orAgain(&tries, err);
+        continue;
+    };
+}
+
+fn setUrlOnce(gpa: Allocator, io: Io, repo: *Repository, inputs: UrlInputs, options: UrlOptions) Self.Error!void {
+    _ = try repo.refreshConfig(io, .{});
     const config = repo.configuration();
     if (!inRepository(config, inputs.name)) return error.NoSuchRemote;
     const full = try key(gpa, inputs.name, if (options.push) "pushurl" else "url");
@@ -557,7 +644,7 @@ pub fn setUrl(gpa: Allocator, io: Io, repo: *Repository, inputs: UrlInputs, opti
             break :remove .{ .unset = .{ .name = full, .value = url } };
         },
     };
-    _ = try repo.writeConfig(io, .local, &.{edit}, .{});
+    try writeSettings(io, repo, &.{edit});
 }
 
 fn count(urls: []const []const u8, url: []const u8) usize {
@@ -592,15 +679,13 @@ fn inRepository(config: *const Config, name: []const u8) bool {
     return false;
 }
 
-/// Whether the `config` that `Repository.writeConfig` writes has a section
-/// of it that an edit of a section finds, which matches the header as it is
-/// spelled.
+/// Whether the `config` these calls write has a section of it that an edit
+/// of a section finds.
 fn inConfigFile(arena: Allocator, config: *const Config, name: []const u8) Allocator.Error!bool {
     return config.hasSectionIn(.local, try arena.print("remote.{s}", .{name}));
 }
 
-/// Whether `entry` is from the `config` that `Repository.writeConfig`
-/// writes.
+/// Whether `entry` is from the `config` these calls write.
 fn isInConfigFile(config: *const Config, entry: config_mod.Entry) bool {
     return entry.level == .local and !config.files.items[entry.file_index.raw()].included;
 }

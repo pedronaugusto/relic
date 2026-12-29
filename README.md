@@ -243,7 +243,10 @@ writes `.git/config` (`.worktree` the worktree's `config.worktree`, or the
 shared file while `extensions.worktreeConfig` is off): the file is read again
 under its lock and only those edits applied, so another process's `git
 config` since open stays; the configuration it would leave is checked whole
-before it lands, and then published. `editConfig(io, values, .{ .diagnostics = d })`
+before it lands, and then published. `prepareConfig` takes edits worked out from
+what `configuration()` says: `error.ConfigChanged` where the file says something
+else by then, and otherwise a write that holds the file's lock until its
+`commit` or `deinit`. `editConfig(io, values, .{ .diagnostics = d })`
 sets values in memory only, over every file as later `-c` values are, kept
 through `refreshConfig` and every write and never written; the repository's
 format (`core.repositoryFormatVersion`, `extensions.*`) is refused there.
@@ -705,7 +708,7 @@ writes beside them, and `relic.refs.reftable.table` is the table format.
 <!-- BEGIN MODULES -->
 | Module | Purpose |
 |---|---|
-| `repo` | `Repository.open`, `create` (templates and `--shared` included), `templateDir`, `openIndex`, `head`, `headTree`, `writeCommit`, `writeTag`, `beginRefs`, `configuration`, `writeConfig`, `editConfig`, `refreshConfig`, `loadWorktree`, `loadIgnore`, `loadAttrs`, `listWorktrees`, `pruneWorktrees`. The front door. |
+| `repo` | `Repository.open`, `create` (templates and `--shared` included), `templateDir`, `openIndex`, `head`, `headTree`, `writeCommit`, `writeTag`, `beginRefs`, `configuration`, `writeConfig`, `prepareConfig`, `editConfig`, `refreshConfig`, `loadWorktree`, `loadIgnore`, `loadAttrs`, `listWorktrees`, `pruneWorktrees`. The front door. |
 | `repo.warning` | What git would print as a warning, as a value. |
 | `repo.hooks` | git's hooks with git's arguments, environment and input. |
 | `repo.program` | `Programs`, `SpawnHook`, `Invocation`, `run` — the one place a process starts. `Programs.spawn` supplies creation and termination using conduit children. |

@@ -56,6 +56,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.sparse.leavesOut`: whether a path new to the index is marked `skip-worktree`.
 - `worktree.convert.Session.writesAlike` and `worktree.attributes.writesLfAsCrlf`: whether two texts of one path are written with the same line endings and in the same encoding, and whether a checkout writes a text's lone LFs as CRLF.
 - `config.Config.hasSectionIn`: whether a file has a section that its edits find.
+- `repo.Repository.prepareConfig`: a configuration write whose edits rest on what the configuration said, refused with `error.ConfigChanged` where the file says something else by then. It is a `repo.Repository.PendingConfig`, checked and holding the file's lock, until its `commit` or `deinit`.
+- `config.Config.textAt`: what the file of a level held.
 - `submodule.add`, `submodule.setUrl` and `submodule.setBranch`: `git submodule add`, `set-url` and `set-branch`.
 - `transport.clone.SubmoduleOptions.reference` and `.dissociate`: `--reference` and `--dissociate` for the clones of `submodule.add` and `submodule.update`.
 - `transport.url.directoryName`: the directory `git clone` takes from a URL.

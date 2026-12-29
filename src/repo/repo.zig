@@ -1830,6 +1830,10 @@ pub const Repository = struct {
     /// Errors from writing a configuration file.
     pub const WriteConfigError = ErrorNamespace.Error || config_write.Error;
 
+    /// Errors from `prepareConfig`: `ConfigChanged` where the file is no
+    /// longer what `configuration()` was read from.
+    pub const PrepareConfigError = WriteConfigError || config_write.SeenError;
+
     /// What a configuration write did beside setting values.
     pub const WriteOutcome = config_write.Outcome;
 
@@ -1846,41 +1850,106 @@ pub const Repository = struct {
     /// its mode, is put in place, and that configuration is published,
     /// memory-only edits replayed over it. `options.diagnostics`, when given,
     /// names a refusal and is cleared on every call.
+    ///
+    /// The edits must hold whatever the file says by then. Those worked out
+    /// from what it said are `prepareConfig`'s.
     pub fn writeConfig(repo: *Repository, io: Io, file: ConfigFile, edits: []const ConfigEdit, options: WriteConfigOptions) WriteConfigError!WriteOutcome {
+        var write = repo.stageConfig(io, file, edits, .blind, options) catch |err| switch (err) {
+            error.ConfigChanged => aegis.assert.never("nothing was expected of the file"),
+            else => |e| return e,
+        };
+        defer write.deinit(io);
+        return write.commit(io);
+    }
+
+    /// `writeConfig` for edits worked out from what `configuration()` says,
+    /// up to the point where nothing is left that could refuse them: the
+    /// file's lock held, the edits applied to the file as it is under it, and
+    /// the configuration it would leave checked. `PendingConfig.commit` puts
+    /// it in place, once what goes with it is ready.
+    ///
+    /// `error.ConfigChanged` where the file no longer holds what
+    /// `configuration()` was read from: another process wrote it since, and
+    /// what the edits rest on, a section it had, a value, how many there
+    /// were, may not be so any more. Nothing is written; `refreshConfig`,
+    /// and work the edits out again.
+    pub fn prepareConfig(repo: *Repository, io: Io, file: ConfigFile, edits: []const ConfigEdit, options: WriteConfigOptions) PrepareConfigError!PendingConfig {
+        return repo.stageConfig(io, file, edits, .seen, options);
+    }
+
+    /// What `prepareConfig` made ready: one configuration file's lock and new
+    /// text, and the configuration that is published with it.
+    pub const PendingConfig = struct {
+        pub const Error = WriteConfigError;
+
+        /// The repository it is of, which outlives it.
+        repo: *Repository,
+        write: config_write.Pending,
+        /// The configuration with the edits, this write's until it is
+        /// published.
+        fresh: config_mod.Config,
+        policy: ConfigPolicy,
+        published: bool = false,
+
+        /// Put the file in place and publish the configuration, once.
+        pub fn commit(p: *PendingConfig, io: Io) WriteConfigError!WriteOutcome {
+            aegis.assert.invariant(!p.published, "a configuration write is committed once");
+            p.write.commit(io) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                else => |e| return e,
+            };
+            p.repo.installConfig(p.fresh, p.policy);
+            p.published = true;
+            return p.write.outcome;
+        }
+
+        /// Let the lock go; a write not committed leaves the file and the
+        /// published configuration as they were.
+        pub fn deinit(p: *PendingConfig, io: Io) void {
+            if (!p.published) {
+                freeNames(p.repo.data().gpa, p.policy.unset_env_vars);
+                p.fresh.deinit();
+            }
+            p.write.deinit(io);
+            p.* = undefined;
+        }
+    };
+
+    /// The write of `edits` to `file`, checked and not in place. `basis` says
+    /// whether they rest on the published configuration.
+    fn stageConfig(repo: *Repository, io: Io, file: ConfigFile, edits: []const ConfigEdit, basis: enum { blind, seen }, options: WriteConfigOptions) PrepareConfigError!PendingConfig {
         const diagnostic = options.diagnostics;
         diagnostic_mod.reset(diagnostic);
+        const gpa = repo.data().gpa;
         const current = repo.configuration();
         const worktree_file = file == .worktree and current.sources.worktree != null;
-        var pending = if (worktree_file)
-            try config_write.prepare(repo.data().gpa, io, repo.gitDirectory(), "config.worktree", .worktree, repo.configLock(), edits)
-        else
-            try config_write.prepare(repo.data().gpa, io, repo.commonDirectory(), "config", .local, repo.configLock(), edits);
-        defer pending.deinit(io);
+        const dir = if (worktree_file) repo.gitDirectory() else repo.commonDirectory();
+        const sub_path: []const u8 = if (worktree_file) "config.worktree" else "config";
+        const level: config_mod.Level = if (worktree_file) .worktree else .local;
+        var pending = switch (basis) {
+            .blind => try config_write.prepare(gpa, io, dir, sub_path, level, repo.configLock(), edits),
+            .seen => try config_write.prepareSeen(gpa, io, dir, sub_path, level, repo.configLock(), current.textAt(level), edits),
+        };
+        errdefer pending.deinit(io);
 
         var sources = current.sources;
         if (!worktree_file) sources.local.?.contents = pending.contents();
         // The format is the shared file's to say: the bytes about to land
         // there, or the file as it is.
         const format = if (worktree_file)
-            try repository_format.read(repo.data().gpa, io, repo.commonDirectory(), diagnostic)
+            try repository_format.read(gpa, io, repo.commonDirectory(), diagnostic)
         else
-            try repository_format.parse(repo.data().gpa, pending.contents(), diagnostic);
+            try repository_format.parse(gpa, pending.contents(), diagnostic);
         // `onbranch:` is decided against the branch `HEAD` is on now, as a
         // refresh decides it.
-        const branch = try branchOf(repo.data().gpa, io, repo.refStore());
-        defer if (branch) |b| repo.data().gpa.free(b);
+        const branch = try branchOf(gpa, io, repo.refStore());
+        defer if (branch) |b| gpa.free(b);
         var context = current.context;
         context.branch = branch;
         var fresh = try repo.readConfig(io, sources, context, format, if (worktree_file) pending.contents() else null);
         errdefer fresh.deinit();
         const policy = try repo.checkConfig(&fresh, format, diagnostic);
-        errdefer freeNames(repo.data().gpa, policy.unset_env_vars);
-        pending.commit(io) catch |err| switch (err) {
-            error.WriteFailed => return error.WriteFailed,
-            else => |e| return e,
-        };
-        repo.installConfig(fresh, policy);
-        return pending.outcome;
+        return .{ .repo = repo, .write = pending, .fresh = fresh, .policy = policy };
     }
 
     /// Persist `edits` to a configuration file that is not this
@@ -1954,8 +2023,8 @@ pub const Repository = struct {
     }
 
     /// What publishing a configuration changes beside it: the ref store's
-    /// write policy, checked before anything is replaced.
-    const ConfigPolicy = struct {
+    /// write policy, checked before anything is replaced. `PendingConfig`'s.
+    pub const ConfigPolicy = struct {
         ref_options: reftable_stack.Options,
         shared: fs.Shared,
         fsync: fs.Fsync,

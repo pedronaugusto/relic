@@ -40,7 +40,43 @@ fn script(io: Io, repo: *testgit.Repo) anyerror!void {
     }
 }
 
+/// Whether `lines` has `line`.
+fn has(lines: []const u8, line: []const u8) bool {
+    var each = std.mem.tokenizeScalar(u8, lines, '\n');
+    while (each.next()) |one| if (std.mem.eql(u8, one, line)) return true;
+    return false;
+}
+
+/// The logs of `repo` that `but` does not name, a line each.
+fn logsBut(io: Io, repo: *testgit.Repo, but: []const u8) ![]u8 {
+    const gpa = repo.gpa;
+    const listed = try repo.run(io, &.{ "reflog", "list" });
+    defer gpa.free(listed);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var each = std.mem.tokenizeScalar(u8, listed, '\n');
+    while (each.next()) |name| if (!has(but, name)) try out.print(gpa, "{s}\n", .{name});
+    return out.toOwnedSlice(gpa);
+}
+
+/// The logs of `repo` whose name has no ref: git leaves the log of a
+/// symbolic ref it deletes from a reftable.
+fn logsOfNoRef(io: Io, repo: *testgit.Repo) ![]u8 {
+    const refs = try repo.run(io, &.{ "for-each-ref", "--format=%(refname)" });
+    defer repo.gpa.free(refs);
+    const standing = try std.mem.concat(repo.gpa, u8, &.{ "HEAD\n", refs });
+    defer repo.gpa.free(standing);
+    return logsBut(io, repo, standing);
+}
+
+/// Both copies have one configuration, the same refs and the same logs.
 fn expectSame(pair: *Pair, io: Io) !void {
+    return expectSameBut(pair, io, "");
+}
+
+/// `expectSame`, but for the logs `left_there` names: those of no ref that
+/// git left in this package's copy itself.
+fn expectSameBut(pair: *Pair, io: Io, left_there: []const u8) !void {
     const gpa = pair.gpa;
     const theirs = try pair.git.readFile(io, ".git/config");
     defer gpa.free(theirs);
@@ -53,22 +89,12 @@ fn expectSame(pair: *Pair, io: Io) !void {
     const right = try pair.ours.run(io, &.{ "for-each-ref", format });
     defer gpa.free(right);
     try std.testing.expectEqualStrings(left, right);
-    // Every ref's log, and none for a name that has no ref: git leaves the
-    // log of a symbolic ref it deletes from a reftable.
-    const listed = try pair.git.run(io, &.{ "reflog", "list" });
-    defer gpa.free(listed);
-    var kept: std.ArrayList(u8) = .empty;
-    defer kept.deinit(gpa);
-    var each = std.mem.tokenizeScalar(u8, listed, '\n');
-    while (each.next()) |name| {
-        var refs = std.mem.tokenizeScalar(u8, left, '\n');
-        const stands = std.mem.eql(u8, name, "HEAD") or while (refs.next()) |ref| {
-            if (std.mem.eql(u8, ref[0..std.mem.findScalar(u8, ref, ' ').?], name)) break true;
-        } else false;
-        if (stands) try kept.print(gpa, "{s}\n", .{name});
-    }
-    const logged = kept.items;
-    const ours_logged = try pair.ours.run(io, &.{ "reflog", "list" });
+    // Every ref's log, and none for a name that has no ref.
+    const of_no_ref = try logsOfNoRef(io, &pair.git);
+    defer gpa.free(of_no_ref);
+    const logged = try logsBut(io, &pair.git, of_no_ref);
+    defer gpa.free(logged);
+    const ours_logged = try logsBut(io, &pair.ours, left_there);
     defer gpa.free(ours_logged);
     try std.testing.expectEqualStrings(logged, ours_logged);
     var names = std.mem.tokenizeScalar(u8, logged, '\n');
@@ -445,59 +471,72 @@ test "a log left under a new name goes on, and is as it was where the rename fai
     }
 }
 
-test "a rename canceled anywhere is made whole or not at all, packed refs and logs with it" {
+/// A change made to a copy of `source`'s repository, and canceled at every
+/// step of it.
+const Canceled = struct {
     const gpa = std.testing.allocator;
-    const Rename = struct {
-        source: *const testgit.Repo,
-        before: []const u8,
-        after: []const u8,
-        copy: ?testgit.Repo = null,
 
-        pub fn setUp(r: *@This(), _: *shakedown.FaultIo) !void {
-            r.copy = try testgit.Repo.copyOfUnrefreshed(gpa, std.testing.io, r.source);
-        }
-        pub fn tearDown(r: *@This()) void {
-            if (r.copy) |*c| c.deinit();
-            r.copy = null;
-        }
-        pub fn run(r: *@This(), io: Io) !void {
-            var repo = try Repository.open(gpa, io, r.copy.?.dir, .{});
-            defer repo.deinit(io);
-            var renamed = try remotes.rename(gpa, io, &repo, .{ .old = "origin", .new = "other" }, .{ .who = who, .hooks = null });
-            renamed.deinit();
-        }
-        pub fn check(r: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
-            try testing_io.cancelKept(run_io, result, injected);
-            const now = try stateOf(gpa, std.testing.io, r.copy.?.dir);
-            defer gpa.free(now);
-            if (result) |_| return std.testing.expectEqualStrings(r.after, now) else |_| {}
-            // One that lands in what is only tidied finds the rename made.
-            if (!std.mem.eql(u8, r.after, now)) try std.testing.expectEqualStrings(r.before, now);
-        }
-    };
-    const io = std.testing.io;
-    for (try testgit.refFormats(gpa, io)) |format| {
-        errdefer std.debug.print("in the {t} ref format\n", .{format});
-        var pair: Pair = undefined;
-        try Pair.init(gpa, io, &pair, format, script);
-        defer pair.deinit();
-        try pair.ours.exec(io, &.{ "pack-refs", "--all" });
-        const before = try stateOf(gpa, io, pair.ours.dir);
-        defer gpa.free(before);
-        var rename: Rename = .{ .source = &pair.ours, .before = before, .after = "" };
-        const after = after: {
-            var copy = try testgit.Repo.copyOfUnrefreshed(gpa, io, &pair.ours);
-            defer copy.deinit();
-            rename.copy = copy;
-            defer rename.copy = null;
-            try rename.run(io);
-            break :after try stateOf(gpa, io, copy.dir);
-        };
-        defer gpa.free(after);
-        try std.testing.expect(!std.mem.eql(u8, before, after));
-        rename.after = after;
-        try testing_io.everyCancel(gpa, io, &rename);
+    source: *const testgit.Repo,
+    do: *const fn (std.mem.Allocator, Io, *Repository) anyerror!void,
+    before: []const u8,
+    after: []const u8 = "",
+    copy: ?testgit.Repo = null,
+
+    pub fn setUp(r: *@This(), _: *shakedown.FaultIo) !void {
+        r.copy = try testgit.Repo.copyOfUnrefreshed(gpa, std.testing.io, r.source);
     }
+    pub fn tearDown(r: *@This()) void {
+        if (r.copy) |*c| c.deinit();
+        r.copy = null;
+    }
+    pub fn run(r: *@This(), io: Io) !void {
+        var repo = try Repository.open(gpa, io, r.copy.?.dir, .{});
+        defer repo.deinit(io);
+        try r.do(gpa, io, &repo);
+    }
+    pub fn check(r: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        try testing_io.cancelKept(run_io, result, injected);
+        const now = try stateOf(gpa, std.testing.io, r.copy.?.dir);
+        defer gpa.free(now);
+        if (result) |_| return std.testing.expectEqualStrings(r.after, now) else |_| {}
+        // One that lands in what is only tidied finds the change made.
+        if (!std.mem.eql(u8, r.after, now)) try std.testing.expectEqualStrings(r.before, now);
+    }
+
+    /// `do` canceled everywhere in `script`'s repository, its refs packed.
+    fn everywhere(do: *const fn (std.mem.Allocator, Io, *Repository) anyerror!void) !void {
+        const io = std.testing.io;
+        for (try testgit.refFormats(gpa, io)) |format| {
+            errdefer std.debug.print("in the {t} ref format\n", .{format});
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, format, script);
+            defer pair.deinit();
+            try pair.ours.exec(io, &.{ "pack-refs", "--all" });
+            const before = try stateOf(gpa, io, pair.ours.dir);
+            defer gpa.free(before);
+            var change: Canceled = .{ .source = &pair.ours, .do = do, .before = before };
+            const after = after: {
+                var copy = try testgit.Repo.copyOfUnrefreshed(gpa, io, &pair.ours);
+                defer copy.deinit();
+                change.copy = copy;
+                defer change.copy = null;
+                try change.run(io);
+                break :after try stateOf(gpa, io, copy.dir);
+            };
+            defer gpa.free(after);
+            try std.testing.expect(!std.mem.eql(u8, before, after));
+            change.after = after;
+            try testing_io.everyCancel(gpa, io, &change);
+        }
+    }
+};
+
+test "a rename canceled anywhere is made whole or not at all, packed refs and logs with it" {
+    try Canceled.everywhere(renames("origin", "other", 3, &.{}));
+}
+
+test "a removal canceled anywhere is made whole or not at all, packed refs and logs with it" {
+    try Canceled.everywhere(removes("origin", 3, &.{}));
 }
 
 test "a rename whose refs cannot be moved once the configuration is written keeps every log" {
@@ -555,6 +594,162 @@ test "a remote whose section is not spelled as git writes it is neither renamed 
     try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "remote", "rename", "origin", "other" }));
     try expectSame(&pair, io);
     try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "remote", "remove", "origin" }));
+}
+
+test "a remote whose section does not begin its line is neither renamed nor removed, as git's edits do not find it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{ "\xEF\xBB\xBF", "[x] " }) |lead| {
+        errdefer std.debug.print("behind {f}\n", .{std.ascii.hexEscape(lead, .lower)});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, script);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+            const text = try r.readFile(io, ".git/config");
+            defer gpa.free(text);
+            const start = std.mem.find(u8, text, "[remote \"origin\"]").?;
+            const end = std.mem.findPos(u8, text, start, "\n[").? + 1;
+            const moved = try std.mem.concat(gpa, u8, &.{ lead, text[start..end], text[0..start], text[end..] });
+            defer gpa.free(moved);
+            try r.writeFile(io, ".git/config", moved);
+            // It is a remote all the same.
+            const url = try r.line(io, &.{ "remote", "get-url", "origin" });
+            defer gpa.free(url);
+            try std.testing.expectEqualStrings(".git/origin.git", url);
+        }
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            try expect.failure(error.RemoteNotInConfig, remotes.rename(gpa, io, &repo, .{ .old = "origin", .new = "other" }, .{ .who = who, .hooks = null }));
+            try expect.failure(error.RemoteNotInConfig, remotes.remove(gpa, io, &repo, "origin", .{ .hooks = null }));
+        }
+        try expectSame(&pair, io);
+        pair.git.report_failures = false;
+        try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "remote", "rename", "origin", "other" }));
+        try expectSame(&pair, io);
+        try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "remote", "remove", "origin" }));
+    }
+}
+
+/// The base, where another process runs git in `other` just as this one goes
+/// to take the lock of `config`: before the lock, relic asks whether the file
+/// is a link, and it asks that of it nowhere else.
+const WrittenMeanwhile = shakedown.Layer(struct {
+    other: *testgit.Repo,
+    args: []const []const u8,
+    /// How many more times it does.
+    times: usize,
+    failure: ?anyerror = null,
+}, .{ .dirReadLink = writeBeforeLock });
+
+fn writeBeforeLock(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, buffer: []u8) Io.Dir.ReadLinkError!usize {
+    const l = WrittenMeanwhile.of(userdata);
+    if (l.state.times != 0 and std.mem.eql(u8, path, "config")) {
+        l.state.times -= 1;
+        l.state.other.exec(l.base, l.state.args) catch |err| {
+            l.state.failure = err;
+        };
+    }
+    return l.base.vtable.dirReadLink(l.base.userdata, dir, path, buffer);
+}
+
+/// A git command that another process runs in a repository this one has open,
+/// and a change this one then makes.
+const Beside = struct {
+    /// Run in both copies before ours is opened.
+    before: []const []const u8 = &.{},
+    other: []const []const u8,
+    /// Whether `other` is run as late as just before the lock of `config`
+    /// too, where the refs of the remote are locked by then.
+    at_lock: bool = true,
+    /// What git runs after `other` where the change is made.
+    git: []const []const u8 = &.{},
+    do: *const fn (gpa: std.mem.Allocator, io: Io, repo: *Repository) anyerror!void,
+    err: ?anyerror = null,
+};
+
+fn expectBeside(format: testgit.RefFormat, case: Beside, at_lock: bool) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    errdefer std.debug.print("in the {t} ref format, git {s} {s}{s}\n", .{ format, case.other[0], case.other[1], if (at_lock) " just before the lock" else "" });
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, format, script);
+    defer pair.deinit();
+    try pair.env.put("GIT_COMMITTER_NAME", who.name);
+    try pair.env.put("GIT_COMMITTER_EMAIL", who.email);
+    if (case.before.len != 0) for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, case.before);
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+
+    try pair.git.exec(io, case.other);
+    if (case.git.len != 0) try pair.git.exec(io, case.git);
+    if (!at_lock) try pair.ours.exec(io, case.other);
+    const left_there = try logsOfNoRef(io, &pair.ours);
+    defer gpa.free(left_there);
+    var beside: WrittenMeanwhile = .init(io, .{ .other = &pair.ours, .args = case.other, .times = @intFromBool(at_lock) });
+    const done = case.do(gpa, beside.io(), &repo);
+    if (beside.state.failure) |err| return err;
+    if (case.err) |want| try expect.failure(want, done) else try done;
+    try expect.equal(@as(usize, 0), beside.state.times);
+    try expectSameBut(&pair, io, left_there);
+}
+
+test "what another process changes before a call puts its change in place counts, and is not written over" {
+    const notes = "+refs/notes/*:refs/notes/*";
+    const cases = [_]Beside{
+        // `main` tracks `up` after, and goes on doing so.
+        .{ .other = &.{ "remote", "rename", "origin", "up" }, .at_lock = false, .do = removes("origin", 0, &.{}), .err = error.NoSuchRemote },
+        .{ .other = &.{ "remote", "rename", "origin", "up" }, .at_lock = false, .do = renames("origin", "other", 0, &.{}), .err = error.NoSuchRemote },
+        .{ .other = &.{ "config", "--rename-section", "remote.origin", "remote.up" }, .do = removes("origin", 0, &.{}), .err = error.NoSuchRemote },
+        .{ .other = &.{ "config", "--rename-section", "remote.origin", "remote.up" }, .do = renames("origin", "other", 0, &.{}), .err = error.NoSuchRemote },
+        .{ .other = &.{ "remote", "add", "new", "u" }, .do = renames("origin", "new", 0, &.{}), .err = error.RemoteExists },
+        .{ .other = &.{ "remote", "add", "new", "u" }, .do = adds("new", "v", .{}), .err = error.RemoteExists },
+        .{ .other = &.{ "remote", "add", "new/one", "u" }, .do = adds("new", "v", .{}), .err = error.RemoteNamesOverlap },
+        .{ .other = &.{ "remote", "set-url", "origin", "u" }, .do = urls("origin", .{ .replace = .{ .old = ".git/origin.git", .new = "v" } }, .{}), .err = error.NoSuchUrl },
+        .{
+            .before = &.{ "remote", "set-url", "--add", "origin", "more" },
+            .other = &.{ "remote", "set-url", "--delete", "origin", "^\\.git/origin\\.git$" },
+            .do = urls("origin", .{ .remove = "more" }, .{}),
+            .err = error.LastUrl,
+        },
+        .{
+            .other = &.{ "config", "--add", "remote.origin.fetch", notes },
+            .git = &.{ "remote", "rename", "origin", "up" },
+            .do = renames("origin", "up", 3, &.{notes}),
+        },
+        // A branch that comes to track the remote loses it with the others.
+        .{
+            .other = &.{ "config", "branch.late.remote", "origin" },
+            .git = &.{ "remote", "remove", "origin" },
+            .do = removes("origin", 3, &.{}),
+        },
+    };
+    for (try testgit.refFormats(std.testing.allocator, std.testing.io)) |format| {
+        for (cases) |case| {
+            try expectBeside(format, case, false);
+            if (case.at_lock) try expectBeside(format, case, true);
+        }
+    }
+}
+
+test "a call that finds the configuration written anew each time it goes to change it changes nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const args = [_][]const u8{ "config", "--add", "fixture.written", "again" };
+    const most = 100;
+    for ([_]*const fn (std.mem.Allocator, Io, *Repository) anyerror!void{ renames("origin", "other", 0, &.{}), removes("origin", 0, &.{}), adds("new", "u", .{}) }) |do| {
+        var beside: WrittenMeanwhile = .init(io, .{ .other = &pair.ours, .args = &args, .times = most });
+        try expect.failure(error.ConfigChanged, do(gpa, beside.io(), &repo));
+        if (beside.state.failure) |err| return err;
+        try std.testing.expect(beside.state.times != 0);
+        for (beside.state.times..most) |_| try pair.git.exec(io, &args);
+        try expectSame(&pair, io);
+    }
 }
 
 test "a remote's HEAD that no ref can be named after leaves no remote behind" {

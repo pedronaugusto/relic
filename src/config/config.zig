@@ -1747,14 +1747,32 @@ pub const Config = struct {
     }
 
     /// Whether the first writable file read at `level` has a header that
-    /// `removeSectionIn` and `renameSectionIn` match with `full`, a full
-    /// name, `remote.origin`: as spelled, so `[Remote "origin"]` is none.
+    /// both `removeSectionIn` and `renameSectionIn` find by `full`, a full
+    /// name, `remote.origin`. As spelled, so `[Remote "origin"]` is none;
+    /// and as git finds one to edit, so none is a header that does not
+    /// begin its line, after another one or a byte-order mark, or whose
+    /// name has a `]` in it.
     pub fn hasSectionIn(config: *const Config, level: Level, full: []const u8) bool {
         const file_index = config.writableFileAt(level) orelse return false;
+        var begins_line = true;
         for (config.files.items[file_index.raw()].lines.items) |line| {
-            if (line.kind == .section and line.spelledAs(full)) return true;
+            if (begins_line and line.kind == .section and line.spelledAs(full)) {
+                var i: usize = 0;
+                while (i < line.text.len and ctype.isSpace(line.text[i])) i += 1;
+                if (sectionNameMatch(line.text[i..], full) != 0) return true;
+            }
+            begins_line = std.mem.endsWith(u8, line.text, "\n");
         }
         return false;
+    }
+
+    /// What the file read at `level` held, byte for byte, one it includes
+    /// aside: empty where there was none. Borrowed from the configuration.
+    pub fn textAt(config: *const Config, level: Level) []const u8 {
+        for (config.files.items) |file| {
+            if (file.level == level and !file.included) return file.text;
+        }
+        return "";
     }
 
     /// Errors from renaming or copying a section.
@@ -3213,6 +3231,39 @@ test "a value set at one level lands in that level's file, not the last writable
     try config.unsetIn(.local, "submodule.lib.url");
     try std.testing.expect(config.get("submodule.lib.url") == null);
     try expect.failure(error.NoWritableSource, config.setIn(.global, "user.name", "x"));
+}
+
+test "a section is one to edit exactly where git finds one, and both edits then find it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    git.report_failures = false;
+    const cases = [_]struct { text: []const u8, name: []const u8 = "s.a", found: bool }{
+        .{ .text = "[s \"a\"]\n\tx = 1\n", .found = true },
+        .{ .text = "[y]\n  [s \"a\"] x = 1\n", .found = true },
+        .{ .text = "[s.a]\n\tx = 1\n", .found = true },
+        .{ .text = "\xEF\xBB\xBF[s \"a\"]\n\tx = 1\n", .found = false },
+        .{ .text = "[y] [s \"a\"]\n\tx = 1\n", .found = false },
+        .{ .text = "[S \"a\"]\n\tx = 1\n", .found = false },
+        .{ .text = "[s \"a]b\"]\n\tx = 1\n", .name = "s.a]b", .found = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in {s}", .{case.text});
+        for ([_][]const []const u8{ &.{ "config", "rename-section", "-f", "probe.config", case.name, "s.n" }, &.{ "config", "remove-section", "-f", "probe.config", case.name } }) |args| {
+            try git.writeFile(io, "probe.config", case.text);
+            if (case.found) try git.exec(io, args) else try expect.failure(error.GitFailed, git.exec(io, args));
+        }
+        for ([_]bool{ true, false }) |rename| {
+            var config = try Config.parseText(gpa, case.text, .local);
+            defer config.deinit();
+            config.files.items[0].writable = true;
+            try expect.equal(case.found, config.hasSectionIn(.local, case.name));
+            if (!case.found) continue;
+            const edited = if (rename) try config.renameSectionIn(.local, case.name, "s.n") != 0 else try config.removeSectionIn(.local, "s", case.name["s.".len..]);
+            try std.testing.expect(edited);
+        }
+    }
 }
 
 test "removing a section takes its header and every line up to the next one, as git does" {
