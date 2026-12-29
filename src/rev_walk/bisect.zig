@@ -51,6 +51,7 @@ const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
 const message = @import("../object/message.zig");
 const head_mod = @import("../repo/head.zig");
+const under_way = @import("../repo/under_way.zig");
 const three_way = @import("../merge/three_way.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const Granted = @import("../repo/granted.zig").Granted;
@@ -119,7 +120,7 @@ pub const Error = error{
     ResetWhenFoundWithoutCheckout,
     /// `run` without the permission to run its command.
     ProgramsNotGranted,
-} || Allocator.Error || pathspec.Error || refs_mod.TransactionError || refs_mod.ReadError || repo_mod.Error || rev_parse.Error ||
+} || Allocator.Error || pathspec.Error || under_way.Error || refs_mod.TransactionError || refs_mod.ReadError || repo_mod.Error || rev_parse.Error ||
     rev_walk.Error || head_mod.Error || three_way.Error || hooks.Error || program.Error || aegis.own.ReadFileError ||
     Io.Dir.DeleteFileError || state_file.AppendError;
 
@@ -1047,10 +1048,7 @@ fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!
         try tx.change("HEAD", .{ .direct = target }, .any, .{ .no_deref = true });
         try tx.commit(c.io, null);
     }
-    // git's `remove_branch_state`, which removes `AUTO_MERGE` with the
-    // picks' refs and again with a merge's state.
-    try head_mod.dropAutoMerge(c.io, c.repo, c.options.grants.hooks);
-    try head_mod.dropAutoMerge(c.io, c.repo, c.options.grants.hooks);
+    try under_way.endAll(c.io, c.repo, .{ .who = c.options.who, .hooks = c.options.grants.hooks });
     if (c.options.grants.hooks) |runner| _ = try runner.postCheckout(c.io, h.oid orelse Oid.zero(c.repo.objectFormat()), target, .branch);
 }
 

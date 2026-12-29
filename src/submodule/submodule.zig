@@ -71,6 +71,7 @@ const rebase_mod = @import("../rebase/rebase.zig");
 const lent_runner = @import("lent_runner.zig");
 const hooks_mod = @import("../hooks.zig");
 const head_mod = @import("../repo/head.zig");
+const under_way = @import("../repo/under_way.zig");
 const warning = @import("../report.zig").warning;
 const gitdate = @import("../text.zig").date;
 
@@ -2101,7 +2102,8 @@ pub const UpdateOptions = struct {
     strategy: ?gitmodules.Update = null,
     /// Who the line appended to each submodule's `HEAD` log says moved it.
     /// No line is written without one, because this package reads no clock
-    /// and no identity.
+    /// and no identity, and what a merge under way in the submodule put
+    /// aside stays at `MERGE_AUTOSTASH` rather than on the stash list.
     who: ?object.Signature = null,
     /// Where a missing repository or commit comes from. Without one they
     /// are `error.NotCloned` and `error.CommitMissing`.
@@ -2828,7 +2830,7 @@ fn checkoutPlaced(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, pl
             .hooks = hooks,
         });
     }
-    const failure = try concludeCheckout(io, sub, before, commit, using) orelse return;
+    const failure = try concludeCheckout(io, sub, .{ .old = before, .new = commit, .who = placing.who }, using) orelse return;
     if (options.hook_failure) |out| out.* = failure;
     return refuse(options.refusal, placing.path, failure.event(), error.HookRejected);
 }
@@ -2979,16 +2981,18 @@ fn checkoutCommit(
         .policy = sub.reflogPolicy(),
     } else null;
     try tx.commit(io, log);
-    return concludeCheckout(io, sub, before, commit, using);
+    return concludeCheckout(io, sub, .{ .old = before, .new = commit, .who = options.who }, using);
 }
 
-/// The end of a `git checkout` that moved `HEAD` from `before` to `commit`:
-/// a `post-checkout` that failed is returned.
-fn concludeCheckout(io: Io, sub: *Repository, before: ?Oid, commit: Oid, using: Using) Error!?hooks_mod.Failure {
-    // git's `remove_branch_state` drops it twice.
-    for (0..2) |_| try head_mod.dropAutoMerge(io, sub, using.hooks);
+/// Where a checkout moved `HEAD` from and to, and who moved it.
+const Moved = struct { old: ?Oid, new: Oid, who: ?object.Signature };
+
+/// The end of a `git checkout` that moved `HEAD`: what was under way in the
+/// submodule is over, and a `post-checkout` that failed is returned.
+fn concludeCheckout(io: Io, sub: *Repository, moved: Moved, using: Using) Error!?hooks_mod.Failure {
+    try under_way.endAll(io, sub, .{ .who = moved.who, .hooks = using.hooks });
     const runner = using.hooks orelse return null;
-    return (try runner.postCheckout(io, before orelse Oid.zero(sub.objectFormat()), commit, .branch)).failure;
+    return (try runner.postCheckout(io, moved.old orelse Oid.zero(sub.objectFormat()), moved.new, .branch)).failure;
 }
 
 /// The submodule's index and working tree made `commit`'s tree, `HEAD` left

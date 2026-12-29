@@ -23,7 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.list`, which is `worktree.engine.list`, takes a `worktree.Inputs`. Migration: `.{ .index = &index, .db = db }` for `&index`.
 - `transport.credential.Session.authorization` and `transport.credential.Session.hasInitial` may return `error.OutOfMemory`, where they said that there is no credential. Migration: `try` them.
 - `transport.credential.cache.StartError` and `transport.credential_cache_daemon.InProcess.Error` gain `OutOfMemory`, and with them `transport.credential.cache.Starter.start` and `transport.credential.cache.Starter.VTable.start`. Migration: return it from your `Starter` rather than `CacheDaemonNotStarted`; add the name to a switch without an `else`.
-- `rev_walk.bisect.Error` gains `CommitAncestryCycle`. Migration: add the name to a switch without an `else`.
+- `rev_walk.bisect.Error` gains `CommitAncestryCycle` and `NotAStash`, and `patch.am.Error` gains `NotAStash`, for a `MERGE_AUTOSTASH` that names no stash. Migration: add the names to a switch without an `else`.
 - `relic_lfs.api.Exchange.reader` and `relic_lfs.api.Engine.decoded` take the most bytes the caller accepts of the decoded body. Migration: pass the size you expect, or the bound you read to.
 - `repo.Repository.ConfigEdit` gains `replace`. Migration: none where you make one; add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
@@ -88,6 +88,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a loose object is synced unless `core.fsyncObjectFiles` is `false`, and a set `core.fsync` starts with loose objects, as git has both there. They were left unsynced.
 - The objects a merge is made again with for `log --remerge-diff` are not synced under `core.fsync`, as git passes over them: they are thrown away.
 - In a file with many lines alike, `diff.blame`, a diff with no context (`git diff -U0`) with its counts, and a merge's combined diff name the same line as new as git does. They could name another of the like lines, and `blame` its older commit.
+- A bisection's checkouts, a submodule's update, `patch.am.skip` and `patch.am.abort` end a cherry-pick, a revert or a merge under way, as git's do: its refs and message files go, and the work a merge put aside goes on the stash list. Only `AUTO_MERGE` went.
+  - `commit.sequencer.resetMerge`, `commit.rebase.skip` and `commit.rebase.abort` take the sequence away with its last pick, and a `--skip` of the apply backend `CHERRY_PICK_HEAD` and `REVERT_HEAD`.
 - A stash keeps a file staged as new whose file is gone from the disk, as git's does, and popped without its index brings it back.
 - A request whose `Authorization` header there is no memory for fails with `error.OutOfMemory`; it was sent without one.
 - The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.

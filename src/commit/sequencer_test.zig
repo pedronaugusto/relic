@@ -12,7 +12,7 @@ const testing_io = @import("../testing/io.zig");
 const fs = @import("../fs/fs.zig");
 const Repository = @import("../repo/repo.zig").Repository;
 const sequencer = @import("sequencer.zig");
-const under_way = @import("under_way.zig");
+const under_way = @import("../repo/under_way.zig");
 const object = @import("../object/object.zig");
 const three_way = @import("../merge/three_way.zig");
 

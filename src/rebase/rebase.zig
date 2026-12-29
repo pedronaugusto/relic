@@ -60,7 +60,7 @@ const rule_files = @import("../index/rule_files.zig");
 const merging = @import("../commit/merging.zig");
 const stash = @import("../commit/stash.zig");
 const sequencer = @import("../commit/sequencer.zig");
-const under_way = @import("../commit/under_way.zig");
+const under_way = @import("../repo/under_way.zig");
 const patch_id = @import("../diff/patch_id.zig");
 const rev_walk = @import("../walk/walk.zig");
 const diff = @import("../diff/diff.zig");
@@ -3789,8 +3789,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
         defer locked_index.deinit(io);
         try reset.toTree(gpa, io, repo, .{ .index = &locked_index.index, .tree = try repo.commitTree(io, try r.headOid()), .mode = .hard, .blocked = options.blocked, .grants = options.grants });
         try locked_index.commit(io);
-        try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
-        try merging.removeMergeState(io, repo, options.who, options.grants.hooks);
+        try under_way.endAll(io, repo, .{ .who = options.who, .hooks = options.grants.hooks });
         return skipApply(&r);
     }
     try sequencer.initConfig(repo);
@@ -3805,10 +3804,7 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
         const index = &locked_index.index;
         try reset.toTree(gpa, io, repo, .{ .index = index, .tree = try repo.commitTree(io, current), .mode = .hard, .blocked = options.blocked, .grants = options.grants });
         try locked_index.commit(io);
-        try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, options.grants.hooks);
-        try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, options.grants.hooks);
-        try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
-        try merging.removeMergeState(io, repo, options.who, options.grants.hooks);
+        try under_way.endAll(io, repo, .{ .who = options.who, .hooks = options.grants.hooks });
     }
     return proceed(gpa, io, repo, options);
 }
@@ -3842,12 +3838,8 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Err
     } else {
         try head_mod.advance(io, repo, h, tip.orig_head, .{ .who = who, .message = log, .hooks = options.grants.hooks });
     }
-    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, options.grants.hooks);
-    try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, options.grants.hooks);
-    // git removes `AUTO_MERGE` with the picks' refs, with a merge's state
-    // and as the rebase ends.
-    try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
-    try merging.removeMergeState(io, repo, who, options.grants.hooks);
+    try under_way.endAll(io, repo, .{ .who = who, .hooks = options.grants.hooks });
+    // git removes `AUTO_MERGE` once more as the rebase ends.
     try repo.refStore().root().delete(repo.allocator(), io, .rebase_head, options.grants.hooks);
     try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
     const restored = try restoreAutostash(&r, true);

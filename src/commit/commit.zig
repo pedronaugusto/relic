@@ -48,7 +48,7 @@ const worktree = @import("../checkout/checkout.zig");
 const index_mod = @import("../index/index.zig");
 const hooks = @import("../hooks.zig");
 const fs = @import("../fs/fs.zig");
-const under_way = @import("under_way.zig");
+const under_way = @import("../repo/under_way.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;

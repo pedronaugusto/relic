@@ -35,7 +35,7 @@ const Self = @This();
 const std = @import("std");
 const aegis = @import("aegis");
 const seam = @import("input.zig");
-const under_way = @import("under_way.zig");
+const under_way = @import("../repo/under_way.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -592,23 +592,10 @@ pub const StoreOptions = struct {
 /// commit not shaped like a stash is refused.
 pub fn store(io: Io, repo: *Repository, commit: Oid, options: StoreOptions) Self.Error!void {
     _ = try inspect(io, repo, commit);
-    try storeRef(io, repo, commit, .{
+    try under_way.listStash(io, repo, commit, .{
         .who = options.who,
         .message = options.message orelse "Created via \"git stash store\".",
         .hooks = options.hooks,
-    });
-}
-
-/// `refs/stash` moves to `commit`, and its log, which is the list, gains
-/// the line, made if it was not there: git's `do_store_stash`.
-fn storeRef(io: Io, repo: *Repository, commit: Oid, options: StoreOptions) Error!void {
-    var tx = repo.beginRefs(options.hooks);
-    defer tx.deinit(io);
-    try tx.update(ref_name, .{ .direct = commit }, .any);
-    try tx.commit(io, .{
-        .who = options.who,
-        .message = options.message.?,
-        .policy = .always,
     });
 }
 
@@ -699,7 +686,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     // A log that is gone with its ref still there is cleared first, as git
     // does, so the new stash starts a list rather than joining a broken one.
     if (!try repo.refStore().logExists(gpa, io, ref_name)) try clear(io, repo, .{ .hooks = options.grants.hooks });
-    try storeRef(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.grants.hooks });
+    try under_way.listStash(io, repo, stash_commit, .{ .who = options.who, .message = stash_message, .hooks = options.grants.hooks });
     if (options.grants.hooks != null) try ctx.takeIndex();
     try resetAfterPush(&ctx, &head_map, head_commit.tree, index_tree, untracked_files.items, options);
     try ctx.locked.commit(io);
@@ -716,9 +703,7 @@ fn endUnderWay(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks
     const at = head.oid orelse return error.NoInitialCommit;
     try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = at, .hooks = runner });
     try head_mod.advance(io, repo, head, at, .{ .who = who, .message = "reset: moving to HEAD", .hooks = runner });
-    try under_way.endLastPick(io, repo, runner);
-    try under_way.endMerge(io, repo, runner);
-    _ = try restoreAutostash(io, repo, merge_autostash, .{ .who = who, .apply = false, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
+    try under_way.endAll(io, repo, .{ .who = who, .hooks = runner });
 }
 
 /// A path whose file `push` takes from the disk: `null` where it is gone.

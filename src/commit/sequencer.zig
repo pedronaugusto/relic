@@ -46,7 +46,7 @@ const abbrev = @import("../odb/abbrev.zig");
 const todo = @import("todo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const merging = @import("merging.zig");
-const under_way = @import("under_way.zig");
+const under_way = @import("../repo/under_way.zig");
 const rerere = @import("../merge/rerere.zig");
 const config_mod = @import("../config/config.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -1178,7 +1178,7 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: ResetOptions) Sel
 pub fn quit(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
     try initConfig(repo);
     try removeSequencerState(io, repo);
-    try removeBranchState(io, repo, who, runner);
+    try under_way.endAll(io, repo, .{ .who = who, .hooks = runner });
 }
 
 /// Where `HEAD` is; git names it by its object name when it resets to it.
@@ -1244,15 +1244,7 @@ pub fn resetMerge(
     try locked_index.commit(io);
     try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = current, .hooks = options.grants.hooks });
     try head_mod.advance(io, repo, head, to, .{ .who = who, .message = log, .hooks = options.grants.hooks });
-    try removeBranchState(io, repo, who, options.grants.hooks);
-}
-
-/// `remove_branch_state`: the pseudo-refs and files a command in progress
-/// leaves, all of them. git removes `AUTO_MERGE` with the picks' refs and
-/// again with a merge's state.
-fn removeBranchState(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Error!void {
-    try under_way.endPick(io, repo, runner);
-    try merging.removeMergeState(io, repo, who, runner);
+    try under_way.endAll(io, repo, .{ .who = who, .hooks = options.grants.hooks });
 }
 
 test "fuzz: any bytes are an opts file or a named error" {

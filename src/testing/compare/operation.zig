@@ -23,7 +23,7 @@ const three_way = @import("../../merge/three_way.zig");
 const reset = @import("../../worktree/reset.zig");
 const merging = @import("../../commit/merging.zig");
 const sequencer = @import("../../commit/sequencer.zig");
-const under_way = @import("../../commit/under_way.zig");
+const under_way = @import("../../repo/under_way.zig");
 const commit_mod = @import("../../commit/commit.zig");
 const stash = @import("../../commit/stash.zig");
 const rebase = @import("../../rebase/rebase.zig");
@@ -506,9 +506,8 @@ fn change(gpa: Allocator, io: Io, repo: *Repository, force: bool, grants: Grants
     const from = head.shortName() orelse (head.oid orelse return error.UnbornBranch).hex(&hex);
     var message: [128]u8 = undefined;
     try head_mod.attach(io, repo, "refs/heads/topic", head.oid, .{ .who = who, .message = try std.mem.print(&message, "checkout: moving from {s} to topic", .{from}), .hooks = null });
-    // git's `remove_branch_state`: what a rebase or a pick before it left.
-    try under_way.endPick(io, repo, null);
-    try merging.removeMergeState(io, repo, who, null);
+    // What a rebase or a pick before it left.
+    try under_way.endAll(io, repo, .{ .who = who, .hooks = null });
 }
 
 /// `git reset --<mode> <name>`.

@@ -42,6 +42,7 @@ const fs = @import("../fs/fs.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const Granted = @import("../repo/granted.zig").Granted;
 const head_mod = @import("../repo/head.zig");
+const under_way = @import("../repo/under_way.zig");
 const message = @import("../object/message.zig");
 const mailinfo = @import("../mail/mail.zig");
 const input = @import("input.zig");
@@ -102,7 +103,7 @@ pub const Error = error{
     UnmergedIndex,
     /// `abort` would lose changes made since the session stopped.
     LocalChangesWouldBeOverwritten,
-} || mailinfo.Error || apply_mod.Error || three_way.Error || rerere.Error || hooks_mod.Error ||
+} || under_way.Error || mailinfo.Error || apply_mod.Error || three_way.Error || rerere.Error || hooks_mod.Error ||
     repo_mod.WriteError || head_mod.Error || index_mod.ReadError || index_mod.WriteError || worktree.Error ||
     aegis.own.ReadFileError || Io.Dir.DeleteTreeError || Io.Dir.RealPathError || notes.Error || diff.UnifiedError || text_encoding.ReencodeError;
 
@@ -1169,19 +1170,12 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
     const index = &locked_index.index;
     try reset.toTree(gpa, io, repo, .{ .index = index, .tree = tree, .mode = .merge, .grants = s.options.grants });
     try locked_index.commit(io);
-    try dropAutoMergeTwice(io, repo, options.grants.hooks);
+    try under_way.endAll(io, repo, .{ .who = options.committer, .hooks = options.grants.hooks });
     // A skipped commit is rewritten as the commit it was skipped on.
     if (s.rebasing) try recordRewritten(&s, head.oid orelse return error.MalformedState);
     try next(&s);
     try reload(&s);
     return run(&s, &arena_instance, false);
-}
-
-/// git's `clean_index` ends with `remove_branch_state`, which removes
-/// `AUTO_MERGE` with the picks' refs and again with a merge's state.
-fn dropAutoMergeTwice(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Error!void {
-    try head_mod.dropAutoMerge(io, repo, runner);
-    try head_mod.dropAutoMerge(io, repo, runner);
 }
 
 /// `git am --abort`: put `HEAD`, the index and the working tree back where
@@ -1217,7 +1211,7 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
         else => |e| return e,
     };
     try locked_index.commit(io);
-    try dropAutoMergeTwice(io, repo, options.grants.hooks);
+    try under_way.endAll(io, repo, .{ .who = options.committer, .hooks = options.grants.hooks });
     if (orig) |o| {
         try head_mod.advance(io, repo, head, o, .{ .who = options.committer, .message = "am --abort", .hooks = options.grants.hooks });
     } else if (head.branch) |branch| {

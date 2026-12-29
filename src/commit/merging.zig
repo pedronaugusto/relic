@@ -53,7 +53,7 @@ const config = @import("../config/config.zig");
 const ctype = @import("../text.zig").ctype;
 const pretty = @import("../pretty/pretty.zig");
 const stash = @import("stash.zig");
-const under_way = @import("under_way.zig");
+const under_way = @import("../repo/under_way.zig");
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -1450,9 +1450,7 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) S
     try head_mod.advance(io, repo, head, current, .{ .who = who, .message = "reset: moving to HEAD", .hooks = options.grants.hooks });
     // Applied, not put on the list as `git reset --merge` would put it: git's
     // `--abort` takes it out of that reset's way first.
-    // git removes `AUTO_MERGE` with a pick's refs and again with the merge's
-    // state.
-    try head_mod.dropAutoMerge(io, repo, options.grants.hooks);
+    try under_way.endLastPick(io, repo, options.grants.hooks);
     try under_way.endMerge(io, repo, options.grants.hooks);
     return stash.restoreAutostash(io, repo, autostash_place, .{
         .who = who,
@@ -1475,7 +1473,7 @@ fn dropMergeState(io: Io, repo: *Repository, options: Options) void {
 /// hook is told of each ref.
 pub fn removeMergeState(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
     try under_way.endMerge(io, repo, runner);
-    _ = try stash.restoreAutostash(io, repo, autostash_place, .{ .who = who, .apply = false, .grants = .{ .programs = null, .hooks = runner, .filters = .none } });
+    try under_way.storeAutostash(io, repo, who, runner);
 }
 
 /// `merge.ff`, every value in order as `git_merge_config` reads it: git's

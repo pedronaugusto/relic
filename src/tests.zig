@@ -211,6 +211,7 @@ test {
         _ = @import("testing/branch.zig");
         _ = @import("testing/remotes.zig");
         _ = @import("testing/submodule_add.zig");
+        _ = @import("testing/branch_state.zig");
         _ = @import("testing/tree_editor.zig");
         _ = @import("testing/chosen_lines.zig");
         _ = @import("testing/partial.zig");
