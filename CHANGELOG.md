@@ -77,6 +77,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.api.Exchange.isOutOfMemory`: whether a read of the body failed for want of memory.
 - `transport.url.forMessage` writes a URL for a message, by `{f}`: with neither its user part nor its query. What it returns is a `transport.url.ForMessage`.
 - `wire.credential.basicHeader` makes an `Authorization` value of the `Basic` scheme from a user and a password, and `wire.credential.basicHeaderFromUrl` from those a URL has, which it decodes.
+- `commit.head.readToLeave` reads `HEAD` for a checkout that is to leave it, as `git checkout` does: on a broken branch, no branch and no commit.
 
 ### Changed
 
@@ -152,6 +153,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `tables.list` that names a table twice is refused as damaged, `error.MalformedTablesList`.
 - A repository that keeps a reftable's stack holds open the `tables.list` it read, as git does, so that a list written since is never taken for it. On Windows, where a file held open can keep others from replacing it, none is held.
 - A transaction in a reftable moves every ref of a stack or none, and its result says which: once the list that names its table is in place, a cancel is kept for the task's next cancelation point, a compaction that fails is left to the next one, and `reference-transaction` hears `committed`.
+- A symbolic ref that names a broken ref, or one that comes back to itself, is given another target or an object, or is deleted, in both ref formats, as git does it. So `commit.head.attach` and `commit.head.detach` take `HEAD` off a broken branch, `rev_walk.bisect` does, and `commit.branch.delete` judges the others there by their upstreams.
 
 ## [0.32.1] - 2026-12-27
 

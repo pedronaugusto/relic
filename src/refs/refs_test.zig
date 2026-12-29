@@ -15,6 +15,7 @@ const fs = @import("../fs/fs.zig");
 const repo_mod = @import("../repo/repo.zig");
 const head_mod = @import("../repo/head.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
+const branch_mod = @import("../commit/branch.zig");
 const commit_mod = @import("../commit/commit.zig");
 const prune_mod = @import("../maintenance/prune.zig");
 const testgit = @import("../testing/git.zig");
@@ -360,6 +361,56 @@ test "a symbolic ref that comes back to itself is refused, in either ref format"
             defer repo.deinit(io);
             try expect.failure(error.SymbolicRefLoop, repo.refStore().resolve(gpa, io, "refs/heads/a"));
             try expect.failure(error.SymbolicRefLoop, repo.refStore().readOid(gpa, io, "refs/heads/b"));
+        }
+    }.inFormat);
+}
+
+test "HEAD goes from a broken branch to another or to a commit, and the branch can go then, in either ref format" {
+    try testgit.eachRefFormat(struct {
+        fn inFormat(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]enum { empty, text, circle }{ .empty, .text, .circle }) |kind| {
+                // Only a ref in a file of its own can hold no ref.
+                if (kind != .circle and format != .files) continue;
+                var r = try twoCommits(gpa, io, format);
+                defer r.deinit();
+                const side = try oidOf(gpa, io, &r, "side");
+                switch (kind) {
+                    .empty => try r.writeFile(io, ".git/refs/heads/main", ""),
+                    .text => try r.writeFile(io, ".git/refs/heads/main", "no ref\n"),
+                    .circle => {
+                        try r.exec(io, &.{ "symbolic-ref", "refs/heads/round", "refs/heads/main" });
+                        try r.exec(io, &.{ "symbolic-ref", "refs/heads/main", "refs/heads/round" });
+                    },
+                }
+                var repo = try Repository.open(gpa, io, r.dir, .{});
+                defer repo.deinit(io);
+                // What would commit to the branch is refused, and what
+                // leaves it is not.
+                if (kind == .circle) try expect.failure(error.SymbolicRefLoop, head_mod.read(gpa, io, &repo)) else try expect.failure(error.MalformedRef, head_mod.read(gpa, io, &repo));
+                var h = try head_mod.readToLeave(gpa, io, &repo);
+                defer h.deinit(gpa);
+                try std.testing.expect(h.branch == null and h.oid == null);
+                var kept = try branch_mod.delete(gpa, io, &repo, .{ .names = &.{"side"} }, .{ .hooks = null });
+                defer kept.deinit();
+                try expect.equal(@as(usize, 1), kept.refused.len);
+                try expect.equal(.not_merged, kept.refused[0].why);
+
+                try head_mod.attach(io, &repo, "refs/heads/side", h.oid, .{ .who = who, .message = "to a branch", .hooks = null });
+                const named = try r.line(io, &.{ "symbolic-ref", "HEAD" });
+                defer gpa.free(named);
+                try std.testing.expectEqualStrings("refs/heads/side", named);
+                try r.exec(io, &.{ "symbolic-ref", "HEAD", "refs/heads/main" });
+                try head_mod.detach(io, &repo, h.oid, side, .{ .who = who, .message = "to a commit", .hooks = null });
+                try std.testing.expect((try oidOf(gpa, io, &r, "HEAD")).eql(side));
+
+                if (kind != .circle) continue;
+                var gone = try branch_mod.delete(gpa, io, &repo, .{ .names = &.{ "main", "round" } }, .{ .force = true, .hooks = null });
+                defer gone.deinit();
+                try expect.equal(@as(usize, 2), gone.deleted.len);
+                try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/main") == null);
+            }
         }
     }.inFormat);
 }

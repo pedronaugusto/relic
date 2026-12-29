@@ -743,7 +743,8 @@ pub const DeleteOutcome = struct {
 
 /// git's `delete_branches` for `git branch -d`: each branch that no
 /// worktree holds and whose work has landed -- on the upstream it tracks
-/// when that is there, else on `HEAD` -- deleted in one transaction with
+/// when that is there, else on `HEAD`, which a broken branch gives no
+/// commit -- deleted in one transaction with
 /// its `branch.<name>` section. Each other one is a `Refusal`, and the
 /// rest still go. A symbolic branch goes itself, never what it names.
 /// `-r` and `force` skip the merge check. The names are taken as given:
@@ -757,7 +758,7 @@ pub fn delete(gpa: Allocator, io: Io, repo: *Repository, inputs: DeleteInputs, o
     const prefix = if (inputs.remote) "refs/remotes/" else "refs/heads/";
 
     const head_commit: ?Oid = if (force) null else head: {
-        const head = (try store.resolve(a, io, "HEAD")) orelse break :head null;
+        const head = (try store.resolveUnbroken(a, io, "HEAD")) orelse break :head null;
         break :head try commitOf(io, repo, head.oid);
     };
     const busy = if (inputs.remote) std.StringHashMapUnmanaged([]const u8).empty else try head_mod.checkedOutBranches(a, io, repo);
@@ -942,10 +943,7 @@ fn worktreeAt(a: Allocator, io: Io, repo: *Repository, admin: []const u8, head: 
         .direct => return .{ .admin = admin, .path = path, .head_ref = null, .unborn = false },
         .symbolic => |target| target,
     };
-    const unborn = (store.resolve(a, io, target) catch |err| switch (err) {
-        error.MalformedRef, error.SymbolicRefLoop => null,
-        else => |e| return e,
-    }) == null;
+    const unborn = try store.resolveUnbroken(a, io, target) == null;
     return .{ .admin = admin, .path = path, .head_ref = target, .unborn = unborn };
 }
 

@@ -1014,7 +1014,7 @@ fn checkout(c: *Ctx, rev: Oid, no_checkout: bool) Error!void {
 /// it, keeping what is changed locally, and `HEAD` detached at `target`, or
 /// made to name `branch`, with git's log line.
 fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!void {
-    var h = try head_mod.read(c.gpa, c.io, c.repo);
+    var h = try head_mod.readToLeave(c.gpa, c.io, c.repo);
     defer h.deinit(c.gpa);
     const old_desc: []const u8 = if (h.branch) |b|
         (if (std.mem.startsWith(u8, b, "refs/heads/")) b["refs/heads/".len..] else b)
@@ -1155,7 +1155,7 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
 
     // Where `HEAD` is, to come back to.
     var start_head: []const u8 = undefined;
-    var h = try head_mod.read(c.gpa, c.io, c.repo);
+    var h = try head_mod.readToLeave(c.gpa, c.io, c.repo);
     defer h.deinit(c.gpa);
     const head_oid = h.oid orelse return error.BadHead;
     if (!try c.emptyOrMissing("BISECT_START")) {
@@ -2062,6 +2062,10 @@ test "bisect refuses what git refuses" {
             try expect.failure(error.NotBisecting, mark(gpa, io, &u.repo, .{ .state = "good", .revs = &.{} }, test_options));
             try expect.failure(error.UnrecognizedOption, start(gpa, io, &u.repo, &.{"--bogus"}, test_options));
             try expect.failure(error.InvalidTerm, start(gpa, io, &u.repo, &.{ "--term-new=skip", "HEAD" }, test_options));
+            // On a branch that comes back to itself.
+            try u.ours.exec(io, &.{ "symbolic-ref", "refs/heads/circle", "refs/heads/circle" });
+            try u.ours.exec(io, &.{ "symbolic-ref", "HEAD", "refs/heads/circle" });
+            try expect.failure(error.BadHead, start(gpa, io, &u.repo, &.{}, test_options));
         }
     }.inFormat);
 }

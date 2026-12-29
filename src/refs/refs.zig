@@ -2361,8 +2361,10 @@ pub const Transaction = struct {
                     defer tx.gpa.free(target);
                     // A symbolic ref's own value is not an object name;
                     // an expected-value check on it is a check on what
-                    // it resolves to.
-                    if (try tx.store.resolve(tx.gpa, io, target)) |resolved| {
+                    // it resolves to: nothing, where that ref is broken,
+                    // which keeps no one from giving this one another
+                    // target or from deleting it.
+                    if (try tx.store.resolveUnbroken(tx.gpa, io, target)) |resolved| {
                         tx.gpa.free(resolved.name);
                         current_oid = resolved.oid;
                     }

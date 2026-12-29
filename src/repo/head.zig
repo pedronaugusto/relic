@@ -75,6 +75,19 @@ pub fn read(gpa: Allocator, io: Io, repo: *Repository) refs_mod.ReadError!Head {
     }
 }
 
+/// `read` for a `HEAD` about to go elsewhere, as `git checkout` reads it:
+/// where the branch it names is broken -- a file that holds no ref, a
+/// symbolic ref that comes back to itself -- it is on no branch and at no
+/// commit, both `null`. `attach` and `detach` then leave that branch as it
+/// is. `read` refuses there, so that nothing takes the branch for one with
+/// no commit yet and commits to it.
+pub fn readToLeave(gpa: Allocator, io: Io, repo: *Repository) refs_mod.ReadError!Head {
+    return read(gpa, io, repo) catch |err| switch (err) {
+        error.MalformedRef, error.SymbolicRefLoop, error.InvalidRefName, error.NameTooLong, error.BadPathName => .{ .branch = null, .oid = null },
+        else => |e| return e,
+    };
+}
+
 /// What a moved ref's log line says, and the hooks told of the move.
 pub const Log = struct {
     who: object.Signature,

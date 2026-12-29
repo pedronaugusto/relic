@@ -133,7 +133,9 @@ fn logRecords(gpa: Allocator, arena: Allocator, io: Io, store: anytype, name: []
 
 /// Follow symbolic refs through the stacks until an object name, with the
 /// transaction's own new values taking precedence. `null` for a name that
-/// is not there, which is an unborn branch's shape.
+/// is not there, which is an unborn branch's shape, and for a chain that
+/// goes round, as `Store.resolveUnbroken` has it: a transaction may give
+/// each ref of it another value.
 fn resolveIn(gpa: Allocator, stacks: *const Stacks, name: []const u8, pending: anytype) refs.ReadError!?Oid {
     // The target the stacks gave last, which `current` may be; one of the
     // transaction's own values is the transaction's.
@@ -163,7 +165,7 @@ fn resolveIn(gpa: Allocator, stacks: *const Stacks, name: []const u8, pending: a
             },
         }
     }
-    return error.SymbolicRefLoop;
+    return null;
 }
 
 /// `Store.list` over reftable.
