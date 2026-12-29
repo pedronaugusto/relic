@@ -492,6 +492,34 @@ test "a repository's stack is kept between reads and read again only when it cha
     try expect.equal(settled, cache.reloads(io));
 }
 
+test "a kept stack holds the list it read open, so that no list that replaces it has its inode" {
+    // A held file could keep others from replacing it there, so none is.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const cache = repo.refStore().state.cache.?;
+    // As read first, and as read again.
+    for ([_][]const u8{ "first", "second" }) |name| {
+        try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/main") != null);
+        try git.exec(io, &.{ "branch", name });
+        var guard = try cache.held.acquire(io);
+        defer guard.deinit(io);
+        const stack = &guard.value().stacks.?.main;
+        const held = try stack.list_file.?.borrow().*.stat(io);
+        const now = try git.dir.statFile(io, ".git/reftable/tables.list", .{});
+        // Replaced, and open here still: the system cannot give its inode away.
+        try expect.equal(@as(Io.File.NLink, 0), held.nlink);
+        try std.testing.expect(held.inode != now.inode);
+        try expect.equal(held.inode, stack.seen.inode);
+    }
+    try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/second") != null);
+}
+
 test "a log entry goes into the stack, where git looks for it, and no file is written" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

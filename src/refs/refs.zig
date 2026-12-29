@@ -140,6 +140,10 @@ pub const WatchScopes = struct {
 /// they are the same in a repository with no linked worktrees. `HEAD`,
 /// `refs/bisect`, `refs/worktree` and `refs/rewritten` are per-worktree and
 /// everything else is shared, which is the fixed list git uses.
+///
+/// Over reftable, the `Io` a call is given may be kept with the tables it
+/// reads, which are closed through it at a later read or at `deinit`: it
+/// outlives the store.
 pub const Store = struct {
     pub const Error = ErrorNamespace.Error;
 

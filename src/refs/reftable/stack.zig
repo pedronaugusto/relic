@@ -47,9 +47,9 @@ pub const Stack = @import("stack/cache.zig").Stack;
 /// A daemon that holds a repository for days and reads its refs all the
 /// time should not read `tables.list` and open every table for each read.
 /// This keeps them, and on each read looks at `tables.list`'s stat: the same
-/// file, size and time means nothing changed; otherwise the list is read,
-/// and only when its text differs is the stack reloaded, keeping the tables
-/// it still names open. That is how git's stack decides to reload. The
+/// file, size and time as the list it read, and holds open, means nothing
+/// changed; otherwise the list is read again, keeping the tables it still
+/// names open. That is how git's stack decides to reload. The
 /// cache is behind a lock, since a daemon reads from many tasks; a
 /// transaction reads its own stacks under its lock and does not touch it.
 pub const Cache = @import("stack/cache.zig").Cache;

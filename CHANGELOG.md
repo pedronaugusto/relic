@@ -37,6 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.LogPolicy.parse` is gone: `repo.Repository.reflogPolicy` says what `core.logAllRefUpdates` asks for. Migration: call that.
 - `repo.Settings` gains `log_refs`. Migration: none for one from `repo.Repository.settings`.
 - `refs.Transaction.Edit` gains `follows`. Migration: none where the transaction makes the edits; every field added has a default.
+- `refs.reftable.stack.Stack` gains `seen` and `list_file`, and `refs.reftable.stack.Cache.Held.main_seen` and `refs.reftable.stack.Cache.Held.worktree_seen` are gone: each stack keeps what it read of its list. Migration: none for a stack from `Stack.load`; read `seen` of the stacks in `Held.stacks`.
 - `relic_lfs.custom.Agent` gains the field `end_limit`. Migration: none for one from `relic_lfs.custom.Agent.open`; set `end_limit` in one made by hand.
 
 ### Added
@@ -148,6 +149,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A branch moved by its own name moves although `HEAD` goes from it to another branch meanwhile, in both ref formats: `HEAD`'s log then has no line of it. An update asked for through `HEAD` is refused there, with `error.ExpectedValueMismatch`.
 - A reftable whose `tables.list` is longer than 1 MiB is compacted: one limit, 16 MiB, holds wherever the list is read.
 - A `tables.list` that names a table twice is refused as damaged, `error.MalformedTablesList`.
+- A repository that keeps a reftable's stack holds open the `tables.list` it read, as git does, so that a list written since is never taken for it. On Windows, where a file held open can keep others from replacing it, none is held.
 
 ## [0.32.1] - 2026-12-27
 

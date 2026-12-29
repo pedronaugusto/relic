@@ -30,6 +30,7 @@ const ErrorNamespace = @This();
 const Self = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
@@ -74,6 +75,8 @@ pub const Stack = struct {
     pub const Error = ErrorNamespace.Error;
 
     gpa: Allocator,
+    /// What the files were opened through and are closed through, which
+    /// outlives the stack.
     io: Io,
     arena: std.heap.ArenaAllocator,
     kind: Kind,
@@ -83,6 +86,13 @@ pub const Stack = struct {
     files: []Io.File,
     /// `tables.list` as it was read.
     list: []const u8,
+    /// What a stat of the very list read said, or that there was none.
+    seen: Validity = .{ .present = false },
+    /// The list read, held open while the stack is: until then the system
+    /// gives its inode to no other file, so a list put in its place is never
+    /// taken for it. None on Windows, where a file held open can keep others
+    /// from replacing it, and a file's number counts its reuses.
+    list_file: ?fs.OwnedFile = null,
 
     fn empty(gpa: Allocator, io: Io, kind: Kind) Stack {
         return .{
@@ -134,13 +144,16 @@ pub const Stack = struct {
     /// taken the table.
     fn tryLoad(gpa: Allocator, io: Io, dir: Io.Dir, kind: Kind, old: ?*Stack, stale: *?[]u8) (ErrorNamespace.Error || error{FileNotFound})!Stack {
         var stack: Stack = .empty(gpa, io, kind);
-        errdefer stack.arena.deinit();
+        errdefer {
+            if (stack.list_file) |*file| file.deinit(io);
+            stack.arena.deinit();
+        }
         const arena = stack.arena.allocator();
-        const text = (try input.tablesList(io, dir, "tables.list", arena)) orelse {
+        if (!try stack.readList(dir)) {
             if (old) |o| o.closeUnclaimed(&.{});
             return stack;
-        };
-        stack.list = text;
+        }
+        const text = stack.list;
 
         // git's `parse_names`: every name ends with a newline, the last
         // one too, and a list that does not is a format error.
@@ -193,6 +206,28 @@ pub const Stack = struct {
         return stack;
     }
 
+    /// `tables.list` in `dir`, read into the stack with the stat of the file
+    /// it was read from, and that file held; whether there is one.
+    fn readList(s: *Stack, dir: Io.Dir) ErrorNamespace.Error!bool {
+        const file = dir.openFile(s.io, "tables.list", .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.IsDir => return false,
+            else => |e| return e,
+        };
+        var held = false;
+        defer if (!held) file.close(s.io);
+        const st = try file.stat(s.io);
+        s.list = input.opened(s.io, file, st.size, s.arena.allocator(), .tables_list) catch |err| switch (err) {
+            error.IsDir => return false,
+            else => |e| return e,
+        };
+        s.seen = .from(st);
+        if (builtin.target.os.tag != .windows) {
+            s.list_file = .init(file);
+            held = true;
+        }
+        return true;
+    }
+
     fn indexOf(s: *const Stack, name: []const u8) ?usize {
         for (s.names, 0..) |n, i| {
             if (std.mem.eql(u8, n, name)) return i;
@@ -200,9 +235,11 @@ pub const Stack = struct {
         return null;
     }
 
-    /// Close the tables `keep` does not name, whose files a reload has not
-    /// taken over.
+    /// Close the list, and the tables `keep` does not name, whose files a
+    /// reload has not taken over.
     fn closeUnclaimed(s: *Stack, keep: []const []const u8) void {
+        if (s.list_file) |*file| file.deinit(s.io);
+        s.list_file = null;
         for (s.names, s.files) |name, file| {
             var kept = false;
             for (keep) |k| {
@@ -215,6 +252,7 @@ pub const Stack = struct {
 
     /// Release the stack and close its tables.
     pub fn deinit(s: *Stack) void {
+        if (s.list_file) |*file| file.deinit(s.io);
         for (s.files) |f| f.close(s.io);
         s.arena.deinit();
         s.* = undefined;
@@ -460,9 +498,9 @@ fn tableName(io: Io, buf: *[64]u8, min: u64, max: u64) TableName {
 /// A daemon that holds a repository for days and reads its refs all the
 /// time should not read `tables.list` and open every table for each read.
 /// This keeps them, and on each read looks at `tables.list`'s stat: the same
-/// file, size and time means nothing changed; otherwise the list is read,
-/// and only when its text differs is the stack reloaded, keeping the tables
-/// it still names open. That is how git's stack decides to reload. The
+/// file, size and time as the list it read, and holds open, means nothing
+/// changed; otherwise the list is read again, keeping the tables it still
+/// names open. That is how git's stack decides to reload. The
 /// cache is behind a lock, since a daemon reads from many tasks; a
 /// transaction reads its own stacks under its lock and does not touch it.
 pub const Cache = struct {
@@ -474,8 +512,6 @@ pub const Cache = struct {
     /// What the lock guards.
     pub const Held = struct {
         stacks: ?Stacks = null,
-        main_seen: ?Validity = null,
-        worktree_seen: ?Validity = null,
         reloads: u64 = 0,
     };
 
@@ -507,19 +543,17 @@ pub const Cache = struct {
         const main_now = try Validity.of(io, store.commonDir());
         const worktree_now: ?Validity = if (isLinked(store)) try Validity.of(io, store.gitDir()) else null;
         if (h.stacks) |*st| {
-            if (Validity.same(h.main_seen, main_now) and
-                (!isLinked(store) or Validity.same(h.worktree_seen, worktree_now)))
-            {
-                return st;
-            }
-            // The stat moved; the list may not have. Reload only what did.
+            const main_same = st.main.seen.eql(main_now);
+            const worktree_same = if (worktree_now) |now| st.worktree.?.seen.eql(now) else true;
+            if (main_same and worktree_same) return st;
+            // Reload only what moved.
             h.reloads += 1;
-            if (!Validity.same(h.main_seen, main_now)) {
+            if (!main_same) {
                 const fresh = try reloadIn(c.gpa, io, store.commonDir(), store.objectFormat(), &st.main);
                 st.main.arena.deinit();
                 st.main = fresh;
             }
-            if (isLinked(store) and !Validity.same(h.worktree_seen, worktree_now)) {
+            if (!worktree_same) {
                 const fresh = try reloadIn(c.gpa, io, store.gitDir(), store.objectFormat(), &st.worktree.?);
                 st.worktree.?.arena.deinit();
                 st.worktree = fresh;
@@ -527,8 +561,6 @@ pub const Cache = struct {
         } else {
             h.stacks = try Stacks.open(c.gpa, io, store);
         }
-        h.main_seen = main_now;
-        h.worktree_seen = worktree_now;
         return &h.stacks.?;
     }
 };
@@ -538,7 +570,8 @@ const FileTime = aegis.units.Instant(.real, .nanosecond, i96);
 
 /// What a stat of `tables.list` says: enough to tell that it was replaced.
 /// A list is only ever replaced by a rename, so the file's identity changes
-/// with every write; its size and time are checked as well, as git's are.
+/// with every write while the one read is held open (`Stack.list_file`); its
+/// size and time are checked as well, as git's are.
 const Validity = struct {
     present: bool,
     inode: Io.File.INode = 0,
@@ -551,12 +584,14 @@ const Validity = struct {
             error.Canceled => return error.Canceled,
             else => return error.ReftableMissing,
         };
+        return .from(st);
+    }
+
+    fn from(st: Io.File.Stat) Validity {
         return .{ .present = true, .inode = st.inode, .size = st.size, .mtime = .fromTimestamp(st.mtime, .exact) };
     }
 
-    fn same(seen: ?Validity, now: ?Validity) bool {
-        const a = seen orelse return false;
-        const b = now orelse return false;
+    fn eql(a: Validity, b: Validity) bool {
         return a.present == b.present and a.inode == b.inode and a.size == b.size and a.mtime.eql(b.mtime);
     }
 };
