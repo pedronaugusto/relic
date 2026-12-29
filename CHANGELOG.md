@@ -52,6 +52,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.FilePair.Sources.given`: the bytes of a side that no object database holds.
 - `worktree.engine.WriteEntryOptions.replacing` and `WriteBytesOptions.replacing`: what the caller last saw at the path, a `worktree.engine.Standing`, and nothing else is replaced.
 - `worktree.convert.Session.meansOf`: by what means a file is converted, among them whether LFS keeps its content apart from its blob.
+- `worktree.convert.Session.writesAlike` and `worktree.attributes.writesLfAsCrlf`: whether two texts of one path are written with the same line endings and in the same encoding, and whether a checkout writes a text's lone LFs as CRLF.
 - `config.Config.hasSectionIn`: whether a file has a section that its edits find.
 - `submodule.add`, `submodule.setUrl` and `submodule.setBranch`: `git submodule add`, `set-url` and `set-branch`.
 - `transport.clone.SubmoduleOptions.reference` and `.dissociate`: `--reference` and `--dissociate` for the clones of `submodule.add` and `submodule.update`.

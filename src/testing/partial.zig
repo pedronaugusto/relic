@@ -686,3 +686,42 @@ test "lines of a file in another encoding are discarded in that encoding" {
     defer gpa.free(held);
     try std.testing.expectEqualSlices(u8, wide("one\ntwo\nthree\n"), held);
 }
+
+test "lines are not discarded where the others would get another line ending or encoding" {
+    const Kept = struct { committed: []const u8, attributes: []const u8, file: []const u8, as_stored: []const u8 };
+    const wide = std.mem.sliceAsBytes(std.unicode.utf8ToUtf16LeStringLiteral("one\ncaf\u{e9}\n"));
+    for ([_]Kept{
+        // With a lone CR it is no text to `core.autocrlf`, and without one it
+        // is written with CRLF.
+        .{ .committed = "one\ntwo\n", .attributes = "", .file = "one\ntwo\n10%\r20%\n", .as_stored = "one\r\ntwo\r\n" },
+        // What is not UTF-8 is written as it is stored.
+        .{ .committed = "one\ncaf\xe9\n", .attributes = "f text eol=lf working-tree-encoding=UTF-16LE\n", .file = wide, .as_stored = "one\ncaf\xe9\n" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.attributes});
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        try git.writeFile(io, "f", case.committed);
+        try git.exec(io, &.{ "add", "-A" });
+        try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+        try git.setConfig(io, "core.autocrlf", "true");
+        try git.writeFile(io, ".gitattributes", case.attributes);
+        try git.writeFile(io, "f", case.file);
+        var repo: Repository = try .open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var p = try read(&repo, "f", .unstaged);
+        defer p.deinit();
+        try expect.equal(1, p.diff.hunks.len);
+        var chosen: Chosen = try .none(gpa, p.diff.lines);
+        defer chosen.deinit(gpa);
+        chosen.addHunk(p.diff.hunks[0]);
+        const choice: partial.Choice = .{ .part = .{ .lines = &chosen } };
+        try expect.failure(error.OtherLinesChange, partial.discard(&p, io, &repo, choice, .{ .grants = .none }));
+        const untouched = try git.readFile(io, "f");
+        defer gpa.free(untouched);
+        try std.testing.expectEqualSlices(u8, case.file, untouched);
+        try partial.discard(&p, io, &repo, choice, .{ .grants = .none, .others = .as_stored });
+        const held = try git.readFile(io, "f");
+        defer gpa.free(held);
+        try std.testing.expectEqualSlices(u8, case.as_stored, held);
+    }
+}

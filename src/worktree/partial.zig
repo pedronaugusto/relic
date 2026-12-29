@@ -60,11 +60,13 @@ pub const Error = checkout.Error || Repository.Error || Repository.LoadWorktreeE
     /// none where one did. The lines not chosen would be filtered once too
     /// often, or not at all.
     FilterNotGranted,
-    /// Some lines were to be discarded of a file that is another one once it
-    /// is stored and written again, so the lines not chosen would change
-    /// too: a filter's clean strips what its smudge does not give back, the
-    /// line endings are mixed or not the ones written here, or an `$Id$` is
-    /// expanded. Nothing is written; `WriteOptions.others` goes on.
+    /// Some lines were to be discarded, and the lines not chosen would
+    /// change too: the file is another one once it is stored and written
+    /// again, as where a filter's clean strips what its smudge does not give
+    /// back, the line endings are mixed or not the ones written here, or an
+    /// `$Id$` is expanded; or it is written with other line endings or in
+    /// another encoding without the chosen lines than with them. Nothing is
+    /// written; `WriteOptions.others` goes on.
     OtherLinesChange,
     /// What the call would change is no longer what was read, or the
     /// `Partial` was used already. Nothing is changed; read again.
@@ -98,8 +100,8 @@ pub const WriteOptions = struct {
     /// What the working tree's file may be read and written through.
     grants: Grants,
     filter_report: ?*filter.Report = null,
-    /// Of `discard` alone, and of a part: the lines not chosen, where the
-    /// file does not come back as it is from being stored and written.
+    /// Of `discard` alone, and of a part: the lines not chosen, where they
+    /// do not come back as they are from being stored and written.
     others: Others = .kept,
 
     pub const Others = enum {
@@ -497,9 +499,12 @@ pub fn unstage(p: *Partial, io: Io, repo: *Repository, choice: Choice) Self.Erro
 ///
 /// Of a part, the lines not chosen stay byte for byte: the file is stored and
 /// written once more to see that it comes back as it is, a filter's program
-/// run for it, and one that does not is `error.OtherLinesChange`, where git
-/// changes those lines and says nothing. `WriteOptions.others` asks for git's
-/// way.
+/// run for it, and what is written in its place has to get the same line
+/// endings and the same encoding. Else it is `error.OtherLinesChange`, where
+/// git changes those lines and says nothing. `WriteOptions.others` asks for
+/// git's way. A filter's program that makes of one line what the others
+/// decide, as one that sorts or encrypts the file, cannot be found out like
+/// this: with one, lines not chosen may change.
 ///
 /// `error.Changed` where the index has another entry for the path than when
 /// it was read, or the file is not what was read, looked at once the
@@ -531,7 +536,14 @@ pub fn discard(p: *Partial, io: Io, repo: *Repository, choice: Choice, options: 
         .report = options.filter_report,
     });
     defer conv.deinit(io);
-    if (choice == .part) if (made) |to| if (to.content != .same) try requireOthers(p, arena.allocator(), io, wt, &conv, rules, options.others);
+    if (choice == .part) if (made) |to| {
+        const text: ?[]const u8 = switch (to.content) {
+            .same => null,
+            .other => p.diff.old,
+            .made => |own| own,
+        };
+        if (text) |new| try requireOthers(p, arena.allocator(), io, wt, .{ .conv = &conv, .rules = rules, .text = new, .others = options.others });
+    };
     putBack(p, gpa, io, wt, db, &conv, rules, made) catch |err| return switch (err) {
         error.LocalChangesWouldBeOverwritten => error.Changed,
         else => |e| e,
@@ -539,10 +551,16 @@ pub fn discard(p: *Partial, io: Io, repo: *Repository, choice: Choice, options: 
     p.used = true;
 }
 
+/// The text a part is to be written as, and by what.
+const Rewrite = struct { conv: *convert.Session, rules: checkout.Rules, text: []const u8, others: WriteOptions.Others };
+
 /// That what is read of the file is written as the file is, by the filter it
-/// was read through, so that a text made of it changes no line but the
-/// chosen.
-fn requireOthers(p: *const Partial, arena: Allocator, io: Io, wt: Io.Dir, conv: *convert.Session, rules: checkout.Rules, others: WriteOptions.Others) Self.Error!void {
+/// was read through, and `to.text` with the same line endings and in the same
+/// encoding, so that it changes no line but the chosen. A filter's program
+/// that goes by the whole text may still write another line otherwise.
+fn requireOthers(p: *const Partial, arena: Allocator, io: Io, wt: Io.Dir, to: Rewrite) Self.Error!void {
+    const conv = to.conv;
+    const rules = to.rules;
     // No file there has no other lines.
     if (p.standing != .file) return;
     const held = p.held orelse return;
@@ -553,7 +571,8 @@ fn requireOthers(p: *const Partial, arena: Allocator, io: Io, wt: Io.Dir, conv: 
     } else .{ .items = &.{} };
     const means = try conv.meansOf(path.bytes, applied);
     if (means.program != p.means.program or means.apart != p.means.apart) return error.FilterNotGranted;
-    if (others == .as_stored) return;
+    if (to.others == .as_stored) return;
+    if (!try conv.writesAlike(arena, .{ held, to.text }, applied)) return error.OtherLinesChange;
     const was = p.standing.file.oid;
     switch (try conv.toWorktree(arena, .{ .path = path.bytes, .blob = held, .applied = applied }, .{})) {
         .bytes => |back| if (!hash.Hasher.object(was.kind, "blob", back).eql(was)) return error.OtherLinesChange,

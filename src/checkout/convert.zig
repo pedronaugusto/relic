@@ -346,6 +346,34 @@ pub const Session = struct {
         }
     }
 
+    /// Whether `toWorktree` writes a line that both `texts` have the same
+    /// way, whichever of the two it writes: with the same line ending, in
+    /// the same encoding, and not both with an `$Id$`, which names the whole
+    /// text. What a filter makes of a line where the rest is another cannot
+    /// be told, and is not part of the answer.
+    pub fn writesAlike(s: *const Session, a: Allocator, texts: [2][]const u8, applied: attributes.Attributes) ErrorNamespace.Error!bool {
+        if (std.mem.eql(u8, texts[0], texts[1])) return true;
+        const encoded = try encodingOf(applied) != null;
+        var named: [2]bool = undefined;
+        var crlf: [2]?bool = undefined;
+        var utf8: [2]?bool = undefined;
+        for (texts, 0..) |text, i| {
+            const ident = if (identOn(applied)) try identToWorktree(a, s.options.kind, text) else null;
+            named[i] = ident != null;
+            crlf[i] = attributes.writesLfAsCrlf(ident orelse text, applied, s.options.core);
+            // An empty text has no line, and any other is converted only
+            // where it is UTF-8.
+            utf8[i] = if (encoded and text.len != 0) std.unicode.utf8ValidateSlice(text) else null;
+        }
+        if (named[0] and named[1]) return false;
+        return agree(crlf) and agree(utf8);
+    }
+
+    /// Whether two answers are one, where a text without any goes with both.
+    fn agree(answers: [2]?bool) bool {
+        return (answers[0] orelse return true) == (answers[1] orelse return true);
+    }
+
     /// Refuse a file at `path` that `toWorktree` would refuse whatever its
     /// blob holds: one with an attribute or a `working-tree-encoding` this
     /// does not convert, or a required filter with no driver, no permission
@@ -1080,6 +1108,38 @@ pub fn identToWorktree(a: Allocator, kind: hash.Kind, src: []const u8) Allocator
 }
 
 const testing = std.testing;
+
+test "two texts are written alike where their common lines get one ending and one encoding" {
+    const on: attributes.Attributes = .{ .items = &.{.{ .name = "ident", .state = .set }} };
+    const wide: attributes.Attributes = .{ .items = &.{.{ .name = "working-tree-encoding", .state = .{ .value = "UTF-16LE" } }} };
+    const none: attributes.Attributes = .{ .items = &.{} };
+    const crlf: attributes.Attributes = .{ .items = &.{.{ .name = "eol", .state = .{ .value = "crlf" } }} };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { bool, attributes.Attributes, [2][]const u8 }{
+        .{ true, none, .{ "a\nb\n", "a\n" } },
+        // `core.autocrlf` leaves the endings of what looks binary, or has a
+        // CRLF already.
+        .{ false, none, .{ "a\nb\rc\n", "a\n" } },
+        .{ false, none, .{ "a\nb\r\n", "a\n" } },
+        .{ true, none, .{ "a\nb\rc\n", "a\nb\r\n" } },
+        .{ true, none, .{ "a\nb\rc\n", "" } },
+        .{ true, crlf, .{ "a\nb\rc\n", "a\n" } },
+        .{ true, wide, .{ "a\ncaf\xc3\xa9\n", "a\n" } },
+        .{ false, wide, .{ "a\ncaf\xe9\n", "a\n" } },
+        .{ true, wide, .{ "a\ncaf\xe9\n", "" } },
+        .{ false, on, .{ "$Id$\na\n", "$Id$\n" } },
+        .{ true, on, .{ "$Id$\na\n", "a\n" } },
+        .{ true, on, .{ "$Id$\n", "$Id$\n" } },
+    }) |case| {
+        const alike, const applied, const texts = case;
+        errdefer std.debug.print("{any} and {any}\n", .{ texts[0], texts[1] });
+        var session: Session = .open(testing.allocator, testing.io, .{ .wt = .of(Io.Dir.cwd()), .kind = .sha1, .core = .{ .autocrlf = .true }, .filters = .{ .without = &.{} }, .programs = null });
+        defer session.deinit(testing.io);
+        try expect.equal(alike, try session.writesAlike(arena.allocator(), texts, applied));
+        try expect.equal(alike, try session.writesAlike(arena.allocator(), .{ texts[1], texts[0] }, applied));
+    }
+}
 
 test "ident collapses on the way in and names the blob on the way out" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

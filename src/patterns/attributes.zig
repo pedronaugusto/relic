@@ -1298,6 +1298,13 @@ fn writesEveryLf(stat: TextStat, action: CrlfAction, core: CoreSettings) bool {
     return stat.lonecr == 0 and stat.crlf == 0 and !statsAreBinary(stat);
 }
 
+/// Whether `toWorktree` writes the lone LFs of `bytes` as CRLF, `null` where
+/// there are none.
+pub fn writesLfAsCrlf(bytes: []const u8, a: Attributes, core: CoreSettings) ?bool {
+    const stat = gatherStats(bytes);
+    return if (stat.lonelf == 0) null else writesEveryLf(stat, crlfAction(a, core), core);
+}
+
 /// Convert for the working tree: LF becomes CRLF where the attributes and
 /// the configuration ask for it.
 pub fn toWorktree(gpa: Allocator, bytes: []const u8, a: Attributes, core: CoreSettings) Allocator.Error!Conversion {
