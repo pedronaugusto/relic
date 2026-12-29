@@ -9,9 +9,10 @@
 //! the other started.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const suite = @import("helpers.zig");
-const Counting = @import("shakedown").alloc.Counting;
+const Counting = shakedown.alloc.Counting;
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -100,6 +101,28 @@ pub const Pair = struct {
         return repo_mod.Repository.open(pair.gpa, io, pair.ours.dir, .{});
     }
 };
+
+/// The base, where another process runs git in `other` just as this one goes
+/// to take the lock of `config`: before the lock, relic asks whether the file
+/// is a link, and it asks that of it nowhere else.
+pub const WrittenMeanwhile = shakedown.Layer(struct {
+    other: *testgit.Repo,
+    args: []const []const u8,
+    /// How many more times it does.
+    times: usize,
+    failure: ?anyerror = null,
+}, .{ .dirReadLink = writeBeforeLock });
+
+fn writeBeforeLock(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, buffer: []u8) Io.Dir.ReadLinkError!usize {
+    const l = WrittenMeanwhile.of(userdata);
+    if (l.state.times != 0 and std.mem.eql(u8, path, "config")) {
+        l.state.times -= 1;
+        l.state.other.exec(l.base, l.state.args) catch |err| {
+            l.state.failure = err;
+        };
+    }
+    return l.base.vtable.dirReadLink(l.base.userdata, dir, path, buffer);
+}
 
 /// A fixture a script built in a ref format, kept for the test process, so
 /// each `Pair` of that script and format copies it rather than running the

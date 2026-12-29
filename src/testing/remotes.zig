@@ -15,6 +15,7 @@ const remotes = @import("../transport/remotes.zig");
 const Repository = @import("../repo/repo.zig").Repository;
 
 const Pair = history.Pair;
+const WrittenMeanwhile = history.WrittenMeanwhile;
 const who = history.who;
 
 /// `main` and `topic/one` in `origin`, a bare copy, fetched, its `HEAD`
@@ -774,28 +775,6 @@ test "a remote whose section does not begin its line is neither renamed nor remo
         try expectSame(&pair, io);
         try expect.failure(error.GitFailed, pair.git.exec(io, &.{ "remote", "remove", "origin" }));
     }
-}
-
-/// The base, where another process runs git in `other` just as this one goes
-/// to take the lock of `config`: before the lock, relic asks whether the file
-/// is a link, and it asks that of it nowhere else.
-const WrittenMeanwhile = shakedown.Layer(struct {
-    other: *testgit.Repo,
-    args: []const []const u8,
-    /// How many more times it does.
-    times: usize,
-    failure: ?anyerror = null,
-}, .{ .dirReadLink = writeBeforeLock });
-
-fn writeBeforeLock(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, buffer: []u8) Io.Dir.ReadLinkError!usize {
-    const l = WrittenMeanwhile.of(userdata);
-    if (l.state.times != 0 and std.mem.eql(u8, path, "config")) {
-        l.state.times -= 1;
-        l.state.other.exec(l.base, l.state.args) catch |err| {
-            l.state.failure = err;
-        };
-    }
-    return l.base.vtable.dirReadLink(l.base.userdata, dir, path, buffer);
 }
 
 /// A git command that another process runs in a repository this one has open,

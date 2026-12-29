@@ -112,7 +112,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.
 - `rev_walk.bisect.run` ends with `error.CommitAncestryCycle` where a damaged commit-graph makes a commit its own ancestor and the command calls every commit bad; it went on for ever.
 - A lazy fetch registers `blob:none` for a promisor remote only where no process has given the remote a filter by then.
-- `commit.branch.deleteMerged` goes by what the configuration's files say as it begins, and clears an upstream only where it is still the one that went.
+- `commit.branch.deleteMerged` goes by what the configuration's files say as it begins, and clears the upstream of a branch it keeps only where that is still the one that went.
 - A Git LFS answer in zstd is given memory for what relic takes of it, not for the window it asks for, and an object longer than its pointer says is refused without another attempt.
 - A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory`. It was `error.ConnectionFailed` or `error.RemoteHungUp`, and a Git LFS transfer was tried again.
 - A URL in a message holds neither its user part, `user:password@` or a token in its place, nor its query: in every message of `relic_lfs`, in `transport.auth.Failure.url`, and in the warnings about a bundle URI, an alternate of a dumb HTTP server and a promisor remote. Where a URL is written so that a password in it has no certain end, only its scheme is shown.

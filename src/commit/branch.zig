@@ -589,25 +589,47 @@ pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInp
     outcome.kept = try kept.toOwnedSlice(a);
     if (options.dry_run or deletable.count() == 0) return outcome;
 
-    var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
-    for (deletable.keys()) |name| try edits.append(a, .{ .remove_section = .{ .section = "branch", .subsection = name } });
     // git's `clear_deleted_upstreams`: a kept base whose own upstream went.
+    var orphans: std.ArrayList(remote_mod.Branch) = .empty;
     for (protected.items) |name| {
         const base = localUpstream(try listing.upstreamOf(name)) orelse continue;
-        if (!deletable.contains(base)) continue;
-        const settings: remote_mod.Branch = try .get(a, config, name);
-        for (settings.merge) |merge| {
-            try edits.append(a, .{ .unset = .{ .name = try a.print("branch.{s}.merge", .{name}), .value = merge } });
-        }
-        if (settings.remote) |remote| {
-            try edits.append(a, .{ .unset = .{ .name = try a.print("branch.{s}.remote", .{name}), .value = remote } });
-        }
+        if (deletable.contains(base)) try orphans.append(a, try .get(a, config, name));
     }
     const doomed = try a.alloc([]const u8, deletable.count());
     for (deletable.keys(), doomed) |name, *ref| ref.* = try a.print("refs/heads/{s}", .{name});
     try repo.refStore().deleteRefs(gpa, io, doomed, .{ .hooks = options.hooks });
-    _ = try repo.writeConfig(io, .local, edits.items, .{});
-    return outcome;
+    while (true) {
+        var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
+        for (deletable.keys()) |name| try edits.append(a, .{ .remove_section = .{ .section = "branch", .subsection = name } });
+        for (orphans.items) |*was| {
+            const now: remote_mod.Branch = try .get(a, repo.configuration(), was.name);
+            if (!sameUpstream(was, &now)) continue;
+            for ([_][]const u8{ "merge", "remote" }) |setting| {
+                try edits.append(a, .{ .unset = .{ .name = try a.print("branch.{s}.{s}", .{ was.name, setting }) } });
+            }
+        }
+        var write = repo.prepareConfig(io, .local, edits.items, .{}) catch |err| switch (err) {
+            // Looked at again in what the other process wrote.
+            error.ConfigChanged => {
+                _ = try repo.refreshConfig(io, .{});
+                continue;
+            },
+            else => |e| return e,
+        };
+        defer write.deinit(io);
+        _ = try write.commit(io);
+        return outcome;
+    }
+}
+
+/// Whether two readings of a branch give it one upstream.
+fn sameUpstream(was: *const remote_mod.Branch, is: *const remote_mod.Branch) bool {
+    if ((was.remote == null) != (is.remote == null) or was.merge.len != is.merge.len) return false;
+    if (was.remote) |remote| if (!std.mem.eql(u8, remote, is.remote.?)) return false;
+    for (was.merge, is.merge) |a, b| {
+        if (!std.mem.eql(u8, a, b)) return false;
+    }
+    return true;
 }
 
 /// The branch an upstream is, when it is one here.

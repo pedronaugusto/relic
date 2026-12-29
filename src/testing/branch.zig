@@ -603,6 +603,39 @@ test "delete-merged goes by what another process has configured since the reposi
     try std.testing.expectEqualStrings("stays", outcome.kept[0]);
 }
 
+test "delete-merged clears the upstream of a branch it keeps only where no process has given it another by then" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // `base` is kept for `top`, which builds on it, and `goes` was its
+    // upstream. `branch.base.remote` is `.` before and after.
+    for ([_]?[]const u8{ null, "refs/heads/main" }) |given| {
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, mergedScript);
+        defer pair.deinit();
+        for ([_][]const []const u8{
+            &.{ "branch", "-q", "--track", "goes", "origin/next" },
+            &.{ "branch", "-q", "--track", "base", "goes" },
+            &.{ "branch", "-q", "--track", "top", "base" },
+            &.{ "checkout", "-q", "--detach" },
+        }) |args| try pair.ours.exec(io, args);
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        const other = [_][]const u8{ "config", "branch.base.merge", given orelse "" };
+        var beside: history.WrittenMeanwhile = .init(io, .{ .other = &pair.ours, .args = &other, .times = @intFromBool(given != null) });
+        var outcome = try branch.deleteMerged(gpa, beside.io(), &repo, .{ .upstreams = &.{ "origin/next", "goes" } }, .{ .hooks = null });
+        defer outcome.deinit();
+        if (beside.state.failure) |err| return err;
+        try expect.equal(@as(usize, 0), beside.state.times);
+        try expect.equal(@as(usize, 1), outcome.deleted.len);
+        try std.testing.expectEqualStrings("goes", outcome.deleted[0].name);
+        const config = repo.configuration();
+        try expect.equal(given == null, config.get("branch.base.remote") == null);
+        if (given) |merge| try std.testing.expectEqualStrings(merge, config.get("branch.base.merge").?) else try std.testing.expect(config.get("branch.base.merge") == null);
+        try std.testing.expect(config.get("branch.goes.remote") == null);
+        try std.testing.expectEqualStrings("refs/heads/base", config.get("branch.top.merge").?);
+    }
+}
+
 test "delete-merged refuses a pattern that names no branch, as git 2.56's does" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
