@@ -64,6 +64,7 @@ const http = std.http;
 
 const config_mod = @import("../config/config.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const program = @import("../process.zig").program;
 const pkt_line = @import("../codec.zig").pkt_line;
 const url_mod = @import("url.zig");
@@ -961,7 +962,7 @@ const Http = struct {
         if (file == null) return;
         h.cookies = .init(h.gpa, .{});
         if (file.?.len == 0) return;
-        const opened = Io.Dir.cwd().openFile(h.io, file.?, .{}) catch |err| switch (err) {
+        const opened = disk_names.openFile(h.io, .cwd(), file.?, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return,
         };

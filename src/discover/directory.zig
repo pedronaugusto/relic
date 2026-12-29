@@ -9,6 +9,7 @@ const std = @import("std");
 const expect = @import("shakedown").expect;
 const Io = std.Io;
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const discover_input = @import("input.zig");
 
 /// All errors reported by this namespace.
@@ -61,10 +62,7 @@ pub fn openCommon(io: Io, git_dir: Io.Dir) Self.Error!?fs.OwnedDir {
     };
     const target = std.mem.trimEnd(u8, text, "\r\n");
     if (target.len == 0) return error.BrokenCommonDir;
-    const opened = if (std.Io.Dir.path.isAbsolute(target))
-        Io.Dir.openDirAbsolute(io, target, .{ .iterate = true })
-    else
-        git_dir.openDir(io, target, .{ .iterate = true });
+    const opened = disk_names.openDir(io, git_dir, target, .{ .iterate = true });
     return fs.OwnedDir.init(opened catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return error.BrokenCommonDir,
         else => |e| return e,

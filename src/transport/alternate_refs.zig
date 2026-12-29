@@ -15,6 +15,7 @@ const Io = std.Io;
 
 const config_mod = @import("../config/config.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const hash = @import("../hash/hash.zig");
 const program = @import("../process.zig").program;
 const repo_mod = @import("../repo/repo.zig");
@@ -45,7 +46,7 @@ pub fn read(gpa: Allocator, io: Io, repo: *repo_mod.Repository, programs: ?progr
     for (try repo.objectDatabase().borrowedDirectories(arena)) |objects| {
         if (!std.mem.endsWith(u8, objects, "/objects")) continue;
         const repo_path = objects[0 .. objects.len - "/objects".len];
-        var top = Io.Dir.cwd().openDir(io, repo_path, .{}) catch |err| switch (err) {
+        var top = disk_names.openDir(io, .cwd(), repo_path, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };

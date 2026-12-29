@@ -670,7 +670,7 @@ const Importer = struct {
         // A mark may name an object no ref does: durable first, as before a ref.
         try imp.repo.objectDatabase().syncBatch(imp.io);
         const dir = to.directory(imp);
-        if (std.Io.Dir.path.dirname(to.path)) |parent| try dir.createDirPath(imp.io, parent);
+        if (std.Io.Dir.path.dirname(to.path)) |parent| try fs.makeDirs(imp.io, dir, parent, .umask);
         var buffer: [4096]u8 = undefined;
         var lock = try fs.LockFile.open(imp.gpa, imp.io, dir, .{ .sub_path = to.path, .buffer = &buffer }, .{ .sync = .none });
         defer lock.deinit(imp.io);

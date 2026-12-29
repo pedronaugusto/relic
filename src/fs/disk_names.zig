@@ -20,7 +20,11 @@ pub const max_link_target = 3800;
 
 /// Whether this system is Windows and `path` is longer than it is given.
 pub fn tooLong(path: []const u8) bool {
-    return builtin.target.os.tag == .windows and path.len > max_path;
+    return tooLongOn(builtin.target.os.tag, path);
+}
+
+fn tooLongOn(system: std.Target.Os.Tag, path: []const u8) bool {
+    return system == .windows and path.len > max_path;
 }
 
 /// Whether `component` is longer than a name on NTFS.
@@ -45,7 +49,7 @@ pub fn noFile(path: []const u8) bool {
 
 fn unnameable(path: []const u8) bool {
     if (path.len > max_path) return true;
-    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    var it = std.mem.tokenizeAny(u8, path[devicePrefix(path)..], "/\\");
     while (it.next()) |component| {
         if (componentTooLong(component)) return true;
         for (component, 0..) |c, i| switch (c) {
@@ -58,8 +62,20 @@ fn unnameable(path: []const u8) bool {
     return false;
 }
 
-/// Open the directory `sub_path` names; `NameTooLong` for a name longer than
-/// this system is given.
+/// How much of `path` is the prefix Windows takes a path as it stands
+/// after, or a device's: `\\?\`, `\??\` and `\\.\`.
+fn devicePrefix(path: []const u8) usize {
+    if (path.len < 4 or !isSep(path[0]) or !isSep(path[3])) return 0;
+    const verbatim = path[1] == '?' and path[2] == '?';
+    return if (verbatim or (isSep(path[1]) and (path[2] == '?' or path[2] == '.'))) 4 else 0;
+}
+
+fn isSep(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+/// Open the directory `sub_path` names, absolute or in `dir`;
+/// `NameTooLong` for a name longer than this system is given.
 pub fn openDir(io: Io, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
     if (tooLong(sub_path)) return error.NameTooLong;
     return dir.openDir(io, sub_path, options);
@@ -114,8 +130,16 @@ test "a component is counted in UTF-16 units" {
 }
 
 test "a name no file on Windows has is told from one a file can have" {
-    for ([_][]const u8{ "a", "dir/a b.txt", "C:/x/y", "C:\\x", "aux.c", "\u{e9}/x", over("a", 255), over("a/", 2048) }) |path| try std.testing.expect(!unnameable(path));
-    for ([_][]const u8{ "a?", "d/a*b", "a:b", "x\x01", "a|b", "<", over("a", 256), "d/" ++ over("a", 256), over("a/", 2049) }) |path| try std.testing.expect(unnameable(path));
+    for ([_][]const u8{ "a", "dir/a b.txt", "C:/x/y", "C:\\x", "aux.c", "\\\\?\\C:\\x", "\\??\\C:\\x", "//./pipe/x", "\u{e9}/x", over("a", 255), over("a/", 2048) }) |path| try std.testing.expect(!unnameable(path));
+    for ([_][]const u8{ "a?", "d/a*b", "a:b", "x\x01", "\\\\?\\a?", "a|b", "<", over("a", 256), "d/" ++ over("a", 256), over("a/", 2049) }) |path| try std.testing.expect(unnameable(path));
+}
+
+test "a path of the longest length is given to Windows and one a byte longer is not, and any is to another system" {
+    const longest = over("a/", max_path / 2);
+    for ([_]std.Target.Os.Tag{ .windows, .linux, .macos }) |system| {
+        try std.testing.expect(!tooLongOn(system, longest));
+        try expect.equal(system == .windows, tooLongOn(system, longest ++ "a"));
+    }
 }
 
 test "only Windows is held to its lengths, in a removal and a link" {

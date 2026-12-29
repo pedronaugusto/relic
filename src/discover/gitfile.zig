@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 
 /// What a `.git` file starts with, the space included, as git writes and
 /// requires it.
@@ -104,7 +105,7 @@ pub fn relativePath(arena: Allocator, to: []const u8, base: []const u8) Allocato
 /// in, as it writes it for a submodule and under
 /// `worktree.useRelativePaths`.
 pub fn open(io: Io, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!fs.OwnedDir {
-    return fs.OwnedDir.init(try if (std.Io.Dir.path.isAbsolute(path)) Io.Dir.openDirAbsolute(io, path, options) else dir.openDir(io, path, options));
+    return fs.OwnedDir.init(try disk_names.openDir(io, dir, path, options));
 }
 
 test "a .git file is read as git reads it" {

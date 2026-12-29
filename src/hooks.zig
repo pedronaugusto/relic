@@ -38,6 +38,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const fs = @import("fs/fs.zig");
+const disk_names = @import("fs.zig").disk_names;
 const hash = @import("hash/hash.zig");
 const object = @import("object/object.zig");
 const config_mod = @import("config/config.zig");
@@ -294,7 +295,7 @@ fn findFile(dir: []const u8, io: Io, event: []const u8, buf: []u8) (error{NameTo
         // `<name>.exe` when `<name>` is not one of those.
         if (try runsOnWindows(io, path)) return .{ .found = path };
         const exe = std.mem.print(buf, "{s}/{s}.exe", .{ dir, event }) catch return error.NameTooLong;
-        Io.Dir.accessAbsolute(io, exe, .{}) catch |err| return if (err == error.Canceled) error.Canceled else .missing;
+        disk_names.access(io, .cwd(), exe) catch |err| return if (err == error.Canceled) error.Canceled else .missing;
         return .{ .found = exe };
     }
     Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch |err| switch (err) {
@@ -1040,7 +1041,7 @@ pub const Runner = struct {
 /// cannot be read is not.
 fn gitLfsHookFile(io: Io, event: []const u8, path: []const u8) Io.Cancelable!bool {
     var buf: [hook_input.Limit.lfs_hook.bytes()]u8 = undefined;
-    const file = Io.Dir.openFileAbsolute(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    const file = disk_names.openFile(io, .cwd(), path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
     defer file.close(io);
     const text = hook_input.head(io, file, .lfs_hook, &buf) catch |err| return if (err == error.Canceled) error.Canceled else false;
     if (text.len > 1024) return false;
@@ -1192,10 +1193,10 @@ fn cannotStart(err: program.Error) bool {
 
 fn runsOnWindows(io: Io, path: []const u8) Io.Cancelable!bool {
     if (std.ascii.endsWithIgnoreCase(path, ".exe")) {
-        Io.Dir.accessAbsolute(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
+        disk_names.access(io, .cwd(), path) catch |err| return if (err == error.Canceled) error.Canceled else false;
         return true;
     }
-    const file = Io.Dir.openFileAbsolute(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    const file = disk_names.openFile(io, .cwd(), path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
     defer file.close(io);
     var buf: [hook_input.Limit.shebang.bytes()]u8 = undefined;
     const head = hook_input.head(io, file, .shebang, &buf) catch |err| return if (err == error.Canceled) error.Canceled else false;

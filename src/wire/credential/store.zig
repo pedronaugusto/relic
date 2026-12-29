@@ -24,6 +24,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const fs = @import("../../fs/fs.zig");
+const disk_names = @import("../../fs.zig").disk_names;
 const parts_mod = @import("parts.zig");
 
 pub const Error = error{
@@ -73,7 +74,7 @@ pub fn defaultFiles(arena: Allocator, environ: *const std.process.Environ.Map) A
 /// or for want of permission, which git passes over: `gpa`'s, read
 /// straight into storage that is wiped as it grows and when it is let go.
 fn readFile(gpa: Allocator, io: Io, path: []const u8) Self.Error!?SecretBytes {
-    const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+    const file = disk_names.openFile(io, .cwd(), path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.AccessDenied, error.PermissionDenied => return null,
         else => |e| return e,
     };
@@ -158,7 +159,7 @@ pub fn erase(gpa: Allocator, io: Io, files: Files, c: Credential) Self.Error!voi
 /// Whether `path` is there; a cancel that lands in asking is returned, where
 /// it would pick another file to store in or leave one unerased.
 fn exists(io: Io, path: []const u8) Io.Cancelable!bool {
-    Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+    disk_names.access(io, .cwd(), path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };
@@ -171,7 +172,7 @@ const Rewrite = struct { first: ?[]const u8, drop: Credential, match_password: b
 /// leads to, `how.first` and then every line but those matching `how.drop`.
 fn rewrite(gpa: Allocator, io: Io, path: []const u8, timeout: Io.Duration, how: Rewrite) Self.Error!void {
     const dir_name = Io.Dir.path.dirname(path) orelse ".";
-    var dir = try Io.Dir.cwd().openDir(io, dir_name, .{});
+    var dir = try disk_names.openDir(io, .cwd(), dir_name, .{});
     defer dir.close(io);
     var buffer: [4096]u8 = undefined;
     var lock = fs.LockFile.open(gpa, io, dir, .{ .sub_path = Io.Dir.path.basename(path), .buffer = &buffer }, .{

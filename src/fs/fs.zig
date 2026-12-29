@@ -731,6 +731,7 @@ pub fn realPath(io: Io, dir: Io.Dir, buffer: []u8) Io.Dir.RealPathError![]u8 {
 
 /// `realPath` of `sub_path` in `dir`.
 pub fn realPathFile(io: Io, dir: Io.Dir, sub_path: []const u8, buffer: []u8) Io.Dir.RealPathFileError![]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     const path = buffer[0..try dir.realPathFile(io, sub_path, buffer)];
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
     return path;
@@ -738,6 +739,7 @@ pub fn realPathFile(io: Io, dir: Io.Dir, sub_path: []const u8, buffer: []u8) Io.
 
 /// `realPath` of `sub_path` in `dir`, `gpa`'s.
 pub fn realPathAlloc(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8) Io.Dir.RealPathFileAllocError![:0]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     const path = try dir.realPathFileAlloc(io, sub_path, gpa);
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, path, '\\', '/');
     return path;
@@ -910,6 +912,7 @@ pub const LockFile = struct {
     ) OpenError!LockFile {
         var end_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const end = if (options.follow_links) try linkEnd(io, dir, inputs.sub_path, &end_buffer) else inputs.sub_path;
+        if (disk_names.tooLong(end)) return error.NameTooLong;
         const lock_name = try gpa.print("{s}.lock", .{end});
         errdefer gpa.free(lock_name);
         const sub_path = lock_name[0..end.len];
@@ -1250,6 +1253,8 @@ pub fn rename(io: Io, dir: Io.Dir, old_name: []const u8, new_name: []const u8) I
 /// writing, which Windows refuses for a read-only one, as git's objects are;
 /// this asks only to move it.
 pub fn renameInto(io: Io, from: Io.Dir, old_name: []const u8, to: Io.Dir, new_name: []const u8) Io.Dir.RenameError!void {
+    if (disk_names.tooLong(old_name)) return error.NameTooLong;
+    if (disk_names.tooLong(new_name)) return error.NameTooLong;
     return airlock.renameUnsynced(io, from, old_name, to, new_name, rename_retry.toIoDuration());
 }
 
@@ -1459,6 +1464,7 @@ pub fn readOnlyObject(io: Io, dir: Io.Dir, sub_path: []const u8, shared: Shared)
 /// `safe_create_leading_directories` for a path in a repository. A `\` parts
 /// names on Windows alone; elsewhere it is a character of one.
 pub fn makeDirs(io: Io, dir: Io.Dir, sub_path: []const u8, shared: Shared) Io.Dir.CreateDirPathError!void {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     // Without permission bits there is nothing to give, and the standard
     // library knows which part of an absolute path is no directory to make.
     if (shared == .umask or !Io.File.Permissions.has_executable_bit) return dir.createDirPath(io, sub_path);
@@ -1710,6 +1716,7 @@ pub fn atomicWrite(
     bytes: []const u8,
     options: AtomicWriteOptions,
 ) Self.AtomicWriteError!void {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     var pending = try airlock.create(io, dir, sub_path, .{ .temp = .{ .random = options.prefix }, .mode = switch (options.permissions) {
         .default => .default,
         .destination => .inherit,
@@ -1966,6 +1973,32 @@ pub fn join(gpa: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
         first = false;
     }
     return out;
+}
+
+test "a name longer than any path is NameTooLong to every call that takes one from a file or a setting" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const name: [40_000]u8 = @splat('a');
+    var path: [Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [64]u8 = undefined;
+    try expect.failure(error.NameTooLong, disk_names.openDir(io, dir, &name, .{}));
+    try expect.failure(error.NameTooLong, disk_names.openFile(io, dir, &name, .{}));
+    try expect.failure(error.NameTooLong, statFollowing(io, dir, &name));
+    try expect.failure(error.NameTooLong, realPathFile(io, dir, &name, &path));
+    try expect.failure(error.NameTooLong, realPathAlloc(gpa, io, dir, &name));
+    try expect.failure(error.NameTooLong, makeDirs(io, dir, &name, .umask));
+    try expect.failure(error.NameTooLong, renameInto(io, dir, &name, dir, "b"));
+    try expect.failure(error.NameTooLong, renameInto(io, dir, "b", dir, &name));
+    try expect.failure(error.NameTooLong, atomicWrite(io, dir, &name, "x", .{ .prefix = ".relic-test-" }));
+    try expect.failure(error.NameTooLong, LockFile.open(gpa, io, dir, .{ .sub_path = &name, .buffer = &buffer }, .{ .sync = .none }));
+    try expect.failure(error.NameTooLong, readFileSized(gpa, io, dir, &name, .{ .size = 1, .max_bytes = 1 }));
+    try expect.failure(error.NameTooLong, readFileAlloc(gpa, io, dir, &name, 1));
+    try expect.failure(error.NameTooLong, readFileNoDirectory(gpa, io, dir, &name, 1));
+    try expect.failure(error.NameTooLong, readFileStated(gpa, io, dir, &name, 1));
+    try expect.failure(error.NameTooLong, readSecretFile(gpa, io, dir, &name, 1));
 }
 
 test "a time is split as git's index keeps it: its seconds modulo 2^32, none before 1970, and its nanoseconds within the second" {

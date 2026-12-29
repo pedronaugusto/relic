@@ -10,6 +10,7 @@
 //! `command_line`). Within a level the last matching line wins.
 
 const std = @import("std");
+const disk_names = @import("../fs.zig").disk_names;
 const expect = @import("shakedown").expect;
 const sweep = @import("sweep");
 const Io = std.Io;
@@ -79,7 +80,7 @@ fn isFile(io: Io, dir: Io.Dir, path: []const u8) sweep.ignore.FileError!bool {
 /// to `addOpened` instead.
 pub fn addDirectory(stack: *Stack, io: Io, from: attributes.From, base: []const u8) FileError!void {
     if (base.len == 0) return addOpened(stack, io, from.wt.get(), base, from.behind);
-    var dir = from.wt.get().openDir(io, base, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    var dir = disk_names.openDir(io, from.wt.get(), base, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.Canceled => |e| return e,
         // Absent, not a directory, a link, or closed to us: no level, as a
         // walk would not enter it.

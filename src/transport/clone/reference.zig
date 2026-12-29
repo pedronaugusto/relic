@@ -19,6 +19,7 @@ const Io = std.Io;
 
 const repo_mod = @import("../../repo/repo.zig");
 const fs = @import("../../fs/fs.zig");
+const disk_names = @import("../../fs.zig").disk_names;
 const gitfile = @import("../../discover.zig").gitfile;
 const repack_mod = @import("../../maintenance/repack.zig");
 const warning = @import("../../report.zig").warning;
@@ -129,7 +130,7 @@ fn gitfileAt(arena: Allocator, io: Io, dir: []const u8, name: ?[]const u8) Self.
 /// Whether `path` opens as a directory; a cancel is returned, not taken
 /// for none.
 fn isDirectory(io: Io, path: []const u8) Io.Cancelable!bool {
-    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+    var dir = disk_names.openDir(io, .cwd(), path, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };

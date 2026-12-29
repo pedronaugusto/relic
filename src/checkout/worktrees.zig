@@ -24,6 +24,7 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const input = @import("input.zig");
 const gitfile = @import("../discover.zig").gitfile;
 const gitlink = @import("../discover.zig").gitlink;
@@ -172,7 +173,7 @@ pub fn list(gpa: Allocator, io: Io, refs: *const refs_mod.Store) Self.Error!List
         // directory it pointed at has been deleted by hand. One that cannot
         // be asked for, under a directory this process may not search, is
         // the same to git, and still holds its branch.
-        const prunable = if (std.Io.Dir.accessAbsolute(io, named.gitfile, .{})) |_| false else |err| switch (err) {
+        const prunable = if (disk_names.access(io, .cwd(), named.gitfile)) |_| false else |err| switch (err) {
             error.Canceled, error.SystemResources => |e| return e,
             else => true,
         };
@@ -282,7 +283,7 @@ fn validate(arena: Allocator, io: Io, admin: Io.Dir, named: Named) Self.Error!St
         else => return .other,
     };
     if (found == null) return .gone;
-    var work = Io.Dir.openDirAbsolute(io, named.work, .{}) catch |err| switch (err) {
+    var work = disk_names.openDir(io, .cwd(), named.work, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return .other,
     };
@@ -304,7 +305,7 @@ fn validate(arena: Allocator, io: Io, admin: Io.Dir, named: Named) Self.Error!St
 /// directory's `modules`, which counts even empty, and one checked out in
 /// place is where the index has a gitlink.
 fn hasSubmodules(arena: Allocator, io: Io, common_dir: Io.Dir, admin: Io.Dir, named: Named) Self.Error!bool {
-    var work = Io.Dir.openDirAbsolute(io, named.work, .{}) catch |err| switch (err) {
+    var work = disk_names.openDir(io, .cwd(), named.work, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => |e| return e,
     };
@@ -739,7 +740,7 @@ fn judge(arena: Allocator, io: Io, worktrees_dir: Io.Dir, name: []const u8, expi
         var buf: [4096]u8 = undefined;
         break :blk try std.Io.Dir.path.resolveAllocPosix(arena, &.{ try fs.realPath(io, admin, &buf), written });
     };
-    if (std.Io.Dir.accessAbsolute(io, dot_git, .{})) |_| {} else |access_err| {
+    if (disk_names.access(io, .cwd(), dot_git)) |_| {} else |access_err| {
         if (access_err == error.Canceled) return error.Canceled;
         const stat = admin.statFile(io, "index", .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,

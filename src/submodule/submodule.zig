@@ -1736,7 +1736,7 @@ fn connectAt(gpa: Allocator, io: Io, repo: *Repository, wt: Io.Dir, path: []cons
     try fs.makeDirs(io, Io.Dir.cwd(), git_dir, repo.sharedPermissions());
     var work = try disk_names.openDir(io, wt, path, .{});
     defer work.close(io);
-    var module_dir = try Io.Dir.openDirAbsolute(io, git_dir, .{});
+    var module_dir = try disk_names.openDir(io, .cwd(), git_dir, .{});
     defer module_dir.close(io);
     try connect(arena, io, repo, work, try fs.realPathAlloc(arena, io, work, "."), module_dir, try fs.realPathAlloc(arena, io, module_dir, "."));
 

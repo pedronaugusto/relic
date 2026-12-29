@@ -11,6 +11,7 @@
 
 const ErrorNamespace = @This();
 const std = @import("std");
+const disk_names = @import("../fs.zig").disk_names;
 const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
@@ -97,7 +98,7 @@ pub const Remote = struct {
     }
 
     fn openAt(gpa: Allocator, io: Io, path: []const u8, options: repo_mod.Repository.OpenOptions) ErrorNamespace.Error!repo_mod.Repository {
-        var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = disk_names.openDir(io, .cwd(), path, .{ .iterate = true }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return error.NotARepository,
         };
@@ -358,6 +359,14 @@ test "a repository is found by its name without .git, and one of the bare name c
     var served = (try http_backend.openServed(gpa, io, root_path, "p", true)).?;
     served.deinit(io);
     try testing.expect(try http_backend.openServed(gpa, io, root_path, "other", true) == null);
+    // At the longest path Windows is given, a byte past it, and at what one
+    // request over HTTP/2 can hold: not found on every system.
+    for ([_]usize{ disk_names.max_path, disk_names.max_path + 1, 64 << 10 }) |length| {
+        const asked = try gpa.alloc(u8, length - root_path.len - 1);
+        defer gpa.free(asked);
+        for (asked, 0..) |*c, i| c.* = if (i % 2 == 0 or i + 1 == asked.len) 'a' else '/';
+        try testing.expect(try http_backend.openServed(gpa, io, root_path, asked, true) == null);
+    }
     try expect.failure(error.NotARepository, Remote.open(gpa, io, root_path, .{}));
 
     // The name itself, once it is a repository.

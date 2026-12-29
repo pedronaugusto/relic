@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const odb = @import("policy.zig");
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const storage = @import("state.zig");
 
 pub fn empty(comptime Odb: type, gpa: Allocator, io: Io, kind: hash.Kind, options: odb.Options) odb.Error!Odb {
@@ -67,7 +68,7 @@ pub fn openOwn(comptime Odb: type, gpa: Allocator, io: Io, git_dir: Io.Dir, kind
 /// Missing directories may disappear under a concurrent collector; a
 /// directory refused by the filesystem cannot count as an empty source.
 pub fn openDirectory(io: Io, dir: Io.Dir, path: []const u8) Io.Dir.OpenError!?fs.OwnedDir {
-    return fs.OwnedDir.init(dir.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+    return fs.OwnedDir.init(disk_names.openDir(io, dir, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => return err,
     });

@@ -1091,7 +1091,7 @@ fn attemptCustom(moved: *Moved, worker: usize, r: *Result, action: ?Action, veri
             // way into the store, then given up as git-lfs gives it up.
             const named = path orelse return .{ .fail = "the custom transfer named no file" };
             const full = if (std.Io.Dir.path.isAbsolute(named)) named else try std.Io.Dir.path.join(scratch, &.{ server.base_path, named });
-            const file = Io.Dir.cwd().openFile(io, full, .{}) catch |err|
+            const file = core.fs.disk_names.openFile(io, .cwd(), full, .{}) catch |err|
                 return if (err == error.Canceled) error.Canceled else .{ .fail = "the custom transfer's file cannot be read" };
             defer {
                 file.close(io);

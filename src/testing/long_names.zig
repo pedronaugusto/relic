@@ -19,6 +19,7 @@ const mailmap = @import("../rev_walk/mailmap.zig");
 const program = @import("../process/program.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const worktree = @import("../checkout/checkout.zig");
+const worktrees = @import("../checkout/worktrees.zig");
 const Repository = @import("../repo/repo.zig").Repository;
 const clone = @import("../transport/clone.zig");
 const fetch = @import("../transport/fetch.zig");
@@ -327,4 +328,50 @@ test "a tree's path longer than a path is, and a link's target longer than a lin
     const path = read.entries.items[0].path;
     try std.testing.expectEqualStrings(&name, path);
     if (windows) try expect.failure(error.UnsafePath, worktree.readable(path, .{})) else _ = try worktree.readable(path, .{});
+}
+
+test "a file or a setting of a repository that names a path longer than one is, is refused, and a worktree there is gone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const name: [40_000]u8 = @splat('a');
+    const absolute = (if (builtin.target.os.tag == .windows) "C:/" else "/") ++ name;
+    for ([_]struct { file: []const u8, text: []const u8 }{
+        .{ .file = ".git/config", .text = "[core]\n\trepositoryformatversion = 0\n[include]\n\tpath = " ++ absolute ++ "\n" },
+        .{ .file = ".git/commondir", .text = absolute ++ "\n" },
+        .{ .file = ".git/commondir", .text = &name },
+        .{ .file = ".git/objects/info/alternates", .text = absolute ++ "\n" },
+        .{ .file = "linked/.git", .text = "gitdir: " ++ absolute ++ "\n" },
+    }) |case| {
+        errdefer std.debug.print("at {s}\n", .{case.file});
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        try topicScript(io, &git);
+        const linked = std.mem.startsWith(u8, case.file, "linked/");
+        if (linked) try git.dir.createDirPath(io, "linked");
+        try git.dir.createDirPath(io, ".git/objects/info");
+        try git.dir.writeFile(io, .{ .sub_path = case.file, .data = case.text });
+        var dir = try git.dir.openDir(io, if (linked) "linked" else ".", .{ .iterate = true });
+        defer dir.close(io);
+        var repo = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| {
+            try std.testing.expect(err != error.OutOfMemory and err != error.Canceled);
+            continue;
+        };
+        defer repo.deinit(io);
+        // Objects lent by a directory that cannot be are only not there.
+        try std.testing.expect(std.mem.endsWith(u8, case.file, "alternates"));
+    }
+
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try topicScript(io, &git);
+    try git.exec(io, &.{ "worktree", "add", "-q", "wt", "topic" });
+    try git.dir.writeFile(io, .{ .sub_path = ".git/worktrees/wt/gitdir", .data = absolute ++ "/.git\n" });
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var listing_of = try worktrees.list(gpa, io, repo.refStore());
+    defer listing_of.deinit();
+    for (listing_of.entries) |entry| if (std.mem.endsWith(u8, entry.path, &name)) try std.testing.expect(entry.prunable);
+    var gone = try worktrees.prune(gpa, io, repo.refStore(), .{});
+    defer gone.deinit();
+    try expect.equal(@as(usize, 1), gone.pruned.len);
 }

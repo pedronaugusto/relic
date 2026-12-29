@@ -47,6 +47,7 @@ const crud = @import("crud.zig");
 const config_mod = @import("../config/config.zig");
 const program = @import("../process.zig").program;
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const date = @import("../text.zig").date;
 
 /// Errors from signing and verifying.
@@ -618,8 +619,10 @@ pub const Signer = struct {
                 var check: std.ArrayList([]const u8) = .empty;
                 try check.appendSlice(arena, &.{ program_name, "-Y", "verify", "-n", "git", "-f", allowed, "-I", principal, "-s", sig_file.path });
                 if (signer.revocation_file) |revoked| {
+                    // Refused, and not taken for one that is not there.
+                    if (disk_names.tooLong(revoked)) return error.NameTooLong;
                     // Relative to where git runs, as git reads it.
-                    if (signer.base.get().access(io, revoked, .{})) |_| {
+                    if (disk_names.access(io, signer.base.get(), revoked)) |_| {
                         try check.appendSlice(arena, &.{ "-r", revoked });
                     } else |err| switch (err) {
                         error.FileNotFound => {},

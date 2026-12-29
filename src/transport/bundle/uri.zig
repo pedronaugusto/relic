@@ -46,6 +46,7 @@ const config_mod = @import("../../config/config.zig");
 const fsck = @import("../../object/fsck.zig");
 const url_mod = @import("../../wire.zig").url;
 const fs = @import("../../fs/fs.zig");
+const disk_names = @import("../../fs.zig").disk_names;
 const decimal = @import("../../text.zig").decimal;
 const warning = @import("../../report.zig").warning;
 const sorting = @import("../../sorting.zig");
@@ -447,6 +448,7 @@ const Run = struct {
             return true;
         }
         const path = if (std.mem.startsWith(u8, uri, "file://")) uri["file://".len..] else uri;
+        if (disk_names.tooLong(path)) return false;
         Io.Dir.cwd().copyFile(path, objects, file, run.io, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return false,
