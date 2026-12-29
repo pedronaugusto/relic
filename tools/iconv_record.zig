@@ -115,7 +115,7 @@ const win32 = struct {
 /// The iconv a DLL at the absolute `path` exports, as GNU libiconv names it
 /// (`libiconv_open`, `libiconv`) or as iconv.h does; on Windows.
 pub fn dllIconv(a: Allocator, path: []const u8) !Iconv {
-    if (comptime @import("builtin").os.tag == .windows) {
+    if (comptime @import("builtin").target.os.tag == .windows) {
         const backslashed = try a.dupe(u8, path);
         std.mem.replaceScalar(u8, backslashed, '/', '\\');
         const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, backslashed);
@@ -178,7 +178,7 @@ fn gbIndex(bytes: []const u8) u32 {
 }
 
 fn gbBytes(index: u32) [4]u8 {
-    return .{ @intCast(0x81 + index / 12600), @intCast(0x30 + index / 1260 % 10), @intCast(0x81 + index / 10 % 126), @intCast(0x30 + index % 10) };
+    return .{ @intCast(0x81 + index / 12600), @intCast(0x30 + (index / 1260) % 10), @intCast(0x81 + (index / 10) % 126), @intCast(0x30 + index % 10) };
 }
 
 /// Every sequence measured, shortest first: each byte; two bytes from each
@@ -277,12 +277,17 @@ fn single(t: Text) ?u21 {
     if (s.len == 0) return null;
     const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return null;
     if (n != s.len) return null;
-    return std.unicode.utf8Decode(s) catch null;
+    return switch (n) {
+        1 => s[0],
+        2 => std.unicode.utf8Decode2(s[0..2].*) catch null,
+        3 => std.unicode.utf8Decode3(s[0..3].*) catch null,
+        else => std.unicode.utf8Decode4(s[0..4].*) catch null,
+    };
 }
 
 fn utf8Into(buf: *[8]u8, cps: []const u21) []const u8 {
     var n: usize = 0;
-    // unreachable: at most two scalar values of four bytes each
+    // glint-ignore: Z026 -- at most two scalar values of four bytes each
     for (cps) |cp| n += std.unicode.utf8Encode(cp, buf[n..]) catch unreachable;
     return buf[0..n];
 }
@@ -533,7 +538,7 @@ pub fn partOf(text: []const u8, part: usize) ?[]const u8 {
     var seen: usize = 0;
     var at: usize = 0;
     while (at < text.len) {
-        const end = (std.mem.findScalarPos(u8, text, at, '\n') orelse text.len - 1) + 1;
+        const end = (std.mem.findScalarPos(u8, text, at, '\n') orelse (text.len - 1)) + 1;
         if (std.mem.startsWith(u8, text[at..end], "format ")) {
             if (seen == part + 1) return text[start..at];
             if (seen == part) start = at;
@@ -616,7 +621,7 @@ pub const Recorded = struct {
             if (line.len == 0) continue;
             var f = std.mem.tokenizeScalar(u8, line, ' ');
             const kind = f.next() orelse continue;
-            errdefer std.debug.print("record line {d}: {s}\n", .{ number, line });
+            errdefer std.log.warn("record line {d}: {s}", .{ number, line });
             if (current) |t| {
                 if (std.mem.eql(u8, kind, "end")) {
                     current = null;
@@ -826,7 +831,7 @@ pub const Table = struct {
             var kb: [4]u8 = undefined;
             const bytes = unpack(key, &kb);
             if (!sameSlice(try t.read(bytes, &mine), c.read(bytes, &theirs))) {
-                std.debug.print("record: {x} reads otherwise\n", .{bytes});
+                std.log.warn("record: {x} reads otherwise", .{bytes});
                 return error.RecordDiffers;
             }
         }
@@ -835,7 +840,7 @@ pub const Table = struct {
             if (!isScalar(cp)) continue;
             var in: [8]u8 = undefined;
             if (!sameSlice(try t.write(&.{cp}, &mine), c.write(utf8Into(&in, &.{cp}), &theirs))) {
-                std.debug.print("record: U+{X:0>4} writes otherwise\n", .{cp});
+                std.log.warn("record: U+{X:0>4} writes otherwise", .{cp});
                 return error.RecordDiffers;
             }
         }
@@ -843,7 +848,7 @@ pub const Table = struct {
             const cps = [2]u21{ @intCast(first), second };
             var in: [8]u8 = undefined;
             if (!sameSlice(try t.write(&cps, &mine), c.write(utf8Into(&in, &cps), &theirs))) {
-                std.debug.print("record: U+{X:0>4} U+{X:0>4} writes otherwise\n", .{ cps[0], cps[1] });
+                std.log.warn("record: U+{X:0>4} U+{X:0>4} writes otherwise", .{ cps[0], cps[1] });
                 return error.RecordDiffers;
             }
         };

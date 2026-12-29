@@ -51,7 +51,7 @@ extern "c" fn iconv(cd: *anyopaque, inbuf: *?[*]u8, inleft: *usize, outbuf: *?[*
 
 /// Apple's libiconv, which the Mac's git links.
 fn appleIconv() iconv_record.Iconv {
-    return if (comptime builtin.os.tag == .macos) .{ .open = &iconv_open, .convert = &iconv } else @panic("Apple's libiconv is the Mac's");
+    return if (comptime builtin.target.os.tag == .macos) .{ .open = &iconv_open, .convert = &iconv } else @panic("Apple's libiconv is the Mac's");
 }
 
 extern "c" fn relic_musl_iconv_open(to: [*:0]const u8, from: [*:0]const u8) ?*anyopaque;
@@ -312,7 +312,7 @@ const Glibc = struct {
         while (try files.next(io)) |entry| {
             if (entry.kind != .file) continue;
             const path = try a.print("localedata/charmaps/{s}", .{entry.name});
-            const head = dir.readFileAlloc(io, entry.name, a, .limited(64 << 20)) catch continue;
+            const head = try readAll(a, io, dir, entry.name);
             var lines = std.mem.splitScalar(u8, head, '\n');
             while (lines.next()) |line| {
                 if (std.mem.startsWith(u8, line, "CHARMAP")) break;
@@ -366,16 +366,10 @@ const Glibc = struct {
         m.* = .{ .charmap = charmap };
         try m.readCharmap(a, try readAll(a, io, root, charmap));
         if (std.mem.eql(u8, name, "GB18030")) try m.gb18030Supplementary(a);
-        if (readAll(a, io, root, try a.print("iconvdata/{s}.irreversible", .{name}))) |text| {
-            try m.readIrreversible(a, text);
-        } else |_| {}
+        if (try readIfThere(a, io, root, try a.print("iconvdata/{s}.irreversible", .{name}))) |text| try m.readIrreversible(a, text);
         try m.writeMarked(a);
-        if (readAll(a, io, root, try a.print("iconvdata/{s}.precomposed", .{name}))) |text| {
-            try m.readPrecomposed(a, text);
-        } else |_| {}
-        if (readAll(a, io, root, try a.print("iconvdata/{s}.c", .{try lower(a, name)}))) |text| {
-            m.compose = try Compose.parse(a, text);
-        } else |_| {}
+        if (try readIfThere(a, io, root, try a.print("iconvdata/{s}.precomposed", .{name}))) |text| try m.readPrecomposed(a, text);
+        if (try readIfThere(a, io, root, try a.print("iconvdata/{s}.c", .{try lower(a, name)}))) |text| m.compose = try Compose.parse(a, text);
         return m;
     }
 };
@@ -432,7 +426,11 @@ const Map = struct {
                 }
                 continue;
             }
-            const val = parseUnicode(a, u) catch continue;
+            const val = parseUnicode(a, u) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // A line whose second column is no character maps none.
+                else => continue,
+            };
             const bytes = try parseBytes(a, b);
             if (marked) {
                 try m.decode.put(a, bytes, val);
@@ -906,7 +904,7 @@ const Context = struct {
         var in: [4]u8 = undefined;
         while (cp <= 0x10ffff) : (cp += 1) {
             if (cp >= 0xd800 and cp <= 0xdfff) continue;
-            const n = std.unicode.utf8Encode(cp, &in) catch continue;
+            const n = try std.unicode.utf8Encode(cp, &in);
             var w: Io.Writer = .fixed(&buf);
             const standard = if (xg.encode(&w, e, in[0..n], .{ .mode = .fatal })) true else |_| false;
             if (!standard and !cx.map.encode.contains(in[0..n])) continue;
@@ -1157,6 +1155,15 @@ fn readAll(a: Allocator, io: Io, dir: Io.Dir, path: []const u8) ![]u8 {
     return dir.readFileAlloc(io, path, a, .limited(64 << 20));
 }
 
+/// The file at `path`, or null where there is none; one that cannot be read
+/// is an error.
+fn readIfThere(a: Allocator, io: Io, dir: Io.Dir, path: []const u8) !?[]u8 {
+    return readAll(a, io, dir, path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+}
+
 fn quoted(text: []const u8, prefix: []const u8) ?[]const u8 {
     const at = std.mem.find(u8, text, prefix) orelse return null;
     const open = std.mem.findScalarPos(u8, text, at, '"') orelse return null;
@@ -1252,7 +1259,7 @@ fn utf8Of(a: Allocator, cps: []const u21) ![]u8 {
 
 fn utf8Into(buf: *[8]u8, cps: []const u21) []const u8 {
     var n: usize = 0;
-    // unreachable: at most two scalar values of four bytes each
+    // glint-ignore: Z026 -- at most two scalar values of four bytes each
     for (cps) |cp| n += std.unicode.utf8Encode(cp, buf[n..]) catch unreachable;
     return buf[0..n];
 }

@@ -13,6 +13,9 @@
   "sources": [
     "src"
   ],
+  "paths": [
+    "tools"
+  ],
   "test_support": [
     "src/testing/**",
     "src/lfs_tests.zig",
