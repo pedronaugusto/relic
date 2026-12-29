@@ -1019,10 +1019,11 @@ running programs, [reactor](https://github.com/pedronaugusto/reactor) for Unix s
 [xenoglyph](https://github.com/pedronaugusto/xenoglyph) for the Unicode composition behind `core.precomposeUnicode`. Conduit carries its libc linkage on POSIX; Windows needs
 no C runtime. SHA-256 comes from `std.crypto`; SHA-1 is in the package.
 
-`relic_net` takes two more: [uplink](https://github.com/pedronaugusto/uplink) for HTTP and TCP and
-[cloak](https://github.com/pedronaugusto/cloak) for TLS's certificates, keys and trust. `relic_lfs`
+`relic_net` takes three more: [uplink](https://github.com/pedronaugusto/uplink) for HTTP and TCP,
+[cloak](https://github.com/pedronaugusto/cloak) for TLS's certificates, keys and trust, and
+[almanac](https://github.com/pedronaugusto/almanac) for HTTP's dates. `relic_lfs`
 takes [strand](https://github.com/pedronaugusto/strand) for the JSON Git LFS's servers and custom agents send.
-All three are lazy dependencies: a project fetches strand when its `build.zig` calls `lfs`, and all three when it calls
+All four are lazy dependencies: a project fetches strand when its `build.zig` calls `lfs`, and all four when it calls
 `net`.
 
 [preflight](https://github.com/pedronaugusto/preflight) supplies the build and CI gate, and

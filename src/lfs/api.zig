@@ -2095,8 +2095,10 @@ pub const Client = struct {
             .decompress = false,
             .pool = .{ .max_idle_per_route = transfers, .max_idle = transfers },
             // git-lfs's redirects and retries are its own, decided here.
+            // What a kept connection fails under before any answer goes once
+            // more over another, as Go's transport sends it again.
             .redirects = .none,
-            .retries = .none,
+            .retries = .{ .max_attempts = 1 },
         });
         errdefer t.client.deinit(io);
         try pool.items.append(c.gpa, t);

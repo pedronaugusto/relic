@@ -286,7 +286,7 @@ test "a push whose pre-push hook outlasts the TLS server's idle connection sends
         errdefer std.debug.print("the push {s}\n", .{name});
         var caller: http_backend.Caller = .{ .vtable = &Served.calls };
         var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller }) };
-        var server = uplink.Server.init(gpa, &served.answers, .{ .http2 = http2, .tls = .{ .credentials = &credentials }, .timeouts = .{ .idle = .fromMilliseconds(100) } });
+        var server = uplink.Server.init(gpa, &served.answers, .{ .http2 = http2, .tls = .{ .credentials = .{ .fixed = &credentials } }, .timeouts = .{ .idle = .fromMilliseconds(100) } });
         defer server.deinit(io);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
         var listener = try address.listen(io, .{});

@@ -378,3 +378,33 @@ test "a server for the default remote is opened with another allocator than its 
     defer server.deinit(io);
     try testing.expectEqualStrings("mine", server.remote);
 }
+
+test "a request that a kept connection closes under goes once more over another, as git-lfs's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "served");
+    var served = try tmp.dir.openDir(io, "served", .{});
+    defer served.close(io);
+    try served.writeFile(io, .{ .sub_path = "object", .data = "its bytes" });
+    const server = try testremote.HttpServer.start(gpa, io, served, .{ .files = true, .keep_alive = true, .hang_up = true });
+    defer server.stop();
+    const url = try server.url(gpa, "files/object");
+    defer gpa.free(url);
+    var repo = try core.repo.Repository.create(gpa, io, tmp.dir, .{ .default_branch = "main" });
+    defer repo.deinit(io);
+    const lfs = try lfsapi.Server.open(gpa, io, &repo, url, .{ .means = .{ .programs = null, .network = &testlfs.network } });
+    defer lfs.deinit(io);
+    for (0..2) |_| {
+        const ex = try lfs.client.send(io, .{ .method = .GET, .url = url });
+        defer ex.deinit(io);
+        try expect.equal(http.Status.ok, ex.status());
+        const body = try ex.reader(io, .fromRaw(1024));
+        const bytes = try body.reader().allocRemaining(gpa, .limited(1024));
+        defer gpa.free(bytes);
+        try testing.expectEqualStrings("its bytes", bytes);
+    }
+    try expect.equal(@as(u32, 1), server.hung_up);
+    try expect.equal(@as(u32, 2), server.connectionCount());
+}

@@ -17,6 +17,7 @@ const testing = std.testing;
 const shakedown = @import("shakedown");
 
 const config_mod = @import("../config/config.zig");
+const date = @import("../text.zig").date;
 const credential = @import("../wire.zig").credential;
 const connection = @import("../wire.zig").connection;
 const repo_mod = @import("../repo/repo.zig");
@@ -1552,6 +1553,69 @@ test "a 429 is answered as git answers it: http.maxRetries requests in all, Retr
     }
 }
 
+test "a Retry-After date is read in each form git's curl reads" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct {
+        date: []const u8,
+        /// What relic reads it as; git shows only whether it is ahead.
+        at: ?i64,
+        ahead: bool = true,
+    };
+    const cases = [_]Case{
+        .{ .date = "Mon, 05 Jan 2065 08:49:37 GMT", .at = 2998370977 },
+        .{ .date = "Monday, 05-Jan-65 08:49:37 GMT", .at = 2998370977 },
+        .{ .date = "Mon Jan  5 08:49:37 2065", .at = 2998370977 },
+        .{ .date = "Mon, 05 Jan 2065 08:49:37 UTC", .at = 2998370977 },
+        .{ .date = "Monday, 05-Jan-65 08:49:37 UTC", .at = 2998370977 },
+        .{ .date = "Mon, 5 Jan 2065 08:49:37 GMT", .at = 2998370977 },
+        .{ .date = "mon, 05 jan 2065 08:49:37 gmt", .at = 2998370977 },
+        // Not that day's name.
+        .{ .date = "Fri, 05 Jan 2065 08:49:37 GMT", .at = 2998370977 },
+        // Two digits of a year: this century's to 70, the last one's after.
+        .{ .date = "Wednesday, 01-Jan-70 00:00:00 GMT", .at = 3155760000 },
+        .{ .date = "Friday, 01-Jan-71 00:00:00 GMT", .at = 31536000, .ahead = false },
+        .{ .date = "soon", .at = null, .ahead = false },
+        .{ .date = "a date that is longer than any HTTP date is UTC", .at = null, .ahead = false },
+    };
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 1);
+    const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .rate_limit = .{ .times = std.math.maxInt(u32) } });
+    defer server.stop();
+    const url = try server.url(gpa, "repo.git");
+    defer gpa.free(url);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    // Both waits are too long, so none is waited, and which of the two is
+    // refused says whether the date was read.
+    try r.setConfig(io, "http.maxRetries", "3");
+    try r.setConfig(io, "http.maxRetryTime", "3");
+    try r.setConfig(io, "http.retryAfter", "50");
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    const read = "greater than http.maxRetryTime";
+    const unread = "configured http.retryAfter exceeds http.maxRetryTime (50 > 3 seconds)";
+    for (cases) |case| {
+        errdefer std.debug.print("Retry-After: {s}\n", .{case.date});
+        server.options.rate_limit.?.retry_after = case.date;
+        var outcome = try program.run(gpa, io, .{ .environ = &env }, .{
+            .argv = &[_][]const u8{"git"} ++ testgit.default_settings ++ [_][]const u8{ "ls-remote", url },
+            .cwd = .{ .dir = .of(r.dir) },
+            .stderr = .capture,
+        }, .{});
+        defer outcome.deinit(gpa);
+        try testing.expect(!outcome.succeeded());
+        try testing.expect(std.mem.find(u8, outcome.stderr, if (case.ahead) read else unread) != null);
+        var message: connection.Message = .{};
+        const now = date.timestamp((case.at orelse 100) - 100);
+        try expect.failure(error.RateLimited, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = repo.configuration(), .message = &message, .now = now }));
+        try testing.expectEqualStrings(if (case.at != null) "response requested a delay " ++ read ++ " (100 > 3 seconds)" else unread, message.text());
+    }
+}
+
 test "a transfer slower than http.lowSpeedLimit for http.lowSpeedTime is given up on, as git gives it up" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1791,6 +1855,41 @@ test "requests share one connection and a large upload-pack request is gzipped, 
         try testing.expect(std.mem.find(u8, logs[1], " gzip") != null);
         try expect.equal(connections[0], connections[1]);
     }
+}
+
+test "a request that a kept connection closes under goes once more over another, as git's does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try servedRepo(gpa, io, &root, 2);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var logs: [2]?[]u8 = @splat(null);
+    defer for (logs) |log| if (log) |l| gpa.free(l);
+    for (&logs, 0..) |*log, who| {
+        // The first request is refused for want of the credential, and the
+        // one that carries it is hung up on.
+        const server = try testremote.HttpServer.start(gpa, io, root.dir, .{
+            .keep_alive = true,
+            .hang_up = true,
+            .basic_auth = .{ .user = "ada", .password = "secret" },
+        });
+        defer server.stop();
+        const url = try gpa.print("http://ada:secret@127.0.0.1:{d}/repo.git", .{server.port});
+        defer gpa.free(url);
+        var r = try testgit.Repo.init(gpa, io, &.{});
+        defer r.deinit();
+        try r.addRemote(io, "origin", url);
+        if (who == 0) {
+            const out = try testremote.gitInputEnv(gpa, io, r.dir, &env, &.{ "-c", "protocol.version=2", "fetch", "-q", "origin" }, "", true);
+            gpa.free(out);
+        } else try relicFetchV(gpa, io, r.dir, &env, true, "origin");
+        log.* = try server.requests(gpa);
+        try expect.equal(@as(u32, 1), server.hung_up);
+        try expect.equal(@as(u32, 2), server.connectionCount());
+    }
+    try testing.expectEqualStrings(logs[0].?, logs[1].?);
 }
 
 fn relicFetchV(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, v2: bool, remote: []const u8) !void {

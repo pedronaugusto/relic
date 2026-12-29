@@ -284,6 +284,8 @@ pub const HttpServer = struct {
     log_mutex: Io.Mutex = .init,
     /// How many connections were accepted.
     connections: u32 = 0,
+    /// How many connections were closed under a request (`hang_up`).
+    hung_up: u32 = 0,
     /// How many 429s were sent.
     rate_limited: u32 = 0,
     /// The repository whose next `times` requests for `info/refs` are
@@ -311,6 +313,10 @@ pub const HttpServer = struct {
         /// Keep a connection open for the next request, as a web server
         /// does; off, every answer closes it.
         keep_alive: bool = false,
+        /// Under `keep_alive`, close the first connection a second request
+        /// comes on, and answer nothing, as a server does whose wait for it
+        /// had just run out.
+        hang_up: bool = false,
         /// Serve upload-pack with this program — relic's own — as git's
         /// HTTP backend runs one, rather than with `git http-backend`.
         upload_pack: ?[]const u8 = null,
@@ -446,6 +452,14 @@ pub const HttpServer = struct {
         return s.connections;
     }
 
+    fn hangsUp(s: *HttpServer) bool {
+        s.log_mutex.lockUncancelable(s.io);
+        defer s.log_mutex.unlock(s.io);
+        if (!s.options.hang_up or s.hung_up != 0) return false;
+        s.hung_up += 1;
+        return true;
+    }
+
     fn serve(s: *HttpServer) void {
         while (!s.stopping.load(.acquire)) {
             const stream = testing_io.accept(&s.listener, s.io) orelse return;
@@ -471,8 +485,10 @@ pub const HttpServer = struct {
             defer s.log_mutex.unlock(io);
             s.connections += 1;
         }
-        while (true) {
+        var kept = false;
+        while (true) : (kept = true) {
             var request = server.receiveHead() catch return;
+            if (kept and s.hangsUp()) return;
             s.answering(.one_more);
             defer s.answering(.one_fewer);
             try s.answer(&request);

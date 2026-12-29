@@ -25,6 +25,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.credential.cache.StartError` and `transport.credential_cache_daemon.InProcess.Error` gain `OutOfMemory`, and with them `transport.credential.cache.Starter.start` and `transport.credential.cache.Starter.VTable.start`. Migration: return it from your `Starter` rather than `CacheDaemonNotStarted`; add the name to a switch without an `else`.
 - `rev_walk.bisect.Error` gains `CommitAncestryCycle` and `NotAStash`, and `patch.am.Error` gains `NotAStash`, for a `MERGE_AUTOSTASH` that names no stash. Migration: add the names to a switch without an `else`.
 - `relic_lfs.api.Exchange.reader` and `relic_lfs.api.Engine.decoded` take the most bytes the caller accepts of the decoded body. Migration: pass the size you expect, or the bound you read to.
+- relic is on aegis 0.7.0, whose types its own declarations name. Migration: a project that names aegis beside relic pins aegis 0.7.0.
+- `process.program.Error` has `InvalidBatchArgument` where it had `UnsupportedBatchFile`, and gains `PriorityFailed`, as conduit has them. Migration: rename the one and add the other in a switch without an `else`.
+- `repo.fs.LockError` and `repo.fs.AtomicWriteError` gain airlock's `OwnerNotKept`, and with them every error set that holds either. relic never gives it: it asks airlock to keep no file's owner. Migration: add the name to a switch without an `else`.
+- `worktree.engine.resetIndex` takes a `worktree.engine.ResetInputs`: the index, the object database, the tree, and the sparse patterns, which have no default. Migration: `.{ .index = &index, .db = db, .tree = tree, .patterns = rules.sparse }` with the rules of `Repository.loadWorktree`, or `.patterns = null` where nothing is sparse.
 - `repo.Repository.ConfigEdit` gains `replace`. Migration: none where you make one; add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
 
@@ -62,6 +66,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `worktree.addAll` in a sparse checkout stages nothing the patterns leave out, as `git add` does: no new file, change, removal or resolved conflict. `AddOptions.sparse` stages it all the same.
 - A `worktree.snapshot.Store` with `.durability = .none`, the default, syncs nothing: its packs are no longer synced. Set `.durability = .durable` to have them, and everything else a snapshot needs, synced. `OpenOptions.odb.fsync` is not read.
+- Pins aegis 0.7.0, airlock 0.11.0, almanac 0.3.0, cloak 0.27.0, conduit 0.14.0, ladar 0.2.0, parallax 0.6.0, reactor 0.13.0, strand 0.19.0, sweep 0.6.1, uplink 0.16.0, warp 0.8.0 and xenoglyph 0.8.0.
 - For development: `-Dref-formats` is `files` in ReleaseFast and `reftable` in the hardened run where it is not given; the hardened run sweeps the crashes of five operations, and ReleaseFast and the coverage build stop a merge or a rebase at one step in eleven.
 
 ### Fixed
@@ -90,12 +95,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In a file with many lines alike, `diff.blame`, a diff with no context (`git diff -U0`) with its counts, and a merge's combined diff name the same line as new as git does. They could name another of the like lines, and `blame` its older commit.
 - A bisection's checkouts, a submodule's update, `patch.am.skip` and `patch.am.abort` end a cherry-pick, a revert or a merge under way, as git's do: its refs and message files go, and the work a merge put aside goes on the stash list. Only `AUTO_MERGE` went.
   - `commit.sequencer.resetMerge`, `commit.rebase.skip` and `commit.rebase.abort` take the sequence away with its last pick, and a `--skip` of the apply backend `CHERRY_PICK_HEAD` and `REVERT_HEAD`.
+- A `Retry-After` date with a day of one digit, or with names in other capitals, is waited for, and the year 70 of two digits is 2070, as git's curl reads them.
 - A stash keeps a file staged as new whose file is gone from the disk, as git's does, and popped without its index brings it back.
 - A request whose `Authorization` header there is no memory for fails with `error.OutOfMemory`; it was sent without one.
 - The credential cache with no memory to start its daemon is `error.OutOfMemory`; it was taken for a daemon that did not start, and the credential was not kept.
 - `rev_walk.bisect.run` ends with `error.CommitAncestryCycle` where a damaged commit-graph makes a commit its own ancestor and the command calls every commit bad; it went on for ever.
 - A Git LFS answer in zstd is given memory for what relic takes of it, not for the window it asks for, and an object longer than its pointer says is refused without another attempt.
-- A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory`, with uplink 0.15.0. It was `error.ConnectionFailed` or `error.RemoteHungUp`, and a Git LFS transfer was tried again.
+- A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory`. It was `error.ConnectionFailed` or `error.RemoteHungUp`, and a Git LFS transfer was tried again.
 
 ## [0.32.1] - 2026-12-27
 

@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
 
+const almanac = @import("almanac");
 const uplink = @import("uplink");
 const sigv4 = uplink.wire.sigv4;
 const testgit = @import("../testing/git.zig");
@@ -428,14 +429,10 @@ const FakeS3 = struct {
     }
 
     fn timeOf(date: []const u8) ?i64 {
-        if (date.len != 16) return null;
-        const n = struct {
-            fn n(t: []const u8) ?u32 {
-                return std.fmt.parseInt(u32, t, 10) catch null;
-            }
-        }.n;
-        const at = uplink.wire.date.civil(n(date[0..4]) orelse return null, n(date[4..6]) orelse return null, n(date[6..8]) orelse return null, n(date[9..11]) orelse return null, n(date[11..13]) orelse return null, n(date[13..15]) orelse return null) orelse return null;
-        return at.raw();
+        const signed_at: almanac.pattern.Pattern(almanac.DateTime, .both) = .literal("%Y%m%dT%H%M%SZ");
+        const at = signed_at.read(date, .{}) catch return null;
+        const instant = almanac.instant.fromDateTime(at, .utc) catch return null;
+        return instant.toTimestamp().toSeconds();
     }
 };
 

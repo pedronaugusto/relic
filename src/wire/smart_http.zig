@@ -87,6 +87,7 @@ const client_cert = @import("client_cert.zig");
 pub const max_dumb_file_bytes: usize = 1 << 30;
 const authorities = @import("authorities.zig");
 const pinned_key = @import("pinned_key.zig");
+const almanac = @import("almanac");
 const uplink = @import("uplink");
 const cloak = @import("cloak");
 const aegis = @import("aegis");
@@ -918,8 +919,10 @@ const Http = struct {
             // git's redirects and retries are its own, decided here: a 429
             // is tried again beside a 401, in one loop, as git's
             // `http_request_recoverable` does.
+            // What a kept connection fails under before any answer goes once
+            // more over another, as curl sends it again.
             .redirects = .none,
-            .retries = .none,
+            .retries = .{ .max_attempts = 1 },
         };
     }
 
@@ -1458,9 +1461,8 @@ const Http = struct {
             const read = decimal.strtol(value, 10, 64);
             if (read.end != 0) {
                 asked = .fromRaw(@intCast(@max(read.value, 0))); // strtol of 64 bits fits an i64
-            } else if (h.options.now) |now| if (uplink.wire.date.parse(value)) |at| {
-                // uplink's instant on git's clock, the same seconds since the epoch.
-                const ahead = date.instant(now).saturatingDurationTo(date.Expiry.fromRaw(at.raw()));
+            } else if (h.options.now) |now| if (retryDate(value)) |at| {
+                const ahead = date.instant(now).saturatingDurationTo(at);
                 asked = if (ahead.compare(zero) == .gt) ahead else zero;
             };
         }
@@ -1483,6 +1485,21 @@ const Http = struct {
         if (delay.compare(zero) != .gt) return;
         try warning.note(h.options.warnings, .{ .rate_limited = delay.convert(.second, u64, .exact) catch aegis.assert.never("the delay is above zero, and a second count of an i64 fits a u64") });
         try h.io.sleep(delay.toIoDuration(), .awake);
+    }
+
+    /// The moment an HTTP date names, in any of its three forms, as curl
+    /// reads one for git: `UTC` is `GMT`, the weekday need not be the
+    /// date's, and a year of two digits is 1971 to 2070.
+    fn retryDate(text: []const u8) ?date.Expiry {
+        // Fifty years on from here is the last year two digits name.
+        const end_of_2020: almanac.instant.Timestamp = .fromTimestamp(date.timestamp(1_609_459_199), .exact);
+        var buffer: ["Wednesday, 06-Nov-94 08:49:37 GMT".len]u8 = undefined;
+        const in_gmt = if (std.ascii.endsWithIgnoreCase(text, " UTC"))
+            std.mem.print(&buffer, "{s}GMT", .{text[0 .. text.len - "UTC".len]}) catch return null // longer than any of the forms
+        else
+            text;
+        const at = almanac.text.http.read(in_gmt, end_of_2020, .{ .weekday = .ignore }) catch return null;
+        return date.instant(at.toTimestamp());
     }
 
     /// Where a redirect leads: the target and path after it, from a

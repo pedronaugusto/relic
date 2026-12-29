@@ -12,7 +12,7 @@ const RefFormats = enum { files, reftable, both };
 /// conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and ladar. The
 /// modules over it are made when a build asks for them, each by a function
 /// named for it: `lfs`, Git LFS, over strand; and `net`, the network relic
-/// reaches remotes over, over uplink and cloak too. Those three are lazy
+/// reaches remotes over, over uplink, cloak and almanac too. Those four are lazy
 /// dependencies the functions ask for, so a program on `relic` alone fetches
 /// none of them. relic has no build option: what a program reaches is chosen
 /// where it calls relic, an operation that reaches a remote taking a
@@ -74,10 +74,11 @@ pub fn lfs(dep: *std.Build.Dependency) ?*std.Build.Module {
 /// of the relic instance `dep`: made and kept as `lfs` is, with the
 /// instance's `relic_lfs`, whose HTTP engine is its own too. Null until
 /// uplink, which speaks HTTP and dials, cloak, which holds the certificates,
-/// keys and trust TLS uses, and strand are fetched.
+/// keys and trust TLS uses, almanac, which reads HTTP's dates, and strand are
+/// fetched.
 ///
-/// It gives the instance's core and `relic_lfs` uplink and cloak, which their
-/// engines are written over. Nothing but relic_net names those engines
+/// It gives the instance's core and `relic_lfs` uplink, cloak and almanac,
+/// which their engines are written over. Nothing but relic_net names those engines
 /// (`check-offline`), so a program without it compiles without them.
 pub fn net(dep: *std.Build.Dependency) ?*std.Build.Module {
     const d = dep.builder;
@@ -107,7 +108,7 @@ pub fn net(dep: *std.Build.Dependency) ?*std.Build.Module {
 /// every file but the public roots and LFS's, rooted at `src/core.zig`,
 /// made with `createModule` so that no consumer can name it. It imports
 /// aegis, conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and
-/// ladar; uplink and cloak are `net`'s to give it.
+/// ladar; uplink, cloak and almanac are `net`'s to give it.
 fn coreModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) Core {
     return .{
         .module = p.createModule(.{
@@ -162,7 +163,7 @@ fn lfsModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang
 
 /// The `relic_net` module over `core` and `lfs_module`, as `net` makes it,
 /// for its contract and the benchmarks: rooted at `src/net.zig`, both given
-/// uplink and cloak.
+/// uplink, cloak and almanac.
 fn netModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, core: Core, lfs_module: *std.Build.Module) *std.Build.Module {
     for ([_]*std.Build.Module{ core.module, lfs_module }) |module| addImports(module, netPackages(p, target, optimize) orelse &.{});
     const module = p.createModule(.{
@@ -195,14 +196,16 @@ fn moduleImports(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     return imports;
 }
 
-/// uplink and cloak, what relic_net's engines are written over, or null until
-/// the build has fetched both.
+/// uplink, cloak and almanac, what relic_net's engines are written over, or
+/// null until the build has fetched all three.
 fn netPackages(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) ?[]const std.Build.Module.Import {
     const uplink = lazyModule(p, "uplink", target, optimize);
     const cloak = lazyModule(p, "cloak", target, optimize);
+    const almanac = lazyModule(p, "almanac", target, optimize);
     return p.allocator.dupe(std.Build.Module.Import, &.{
         .{ .name = "uplink", .module = uplink orelse return null },
         .{ .name = "cloak", .module = cloak orelse return null },
+        .{ .name = "almanac", .module = almanac orelse return null },
     }) catch @panic("out of memory");
 }
 
@@ -686,7 +689,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     check_step.dependOn(&all_modules.step);
     // Only relic_net reaches the network's engines. A program over `relic`
     // alone, and one over `relic_lfs` too, every public declaration
-    // referenced, compile with no uplink and no cloak, as a program that never
+    // referenced, compile with no uplink, cloak or almanac, as a program that never
     // calls `net` does: a name that reached either would not resolve. Part of
     // `check`.
     const offline_step = b.step("check-offline", "Prove a program that names no relic_net compiles none of the network's engines");

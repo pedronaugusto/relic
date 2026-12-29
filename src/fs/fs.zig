@@ -822,7 +822,8 @@ pub const OnContention = union(enum) {
 /// Errors from taking a lock: airlock's. `error.LockHeld` is `<path>.lock`
 /// already there: another writer, possibly a running git, holds it. It is
 /// never removed on your behalf; `staleReport` says what can be found out
-/// about the holder.
+/// about the holder. `error.OwnerNotKept` never comes: relic asks airlock to
+/// keep no file's owner.
 pub const LockError = airlock.LockError;
 
 /// A write to a lock: the file's own error, which a writer's
@@ -1692,7 +1693,8 @@ pub fn lockHeld(io: Io, dir: Io.Dir, sub_path: []const u8) Io.Cancelable!bool {
     return (try staleReport(io, dir, sub_path)).held;
 }
 
-/// Errors from replacing a file whole.
+/// Errors from replacing a file whole. `error.OwnerNotKept` never comes, as in
+/// `LockError`.
 pub const AtomicWriteError = airlock.CreateError || Io.Writer.Error || Io.File.Writer.Error || SyncError || Io.Dir.RenameError || Io.Dir.DeleteFileError || airlock.Pending.CommitError;
 
 /// `bytes` through `fw` and flushed, failing with the file's own error, a
