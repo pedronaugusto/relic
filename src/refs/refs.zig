@@ -2745,13 +2745,19 @@ pub const Transaction = struct {
             if (edit.via == null and !try fs.removeEmptyTree(io, dir, edit.name)) return error.RefNameConflict;
             if (log) |message| try tx.logEdit(io, edit, message, shared.?);
             if (edit.via != null) continue;
-            // git's `create_ref_symlink`: the ref a link to its target's
-            // name, its lock given up with the rest; where no link can be
-            // made, the text after all.
-            const linked = edit.new.? == .symbolic and tx.store.preferSymlinkRefs() and symlinkRef(io, dir, edit.name, edit.new.?.symbolic);
-            if (!linked) try edit.lock.?.commit(io);
+            if (edit.new.? == .symbolic and tx.store.preferSymlinkRefs()) try installLink(edit, io, dir) else try edit.lock.?.commit(io);
             edit.installed = true;
         }
+    }
+
+    /// The symbolic ref of `edit` made a link to its target's name, its lock
+    /// given up with the rest; where no link can be made, the text after all.
+    /// The ref is removed before the link is made, so a cancel waits for the
+    /// task's next cancelation point: it never leaves the ref gone.
+    fn installLink(edit: *Edit, io: Io, dir: Io.Dir) TransactionError!void {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        if (!symlinkRef(io, dir, edit.name, edit.new.?.symbolic)) try edit.lock.?.commit(io);
     }
 
     /// The line `edit` adds to its ref's log where the policy asks for one,

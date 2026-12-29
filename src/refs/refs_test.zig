@@ -728,6 +728,45 @@ test "a canceled rename's undo waits no longer than git's default for a held loc
     try std.testing.expect(std.mem.startsWith(u8, moved.bytes, before.bytes));
 }
 
+test "a cancel at any step of writing HEAD as a symbolic link leaves HEAD there, at the old branch or the new, and is not dropped" {
+    // Windows has no link for core.preferSymlinkRefs to write.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try twoCommits(gpa, io, .files);
+    defer r.deinit();
+    const Attach = struct {
+        r: *testgit.Repo,
+        repo: Repository = undefined,
+        pub fn setUp(a: *@This(), _: *shakedown.FaultIo) !void {
+            // Removed first: written through, the link would write the branch.
+            try a.r.dir.deleteFile(std.testing.io, ".git/HEAD");
+            try a.r.writeFile(std.testing.io, ".git/HEAD", "ref: refs/heads/main\n");
+            a.repo = try Repository.open(std.testing.allocator, std.testing.io, a.r.dir, .{});
+            a.repo.refStore().configureSymlinkRefs(true);
+        }
+        pub fn run(a: *@This(), task_io: Io) !void {
+            var tx = a.repo.refStore().begin(std.testing.allocator, null);
+            defer tx.deinit(task_io);
+            try tx.change("HEAD", .{ .symbolic = "refs/heads/side" }, .any, .{ .no_deref = true });
+            try tx.commit(task_io, null);
+        }
+        pub fn check(a: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            try io_mod.cancelKept(task_io, result, injected);
+            const head = (try a.repo.refStore().read(std.testing.allocator, std.testing.io, "HEAD")) orelse return error.TestExpectedEqual;
+            defer std.testing.allocator.free(head.symbolic);
+            const moved = std.mem.eql(u8, head.symbolic, "refs/heads/side");
+            try std.testing.expect(moved or std.mem.eql(u8, head.symbolic, "refs/heads/main"));
+            if (result) |_| try std.testing.expect(moved) else |_| {}
+        }
+        pub fn tearDown(a: *@This()) void {
+            a.repo.deinit(std.testing.io);
+        }
+    };
+    var attach: Attach = .{ .r = &r };
+    try io_mod.everyCancel(gpa, io, &attach);
+}
+
 /// Another writer that takes a lock when a planned call is reached.
 const Holder = struct {
     hook: shakedown.Hook = .{ .run = take },
