@@ -12,11 +12,13 @@ const hash = @import("../hash/hash.zig");
 const Oid = hash.Oid;
 const object = @import("../object/object.zig");
 const index_mod = @import("../index/index.zig");
+const FoldedNames = @import("../index/folded_names.zig").FoldedNames;
 const repo_mod = @import("../repo/repo.zig");
 const checkout = @import("../checkout/checkout.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const hooks_mod = @import("../hooks.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const glob = @import("../text.zig").glob;
 const attributes = @import("../patterns.zig").attributes;
 const ignore = @import("../patterns.zig").ignore;
@@ -37,7 +39,11 @@ const Index = index_mod.Index;
 /// How `add` makes the submodule.
 pub const Options = struct {
     /// Where it goes, from the top of the working tree; `null` is the name
-    /// in its url, as `git clone` takes it.
+    /// in its url, as `git clone` takes it. Under `core.ignoreCase` each
+    /// name in it is spelled as the index has it, or else as the disk does,
+    /// and `Added.path` says how. Under `core.precomposeUnicode` it is
+    /// taken as it is given, as a path of `worktree.addAll` is: a caller
+    /// composes it.
     path: ?[]const u8 = null,
     /// `--name`: what it is called; `null` is its path.
     name: ?[]const u8 = null,
@@ -125,6 +131,7 @@ pub const Error = submodule.Error || Repository.LockIndexError || Repository.Wri
     UrlNotAbsolute,
     /// The index has the path, or something under it: git's "already exists
     /// in the index"; with `Options.force`, something that is no submodule.
+    /// The refusal's setting is what it has.
     PathInIndex,
     /// Something is at the path, or where a directory above it goes, that is
     /// no repository: git's "already exists and is not a valid git repo".
@@ -154,16 +161,20 @@ fn refuse(options: Options, path: []const u8, setting: []const u8, err: Self.Err
 /// the clone has can say that it lacks the branch, or that its objects are
 /// named with another hash than the superproject's
 /// (`error.ObjectFormatMismatch`). What fails after that leaves the
-/// repository and its working tree, as git leaves them; the index is written
-/// last, so it has the submodule and `.gitmodules` or neither. Where no file
-/// was checked out yet, a second add is `error.GitDirExists`, and one with
-/// `Options.force` checks them out. git adds the empty working tree. With any
-/// file there and still no index it is `error.DirectoryNotEmpty`, with
-/// `Options.force` too, as that file may be someone's own: move the path
-/// away, and an add with `Options.force` makes it anew.
+/// repository and its working tree, as git leaves them. What the index cannot
+/// hold is refused before a setting is written, and the index is written
+/// last, so it has the submodule and `.gitmodules` or neither; a second add
+/// ends one that failed in between. Where no file was checked out yet, a
+/// second add is `error.GitDirExists`, and one with `Options.force` checks
+/// them out. git adds the empty working tree. With any file there and still
+/// no index it is `error.DirectoryNotEmpty`, with `Options.force` too, as
+/// that file may be someone's own: move the path away, and an add with
+/// `Options.force` makes it anew.
 ///
 /// A path that begins with `-` is `error.UnsafePath`: no command git gives
-/// it to takes it for one, nor does `.gitmodules`.
+/// it to takes it for one, nor does `.gitmodules`. So is one inside another
+/// submodule, or inside a repository the index has nothing of: git clones
+/// there and stages nothing.
 pub fn add(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: Options) Self.Error!Added {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -171,27 +182,29 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: 
     const arena = arena_instance.allocator();
 
     const given = options.path orelse try url_mod.directoryName(arena, url);
-    const path = std.mem.trimEnd(u8, try top_path.normalize(arena, given), "/");
-    if (!gitmodules.isRelativeUrl(url) and !std.Io.Dir.path.isAbsolute(url) and std.mem.findScalar(u8, url, ':') == null) return refuse(options, path, url, error.UrlNotAbsolute);
-    if (std.mem.startsWith(u8, path, "-")) return refuse(options, path, path, error.UnsafePath);
+    const asked = std.mem.trimEnd(u8, try top_path.normalize(arena, given), "/");
+    if (!gitmodules.isRelativeUrl(url) and !std.Io.Dir.path.isAbsolute(url) and std.mem.findScalar(u8, url, ':') == null) return refuse(options, asked, url, error.UrlNotAbsolute);
+    if (std.mem.startsWith(u8, asked, "-")) return refuse(options, asked, asked, error.UnsafePath);
     if (options.branch) |branch| {
         const ref = try arena.print("refs/heads/{s}", .{branch});
-        _ = ref_names.checked(ref, .ref) catch return refuse(options, path, branch, error.InvalidRefName);
+        _ = ref_names.checked(ref, .ref) catch return refuse(options, asked, branch, error.InvalidRefName);
     }
-    const reached = try submodule.Placing.reachedAt(arena, io, repo, .{ .path = path, .url = url }, options.refusal);
+    const reached = try submodule.Placing.reachedAt(arena, io, repo, .{ .path = asked, .url = url }, options.refusal);
 
     var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
     var rules = state.rules();
-    const name = name: {
+    const path, const name = named: {
         var index = try repo.openIndex(io);
         defer index.deinit();
         try sparse_index.expand(gpa, io, &index, repo.objectDatabase(), null);
         try refuseGitmodules(io, repo, wt, &index, options);
+        const path = if (rules.ignore_case) try spelled(arena, gpa, io, wt, &index, asked, rules.precompose_unicode) else asked;
         try refuseInIndex(&index, path, options);
+        try refuseInRepository(gpa, io, wt, &index, path, options);
         try refuseOutside(gpa, io, repo, path, options);
         if (!options.force) if (rules.ignore) |stack| try refuseIgnored(io, rules.over(&index, repo.objectDatabase()).from(wt), stack, path, options);
-        break :name try nameFor(arena, gpa, io, repo, &index, path, options);
+        break :named .{ path, try nameFor(arena, gpa, io, repo, &index, path, options) };
     };
     // The settings are named after it, and written once the clone is made.
     _ = checkKey(try arena.print("submodule.{s}.path", .{name})) catch |err| return refuse(options, path, name, err);
@@ -210,7 +223,7 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: 
         break :left true;
     };
     if (there) {
-        try refuseCommit(gpa, io, repo, wt, path, options);
+        _ = try commitAt(gpa, io, repo, wt, path, options);
     } else if (options.submodule_hooks != null and options.grants.programs == null) return error.ProgramsNotGranted;
     try placing.nameGitDir(gpa, io, repo);
     const how: How = if (there) .existing else switch (try placing.place(gpa, io, repo, .{
@@ -226,7 +239,6 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: 
         .cloned => .cloned,
         .reactivated => .reactivated,
     };
-    if (!there) try refuseCommit(gpa, io, repo, wt, path, options);
 
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
@@ -236,17 +248,15 @@ pub fn add(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: 
     // Again: the clone took its time, and the index was not locked for it.
     try refuseGitmodules(io, repo, wt, index, options);
     try refuseInIndex(index, path, options);
+    const oid = try stageCommit(gpa, io, repo, wt, rules, index, path, options);
     try register(arena, io, repo, wt, .{ .path = path, .name = name, .url = url, .reached = reached, .branch = options.branch });
 
-    // Both are staged whether or not a rule ignores them, and `.gitmodules`
-    // where the sparse patterns leave it out too: `refuseOutside` has asked
-    // them of the path.
+    // Staged whether or not a rule ignores it or the sparse patterns leave
+    // it out: both were asked of the path.
     rules.ignore = null;
-    var paths = try pathspec_mod.parse(gpa, &.{ try arena.print(":(literal){s}", .{path}), ".gitmodules" });
+    var paths = try pathspec_mod.parse(gpa, &.{".gitmodules"});
     defer paths.deinit();
     _ = try checkout.addAll(gpa, io, wt, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.grants.programs, .paths = &paths, .sparse = true, .stage_deletions = false });
-    const entry = index.find(path) orelse return refuse(options, path, "HEAD", error.NoCommitCheckedOut);
-    const oid = entry.oid;
     try locked.commit(io);
     return .{ .arena = arena_instance, .path = path, .name = name, .url = reached, .oid = oid, .how = how };
 }
@@ -267,6 +277,45 @@ fn refuseGitmodules(io: Io, repo: *Repository, wt: Io.Dir, index: *const Index, 
     if (try parsed.find(".gitmodules") != null) return refuse(options, ".gitmodules", "", error.GitmodulesMissing);
 }
 
+/// `path` in the spelling the superproject has for it on a disk that takes
+/// names which differ in case for one: each name in it as the index has it,
+/// and where the index has none, as the disk does. The result is `arena`'s.
+fn spelled(arena: Allocator, gpa: Allocator, io: Io, wt: Io.Dir, index: *const Index, path: []const u8, precompose: bool) Self.Error![]const u8 {
+    var names: FoldedNames = .init(gpa, index, true);
+    defer names.deinit();
+    const own = try arena.dupe(u8, path);
+    var from: usize = 0;
+    while (from < own.len) {
+        const end = std.mem.findScalarPos(u8, own, from, '/') orelse own.len;
+        const name = try names.find(own[0..end]);
+        if (name.directory orelse name.entry) |there| {
+            @memcpy(own[from..end], there[from..end]);
+        } else {
+            if (try fs.statAt(io, wt, own[0..end]) == null) break;
+            try spellAsListed(io, wt, if (from == 0) "." else own[0 .. from - 1], own[from..end], precompose);
+        }
+        from = end + 1;
+    }
+    return own;
+}
+
+/// `name` made the name the directory `above` lists it by, where that is
+/// `name` in another case: a disk that tells the two apart lists `name`.
+fn spellAsListed(io: Io, wt: Io.Dir, above: []const u8, name: []u8, precompose: bool) Self.Error!void {
+    var dir = try disk_names.openDir(io, wt, above, .{ .iterate = true });
+    defer dir.close(io);
+    var it: fs.Names = .init(dir, precompose);
+    var buffer: [fs.name_max]u8 = undefined;
+    var listed: ?[]const u8 = null;
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return;
+        if (!std.ascii.eqlIgnoreCase(entry.name, name) or name.len > buffer.len) continue;
+        @memcpy(buffer[0..name.len], entry.name);
+        listed = buffer[0..name.len];
+    }
+    if (listed) |found| @memcpy(name, found);
+}
+
 /// git's `die_on_index_match`, and what its `add` refuses afterwards: a path
 /// in another submodule.
 fn refuseInIndex(index: *const Index, path: []const u8, options: Options) Self.Error!void {
@@ -280,6 +329,18 @@ fn refuseInIndex(index: *const Index, path: []const u8, options: Options) Self.E
             if (options.force and entry.mode == .gitlink) continue;
         } else if (entry.path[path.len] != '/') continue;
         return refuse(options, path, entry.path, error.PathInIndex);
+    }
+}
+
+/// Refuse a path inside a repository of the working tree, which no walk of
+/// the superproject enters. A directory the index has files under is the
+/// superproject's own, whatever it holds.
+fn refuseInRepository(gpa: Allocator, io: Io, wt: Io.Dir, index: *const Index, path: []const u8, options: Options) Self.Error!void {
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+        const above = path[0..slash];
+        if (index.hasDirectory(above)) continue;
+        if (try gitlink.isRepository(gpa, io, wt, above)) return refuse(options, path, above, error.UnsafePath);
     }
 }
 
@@ -304,11 +365,25 @@ fn refuseIgnored(io: Io, from: attributes.From, stack: *ignore.Stack, path: []co
     if (found.excluded) return refuse(options, path, if (found.by) |by| by.source else "", error.PathIgnored);
 }
 
-/// That the repository at `path` has a commit checked out, and one the
+/// The commit the repository at `path` has checked out, one the
 /// superproject's index can hold.
-fn refuseCommit(gpa: Allocator, io: Io, repo: *Repository, wt: Io.Dir, path: []const u8, options: Options) Self.Error!void {
+fn commitAt(gpa: Allocator, io: Io, repo: *Repository, wt: Io.Dir, path: []const u8, options: Options) Self.Error!Oid {
     const commit = try gitlink.head(gpa, io, wt, path) orelse return refuse(options, path, "HEAD", error.NoCommitCheckedOut);
     if (commit.kind != repo.objectFormat()) return refuse(options, path, @tagName(commit.kind), error.ObjectFormatMismatch);
+    return commit;
+}
+
+/// The commit checked out at `path` put into `index`, in the place of a file
+/// the index has where a directory above it is, and of the path's conflict.
+fn stageCommit(gpa: Allocator, io: Io, repo: *Repository, wt: Io.Dir, rules: checkout.Rules, index: *Index, path: []const u8, options: Options) Self.Error!Oid {
+    const commit = try commitAt(gpa, io, repo, wt, path, options);
+    const found = try fs.statAt(io, wt, path) orelse return refuse(options, path, "HEAD", error.NoCommitCheckedOut);
+    var entry: index_mod.Entry = .{ .path = path, .oid = commit, .mode = .gitlink };
+    rules.fillStat(&entry, found.stat);
+    try index.takeRoom(path);
+    try index.add(entry);
+    _ = try index.resolveStages(path);
+    return commit;
 }
 
 /// Whether a repository is at `path`, where nothing else may be.

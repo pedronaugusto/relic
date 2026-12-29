@@ -17,6 +17,8 @@ const hooks = @import("../hooks.zig");
 const submodule = @import("../submodule/submodule.zig");
 const add_submodule = @import("../stage/add_submodule.zig");
 const clone = @import("../transport/clone.zig");
+const checkout = @import("../checkout/checkout.zig");
+const pathspec = @import("../patterns.zig").pathspec;
 const Repository = @import("../repo/repo.zig").Repository;
 
 const Pair = history.Pair;
@@ -699,6 +701,146 @@ test "hooks with no permission to run programs are refused before the submodule 
     var refusal: submodule.Refusal = .{};
     try expect.failure(error.ProgramsNotGranted, relicUpdate(&pair, .{ .hooks = .{} }, &refusal));
     try expect.failure(error.FileNotFound, pair.ours.dir.access(io, ".git/modules/lib", .{}));
+}
+
+/// Whether the disk takes two names that differ in case for one.
+fn folds(pair: *Pair) bool {
+    pair.ours.dir.access(io, ".GIT", .{}) catch return false;
+    return true;
+}
+
+/// A repository with a commit at `path`, which the superproject does not track.
+fn untrackedAt(repo: *testgit.Repo, path: []const u8) !void {
+    try repo.exec(io, &.{ "init", "-q", "-b", "main", path });
+    try repo.exec(io, &.{ "-C", path, "commit", "-q", "--allow-empty", "-m", "one" });
+}
+
+/// That the index has a submodule at `path`, and `.gitmodules` its section.
+fn expectAddedAt(repo: *testgit.Repo, path: []const u8) !void {
+    const listed = try repo.run(io, &.{ "ls-files", "-s", "--", path });
+    defer gpa.free(listed);
+    try std.testing.expectStringStartsWith(listed, "160000 ");
+    const ending = try gpa.print("\t{s}\n", .{path});
+    defer gpa.free(ending);
+    try std.testing.expectStringEndsWith(listed, ending);
+    const setting = try gpa.print("submodule.{s}.path", .{path});
+    defer gpa.free(setting);
+    const named = try repo.line(io, &.{ "config", "-f", ".gitmodules", setting });
+    defer gpa.free(named);
+    try std.testing.expectEqualStrings(path, named);
+}
+
+test "a submodule is added in the case its directories have in the index, or else on the disk" {
+    for ([_]struct { disk: []const u8, given: []const u8, path: []const u8 }{
+        .{ .disk = "libs", .given = "Libs/new", .path = "libs/new" },
+        // The disk has it in another case than the index by now.
+        .{ .disk = "Libs", .given = "Libs/new", .path = "libs/new" },
+        .{ .disk = "libs", .given = "LIBS/Loose/New", .path = "libs/loose/New" },
+    }) |case| {
+        errdefer std.debug.print("{s} on a disk with {s}\n", .{ case.given, case.disk });
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, script);
+        defer pair.deinit();
+        if (!folds(&pair)) return error.SkipZigTest;
+        try pair.ours.setConfig(io, "core.ignoreCase", "true");
+        try pair.ours.writeFile(io, "libs/a", "a\n");
+        try pair.ours.exec(io, &.{ "add", "libs" });
+        try pair.ours.writeFile(io, "libs/loose/file", "untracked\n");
+        if (!std.mem.eql(u8, case.disk, "libs")) try pair.ours.dir.rename("libs", pair.ours.dir, case.disk, io);
+        var refusal: submodule.Refusal = .{};
+        try relicAdd(&pair, .{ .path = case.given }, &refusal);
+        try expectAddedAt(&pair.ours, case.path);
+    }
+}
+
+test "a repository at the path in another case is added in the case the disk has it" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    if (!folds(&pair)) return error.SkipZigTest;
+    try pair.ours.setConfig(io, "core.ignoreCase", "true");
+    try untrackedAt(&pair.ours, "Here");
+    var refusal: submodule.Refusal = .{};
+    try relicAdd(&pair, .{ .path = "here", .how = .existing }, &refusal);
+    try expectAddedAt(&pair.ours, "Here");
+}
+
+test "what the index has in another case is refused as what it has at the path" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    if (!folds(&pair)) return error.SkipZigTest;
+    try pair.ours.setConfig(io, "core.ignoreCase", "true");
+    try prepare(&pair.ours, .added);
+    const before = try state(&pair.ours, &places);
+    defer gpa.free(before);
+    var refusal: submodule.Refusal = .{};
+    for ([_]Case{
+        .{ .path = "LIB", .refused = error.PathInIndex, .setting = "lib" },
+        .{ .path = "A", .force = true, .refused = error.PathInIndex, .setting = "a" },
+        .{ .path = "LIB/inside", .refused = error.UnsafePath, .setting = "lib" },
+    }) |case| {
+        try expect.failure(case.refused.?, relicAdd(&pair, case, &refusal));
+        try std.testing.expectEqualStrings(case.setting, refusal.setting());
+    }
+    const after = try state(&pair.ours, &places);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a path inside an untracked repository is refused, and nothing is changed" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    try untrackedAt(&pair.ours, "vendor");
+    const before = try state(&pair.ours, &places);
+    defer gpa.free(before);
+    var refusal: submodule.Refusal = .{};
+    try expect.failure(error.UnsafePath, relicAdd(&pair, .{ .path = "vendor/new", .refused = error.UnsafePath }, &refusal));
+    try std.testing.expectEqualStrings("vendor", refusal.setting());
+    const after = try state(&pair.ours, &places);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    for ([_][]const u8{ "vendor/new", ".git/modules/vendor" }) |path| try expect.failure(error.FileNotFound, pair.ours.dir.access(io, path, .{}));
+}
+
+test "a decomposed path is taken as it is given under core.precomposeUnicode, a submodule's as a file's" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    try pair.ours.setConfig(io, "core.precomposeUnicode", "true");
+    try pair.ours.writeFile(io, "cafe\u{301}/file", "x\n");
+    try untrackedAt(&pair.ours, "cafe\u{301}/lib");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    {
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        var worktree = try repo.loadWorktree(io, .{ .filters = .none });
+        defer worktree.deinit(io);
+        var paths = try pathspec.parse(gpa, &.{"cafe\u{301}/file"});
+        defer paths.deinit();
+        _ = try checkout.addAll(gpa, io, repo.workDirectory().?, .{ .index = &locked.index, .db = repo.objectDatabase() }, .{ .rules = worktree.rules(), .programs = null, .paths = &paths });
+        try locked.commit(io);
+    }
+    var added = try add_submodule.add(gpa, io, &repo, "./up/lib", .{ .path = "cafe\u{301}/lib", .who = who, .grants = .none, .submodule_hooks = null });
+    defer added.deinit();
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    for ([_][]const u8{ "cafe\u{301}/file", "cafe\u{301}/lib" }) |path| try std.testing.expect(index.find(path) != null);
+}
+
+test "an add that cannot write the index is ended by a second one" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    // The settings are the last thing before the index is written.
+    try pair.ours.writeFile(io, ".git/config.lock", "");
+    var refusal: submodule.Refusal = .{};
+    try expect.failure(error.LockHeld, relicAdd(&pair, .{ .path = "lib", .refused = error.LockHeld }, &refusal));
+    try pair.ours.dir.deleteFile(io, ".git/config.lock");
+    try relicAdd(&pair, .{ .path = "lib", .how = .existing }, &refusal);
+    try expectAddedAt(&pair.ours, "lib");
 }
 
 test "a tag named as the remote's branch does not keep a submodule's branch from being made" {
