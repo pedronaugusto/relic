@@ -4,7 +4,9 @@
 //! It is git 2.56's `builtin/remote.c`. A remote is its `[remote "<name>"]`
 //! section, the refs under `refs/remotes/<name>/`, and every setting that
 //! names it: `branch.<name>.remote` and `.pushRemote`, and
-//! `remote.pushDefault`. Each call here writes what it changes in the
+//! `remote.pushDefault`. A setting that names the remote is changed in the
+//! repository's own `config`, and one in another file is left and told of
+//! (`Setting`). Each call here writes what it changes in the
 //! repository's own `config` in one write, where git writes the file once
 //! for each setting, so a call that fails leaves no half of it there.
 //!
@@ -187,6 +189,27 @@ fn writeSettings(io: Io, repo: *Repository, edits: []const Repository.ConfigEdit
     _ = try write.commit(io);
 }
 
+/// A setting that still names the remote as it was, in a file that `rename`
+/// and `remove` do not write: this worktree's `config.worktree`, a file that
+/// a configuration includes, a person's own or the system's. One given for
+/// this process alone, as `-c` gives it, is in no file and not told of.
+///
+/// `config` is changed by what it says itself: there a setting whose value is
+/// the remote's name is changed, whatever another file says over it, and one
+/// that names another remote never is. git goes by the value that counts of
+/// all the files and writes `config` for it, so where another file's names
+/// the remote it renames or deletes in `config` the setting of another one.
+pub const Setting = struct {
+    /// `branch.<name>.remote`, `branch.<name>.pushRemote` or
+    /// `remote.pushDefault`.
+    name: []const u8,
+    level: config_mod.Level,
+    /// The file it is in, as the configuration was given its name:
+    /// `config.worktree`, or for an included one what the include says, taken
+    /// from the including file's place.
+    path: []const u8,
+};
+
 /// Which remote `rename` renames, and to what.
 pub const RenameInputs = struct { old: []const u8, new: []const u8 };
 
@@ -209,9 +232,9 @@ pub const Renamed = struct {
     /// The fetch refspecs that do not land under the old name's refs, left
     /// as they are: git's "Not updating non-default fetch refspec".
     refspecs_kept: []const []const u8 = &.{},
-    /// Where `remote.pushDefault` still names the old remote, in a file
-    /// that is not the repository's: git warns of it.
-    push_default_kept: ?config_mod.Level = null,
+    /// The settings that still name the old remote. A `remote.pushDefault` in
+    /// `config` is among them where no ref moves, as git leaves it then.
+    settings_kept: []const Setting = &.{},
 
     /// Release everything.
     pub fn deinit(r: *Renamed) void {
@@ -223,7 +246,10 @@ pub const Renamed = struct {
 
 /// `git remote rename`: the section, its fetch refspecs, the refs under
 /// `refs/remotes/<old>/` with their logs, and the settings that name it,
-/// `branch.<name>.remote` and `.pushRemote` and `remote.pushDefault`.
+/// `branch.<name>.remote` and `.pushRemote` and `remote.pushDefault`. Of
+/// those, the ones in `config` whose value is the old name are changed, and
+/// the ones in other files are `Renamed.settings_kept`, where git changes
+/// those of `config` by what another file says (`Setting`).
 ///
 /// The refs move, and `remote.pushDefault` is changed, only where a fetch
 /// refspec lands under the old name, as in git. The refs are checked and
@@ -295,20 +321,18 @@ fn renameOnce(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, o
         try edits.append(arena, .{ .add = .{ .name = fetch, .value = value } });
     }
     renamed.refspecs_kept = kept.items;
-    for (try branchesOf(arena, config, inputs.old)) |branch| {
-        if (branch.fetches) try edits.append(arena, .{ .set = .{ .name = try arena.print("branch.{s}.remote", .{branch.name}), .value = inputs.new } });
-        if (branch.pushes) try edits.append(arena, .{ .set = .{ .name = try arena.print("branch.{s}.pushRemote", .{branch.name}), .value = inputs.new } });
+    var settings_kept: std.ArrayList(Setting) = .empty;
+    for (try settingsNaming(arena, config, inputs.old)) |naming| {
+        if (naming.in_config and (moves_refs or naming.kind != .push_default)) {
+            try edits.append(arena, .{ .replace = .{ .name = naming.setting.name, .old = inputs.old, .value = inputs.new } });
+        } else try settings_kept.append(arena, naming.setting);
     }
+    renamed.settings_kept = settings_kept.items;
     if (!moves_refs) {
         try writeSettings(io, repo, edits.items);
         renamed.arena = arena_state.state;
         return renamed;
     }
-    if (pushDefaultLevel(config, inputs.old)) |level| switch (level) {
-        .local, .worktree => try edits.append(arena, .{ .set = .{ .name = "remote.pushDefault", .value = inputs.new } }),
-        .system, .global => renamed.push_default_kept = level,
-        .command => {},
-    };
 
     var moving: Moving = .{ .store = repo.refStore(), .gpa = gpa, .arena = arena, .who = options.who };
     try moving.plan(io, inputs);
@@ -478,9 +502,8 @@ pub const Removed = struct {
     /// The local branches the remote's refspecs land on, which stay: git's
     /// "A branch outside the refs/remotes/ hierarchy was not removed".
     branches_kept: []const []const u8 = &.{},
-    /// Where `remote.pushDefault` still names the remote, in a file that is
-    /// not the repository's: git warns of it.
-    push_default_kept: ?config_mod.Level = null,
+    /// The settings that still name the remote.
+    settings_kept: []const Setting = &.{},
 
     /// Release everything.
     pub fn deinit(r: *Removed) void {
@@ -493,8 +516,12 @@ pub const Removed = struct {
 /// `git remote remove`: the refs under `refs/remotes/` the remote's fetch
 /// refspecs land on and no other remote's do, its section, and the settings
 /// that name it: `branch.<name>.remote` with its `.merge`, `.pushRemote`,
-/// and `remote.pushDefault`. A branch with several `.merge` settings loses
-/// them all, where git leaves them for a remote that is gone.
+/// and `remote.pushDefault`. Of those, the ones in `config` whose value is
+/// the name go, and the ones in other files are `Removed.settings_kept`, where
+/// git deletes those of `config` by what another file says (`Setting`). A
+/// `.merge` goes with the last `.remote` that `config` gives its branch. A
+/// branch with several loses them all, where git leaves them for a remote that
+/// is gone.
 ///
 /// A name the configuration does not have is `NoSuchRemote`, and one whose
 /// section in `config` no edit finds `RemoteNotInConfig`. The refs are locked
@@ -547,18 +574,22 @@ fn removeOnce(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, optio
     removed.branches_kept = kept.items;
 
     var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
-    for (try branchesOf(arena, config, name)) |branch| {
-        if (branch.fetches) for ([_][]const u8{ "remote", "merge" }) |setting| {
-            try edits.append(arena, .{ .unset = .{ .name = try arena.print("branch.{s}.{s}", .{ branch.name, setting }) } });
+    var settings_kept: std.ArrayList(Setting) = .empty;
+    for (try settingsNaming(arena, config, name)) |naming| {
+        if (!naming.in_config) {
+            try settings_kept.append(arena, naming.setting);
+            continue;
+        }
+        try edits.append(arena, .{ .unset = .{ .name = naming.setting.name, .value = name } });
+        const branch = switch (naming.kind) {
+            .remote_of => |branch| branch,
+            .push_remote, .push_default => continue,
         };
-        if (branch.pushes) try edits.append(arena, .{ .unset = .{ .name = try arena.print("branch.{s}.pushRemote", .{branch.name}) } });
+        if (!std.mem.eql(u8, remoteInConfig(config, branch) orelse continue, name)) continue;
+        try edits.append(arena, .{ .unset = .{ .name = try arena.print("branch.{s}.merge", .{branch}) } });
     }
+    removed.settings_kept = settings_kept.items;
     try edits.append(arena, .{ .remove_section = .{ .section = "remote", .subsection = try arena.dupe(u8, name) } });
-    if (pushDefaultLevel(config, name)) |level| switch (level) {
-        .local, .worktree => try edits.append(arena, .{ .unset = .{ .name = "remote.pushDefault" } }),
-        .system, .global => removed.push_default_kept = level,
-        .command => {},
-    };
 
     var tx = repo.refStore().begin(gpa, options.hooks);
     defer tx.deinit(io);
@@ -690,29 +721,54 @@ fn isInConfigFile(config: *const Config, entry: config_mod.Entry) bool {
     return entry.level == .local and !config.files.items[entry.file_index.raw()].included;
 }
 
-/// A branch whose settings name the remote.
-const Follower = struct { name: []const u8, fetches: bool, pushes: bool };
+/// A setting whose value is a remote's name, and whether `config` has it.
+const Naming = struct {
+    setting: Setting,
+    kind: Kind,
+    in_config: bool,
 
-/// The branches whose `remote` or `pushRemote`, the last given of each, is
-/// `name`.
-fn branchesOf(arena: Allocator, config: *const Config, name: []const u8) Self.Error![]const Follower {
-    var out: std.ArrayList(Follower) = .empty;
-    for (try config.subsections(arena, "branch")) |branch| {
-        const settings: remote_mod.Branch = try .get(arena, config, branch);
-        const fetches = if (settings.remote) |remote| std.mem.eql(u8, remote, name) else false;
-        const pushes = if (settings.push_remote) |remote| std.mem.eql(u8, remote, name) else false;
-        if (fetches or pushes) try out.append(arena, .{ .name = settings.name, .fetches = fetches, .pushes = pushes });
+    const Kind = union(enum) {
+        /// `branch.<name>.remote`, of this branch.
+        remote_of: []const u8,
+        push_remote,
+        push_default,
+
+        /// What `entry` sets, `null` where that names no remote.
+        fn of(entry: config_mod.Entry) ?Kind {
+            if (entry.matches("remote", null, "pushdefault")) return .push_default;
+            if (entry.subsection.len == 0 or !std.ascii.eqlIgnoreCase(entry.section, "branch")) return null;
+            if (std.ascii.eqlIgnoreCase(entry.name, "remote")) return .{ .remote_of = entry.subsection };
+            if (std.ascii.eqlIgnoreCase(entry.name, "pushremote")) return .push_remote;
+            return null;
+        }
+    };
+};
+
+/// Every setting of a file whose value is `name`, in the order the files are
+/// read. The names and paths are `arena`'s; a `Kind`'s branch borrows
+/// `config`.
+fn settingsNaming(arena: Allocator, config: *const Config, name: []const u8) Allocator.Error![]const Naming {
+    var out: std.ArrayList(Naming) = .empty;
+    for (config.entries.items) |entry| {
+        if (entry.level == .command) continue;
+        if (!std.mem.eql(u8, entry.value orelse continue, name)) continue;
+        const kind = Naming.Kind.of(entry) orelse continue;
+        const full: []const u8 = switch (kind) {
+            .remote_of => try arena.print("branch.{s}.remote", .{entry.subsection}),
+            .push_remote => try arena.print("branch.{s}.pushRemote", .{entry.subsection}),
+            .push_default => "remote.pushDefault",
+        };
+        const path = try arena.dupe(u8, config.files.items[entry.file_index.raw()].path);
+        try out.append(arena, .{ .setting = .{ .name = full, .level = entry.level, .path = path }, .kind = kind, .in_config = isInConfigFile(config, entry) });
     }
     return out.items;
 }
 
-/// Where the last `remote.pushDefault` that is `name` was set: git's
-/// `config_read_push_default`.
-fn pushDefaultLevel(config: *const Config, name: []const u8) ?config_mod.Level {
-    var level: ?config_mod.Level = null;
+/// The last `branch.<branch>.remote` that `config` itself gives.
+fn remoteInConfig(config: *const Config, branch: []const u8) ?[]const u8 {
+    var last: ?[]const u8 = null;
     for (config.entries.items) |entry| {
-        if (!entry.matches("remote", null, "pushdefault")) continue;
-        if (std.mem.eql(u8, entry.value orelse continue, name)) level = entry.level;
+        if (isInConfigFile(config, entry) and entry.matches("branch", branch, "remote")) last = entry.value;
     }
-    return level;
+    return last;
 }

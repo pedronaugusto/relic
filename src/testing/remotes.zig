@@ -367,7 +367,152 @@ test "a remote another file configures is neither renamed nor removed, and a new
     try remotes.add(gpa, io, &repo, .{ .name = "origin", .url = "v" }, .{});
     var renamed = try remotes.rename(gpa, io, &repo, .{ .old = "origin", .new = "other" }, .{ .who = who, .hooks = null });
     defer renamed.deinit();
-    try expect.equal(.global, renamed.push_default_kept);
+    try expectKept(&.{.{ .name = "remote.pushDefault", .level = .global, .path = "person" }}, renamed.settings_kept);
+}
+
+/// The settings a change left naming the remote, each file by its last name.
+fn expectKept(want: []const remotes.Setting, got: []const remotes.Setting) !void {
+    try expect.equal(want.len, got.len);
+    for (want, got) |w, g| {
+        try std.testing.expectEqualStrings(w.name, g.name);
+        try expect.equal(w.level, g.level);
+        try std.testing.expectEqualStrings(w.path, Io.Dir.path.basename(g.path));
+    }
+}
+
+/// What `config` itself says of branches and of `remote.pushDefault`.
+fn expectNamed(git: *testgit.Repo, io: Io, want: []const u8) !void {
+    const got = try git.line(io, &.{ "config", "-f", ".git/config", "--get-regexp", "^(branch\\.|remote\\.pushdefault)" });
+    defer git.gpa.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+/// `origin` and `fork`, and settings that name either in every file: in
+/// `config` the ones of `main` and `remote.pushDefault` name `fork`, and in
+/// `config.worktree`, which counts over it, `origin`.
+fn namedInEveryFile(io: Io, git: *testgit.Repo) !void {
+    for ([_][]const []const u8{
+        &.{ "remote", "add", "origin", "u" },
+        &.{ "remote", "add", "fork", "v" },
+        &.{ "config", "core.repositoryFormatVersion", "1" },
+        &.{ "config", "extensions.worktreeConfig", "true" },
+        &.{ "config", "branch.main.remote", "fork" },
+        &.{ "config", "branch.main.merge", "refs/heads/main" },
+        &.{ "config", "remote.pushDefault", "fork" },
+        &.{ "config", "branch.own.remote", "origin" },
+        &.{ "config", "branch.own.merge", "refs/heads/own" },
+        &.{ "config", "branch.own.pushRemote", "fork" },
+        &.{ "config", "include.path", "more" },
+        &.{ "config", "--worktree", "branch.main.remote", "origin" },
+        &.{ "config", "--worktree", "remote.pushDefault", "origin" },
+    }) |args| try git.exec(io, args);
+    try git.writeFile(io, ".git/more", "[branch \"included\"]\n\tpushRemote = origin\n");
+    try git.writeFile(io, "person", "[branch \"own\"]\n\tremote = origin\n");
+}
+
+test "only a setting of config that names the remote is changed, whatever counts over it, and those of other files are named" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const left = [_]remotes.Setting{
+        .{ .name = "branch.own.remote", .level = .global, .path = "person" },
+        .{ .name = "branch.included.pushRemote", .level = .local, .path = "more" },
+        .{ .name = "branch.main.remote", .level = .worktree, .path = "config.worktree" },
+        .{ .name = "remote.pushDefault", .level = .worktree, .path = "config.worktree" },
+    };
+    for ([_]enum { rename, remove }{ .rename, .remove }) |change| {
+        errdefer std.debug.print("{t}\n", .{change});
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        try namedInEveryFile(io, &git);
+        const worktree = try git.readFile(io, ".git/config.worktree");
+        defer gpa.free(worktree);
+        var repo = try Repository.open(gpa, io, git.dir, .{ .user_config = .{ .global = .{ .dir = .of(git.dir), .sub_path = "person" } } });
+        defer repo.deinit(io);
+        switch (change) {
+            .rename => {
+                var renamed = try remotes.rename(gpa, io, &repo, .{ .old = "origin", .new = "up" }, .{ .who = who, .hooks = null });
+                defer renamed.deinit();
+                try expectKept(&left, renamed.settings_kept);
+                try expectNamed(&git, io,
+                    \\branch.main.remote fork
+                    \\branch.main.merge refs/heads/main
+                    \\remote.pushdefault fork
+                    \\branch.own.remote up
+                    \\branch.own.merge refs/heads/own
+                    \\branch.own.pushremote fork
+                );
+            },
+            .remove => {
+                var removed = try remotes.remove(gpa, io, &repo, "origin", .{ .hooks = null });
+                defer removed.deinit();
+                try expectKept(&left, removed.settings_kept);
+                try expectNamed(&git, io,
+                    \\branch.main.remote fork
+                    \\branch.main.merge refs/heads/main
+                    \\remote.pushdefault fork
+                    \\branch.own.pushremote fork
+                );
+            },
+        }
+        const after = try git.readFile(io, ".git/config.worktree");
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(worktree, after);
+    }
+}
+
+test "a branch with two remotes in config keeps its merge where the last of them is another one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { bool, []const u8 }{
+        .{
+            false,
+            \\branch.one.remote up
+            \\branch.one.merge refs/heads/one
+            \\branch.two.remote up
+        },
+        .{
+            true,
+            \\branch.one.remote new
+            \\branch.one.remote up
+            \\branch.one.merge refs/heads/one
+            \\branch.two.remote up
+            \\branch.two.remote new
+            \\branch.two.merge refs/heads/two
+        },
+    }) |case| {
+        const renames_it, const want = case;
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        for ([_][]const []const u8{
+            &.{ "remote", "add", "origin", "u" },
+            &.{ "remote", "add", "up", "v" },
+            &.{ "config", "branch.one.remote", "origin" },
+            &.{ "config", "--add", "branch.one.remote", "up" },
+            &.{ "config", "branch.one.merge", "refs/heads/one" },
+            &.{ "config", "branch.two.remote", "up" },
+            &.{ "config", "--add", "branch.two.remote", "origin" },
+            &.{ "config", "branch.two.merge", "refs/heads/two" },
+        }) |args| try git.exec(io, args);
+        var repo = try Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        try (if (renames_it) renames("origin", "new", 0, &.{}) else removes("origin", 0, &.{}))(gpa, io, &repo);
+        try expectNamed(&git, io, want);
+    }
+}
+
+test "a rename that moves no ref leaves remote.pushDefault as git does, and names it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "config", "remote.apart.url", "u" });
+    try git.exec(io, &.{ "config", "remote.pushDefault", "apart" });
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var renamed = try remotes.rename(gpa, io, &repo, .{ .old = "apart", .new = "aside" }, .{ .who = who, .hooks = null });
+    defer renamed.deinit();
+    try expectKept(&.{.{ .name = "remote.pushDefault", .level = .local, .path = "config" }}, renamed.settings_kept);
+    try expectNamed(&git, io, "remote.pushdefault apart");
 }
 
 /// The configuration, every ref and every log entry of the repository at

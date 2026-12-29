@@ -41,7 +41,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
 - `worktree.engine.AddOptions.sparse` is `git add --sparse`: what a sparse checkout leaves out is staged too. `worktree.engine.AddOutcome.outside_sparse` counts the new files and repositories left alone.
 - `commit.sequencer.ResetOptions.target_name` is what the reflog says a merge reset moved to, as `git reset --merge topic` says `topic`.
-- `transport.remotes`: `add`, `rename`, `remove` and `setUrl`, `git remote`'s changes to a repository's remotes with their refs, logs and settings.
+- `transport.remotes`: `add`, `rename`, `remove` and `setUrl`, `git remote`'s changes to a repository's remotes with their refs, logs and settings. `rename` and `remove` change the settings of `config` whose value is the remote's name, and name in `settings_kept` those of `config.worktree`, an included file or a person's own. This departs from git, which goes by the value that counts of all the files and so renames or deletes in `config` the setting of another remote.
 - `config.Config.replaceIn`, and `replace` in `repo.Repository.ConfigEdit`: every setting of a name that has one value given another, where it stands.
 - `rev_walk.cherry`: `git cherry`, and which commits of `<a>...<b>` make a change both sides make, for `--cherry-pick` and `--cherry-mark`.
 - `rev_walk.Commit.left` and `rev_walk.Walk.pushLeft`: `--left-right`; `repo.rev_parse.range` tells the left of `<a>...<b>`.
