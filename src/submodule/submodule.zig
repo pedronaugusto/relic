@@ -2755,7 +2755,8 @@ pub const Placing = struct {
     /// The repository at the path, if it is one of the superproject's own
     /// `modules`, or where a `submodule.<name>.gitdir` says one is, and has
     /// no index: a `place` that failed left it there, under this name or
-    /// another. `null` for one made otherwise, which is its maker's and is
+    /// another, its branch made or not, as `place` writes the index last.
+    /// `null` for one made otherwise, which is its maker's and is
     /// taken as it is. The result is `arena`'s.
     pub fn unfinished(placing: Placing, arena: Allocator, gpa: Allocator, io: Io, repo: *Repository) Self.Error!?Unfinished {
         const wt = repo.workDirectory() orelse return error.BareRepository;
@@ -2771,7 +2772,7 @@ pub const Placing = struct {
         return .{ .git_dir = git_dir, .beside = try besideGit(arena, io, wt, placing.path) };
     }
 
-    /// A clone that no file was checked out of.
+    /// A clone whose checkout did not end.
     pub const Unfinished = struct {
         /// From the superproject's git directory, and whole where it is not
         /// in that one's `modules`.
@@ -2837,7 +2838,11 @@ pub const Placing = struct {
 };
 
 /// `git checkout -f -q [-B <branch> origin/<branch>]` in the submodule
-/// `Placing.place` has put in its place.
+/// `Placing.place` has put in its place. The branch is made and `HEAD` put on
+/// it before the files are written and the index with them, where git does it
+/// after: a submodule with an index then has the commit it was asked for, and
+/// one that stopped on the way has none, by which `Placing.unfinished` knows
+/// it.
 fn checkoutPlaced(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, placing: Placing, hooks: ?*hooks_mod.Runner, options: UpdateOptions) Error!void {
     const before = try headOf(gpa, io, sub);
     const tracking: ?[]const u8 = if (placing.branch) |branch| try arena.print("refs/remotes/origin/{s}", .{branch}) else null;
@@ -2847,7 +2852,6 @@ fn checkoutPlaced(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, pl
     var filters = try loadFilters(arena, gpa, io, sub, options.filters);
     defer if (filters) |*f| f.deinit(io);
     const using: Using = .{ .hooks = hooks, .filters = if (filters) |*f| .{ .drivers = &f.drivers } else .none };
-    try takeFiles(gpa, io, sub, commit, true, placing.path, using, options);
     if (placing.branch) |branch| {
         var hex: [hash.max_hex_len]u8 = undefined;
         const from: []const u8 = try sub.refStore().currentBranch(arena, io) orelse if (before) |old| old.hex(&hex) else "HEAD";
@@ -2864,6 +2868,7 @@ fn checkoutPlaced(arena: Allocator, gpa: Allocator, io: Io, sub: *Repository, pl
             .hooks = hooks,
         });
     }
+    try takeFiles(gpa, io, sub, commit, true, placing.path, using, options);
     const failure = try concludeCheckout(io, sub, .{ .old = before, .new = commit, .who = placing.who }, using) orelse return;
     if (options.hook_failure) |out| out.* = failure;
     return refuse(options.refusal, placing.path, failure.event(), error.HookRejected);

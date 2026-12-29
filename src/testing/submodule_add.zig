@@ -515,6 +515,48 @@ test "an add that found no such branch is finished with force, and an empty work
     };
 }
 
+test "an add whose branch a hook refuses is finished with force, at the branch's commit" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    // `modules/lib` is on `main`, a commit behind `topic`.
+    try prepare(&pair.ours, .removed);
+    try testgit.fixtureHook(gpa, io, pair.ours.dir, ".git/modules/lib/hooks/reference-transaction", "status", "1");
+    var refusal: submodule.Refusal = .{};
+    {
+        var env = try testgit.programEnviron(gpa);
+        defer env.deinit();
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        try expect.failure(error.HookRejected, add_submodule.add(gpa, io, &repo, "./up/lib", .{
+            .path = "lib",
+            .branch = "topic",
+            .force = true,
+            .who = who,
+            .grants = .{ .programs = .{ .environ = &env }, .hooks = null, .filters = .none },
+            .submodule_hooks = .{},
+            .refusal = &refusal,
+        }));
+        try std.testing.expectEqualStrings("reference-transaction", refusal.setting());
+    }
+    const case: Case = .{ .path = "lib", .branch = "topic", .refused = error.GitDirExists };
+    try expect.failure(error.GitDirExists, relicAdd(&pair, case, &refusal));
+    try std.testing.expectEqualStrings("modules/lib", refusal.setting());
+
+    try relicAdd(&pair, .{ .path = "lib", .branch = "topic", .force = true, .how = .reactivated }, &refusal);
+    const wanted = try pair.ours.line(io, &.{ "-C", "up/lib", "rev-parse", "refs/heads/topic" });
+    defer gpa.free(wanted);
+    const recorded = try pair.ours.line(io, &.{ "rev-parse", ":lib" });
+    defer gpa.free(recorded);
+    try std.testing.expectEqualStrings(wanted, recorded);
+    const branch = try pair.ours.line(io, &.{ "-C", "lib", "symbolic-ref", "HEAD" });
+    defer gpa.free(branch);
+    try std.testing.expectEqualStrings("refs/heads/topic", branch);
+    const changed = try pair.ours.run(io, &.{ "-C", "lib", "status", "--porcelain" });
+    defer gpa.free(changed);
+    try std.testing.expectEqualStrings("", changed);
+}
+
 test "an add with force writes over no file in a clone that has no index" {
     for ([_]bool{ true, false }) |failed| {
         errdefer std.debug.print("after a failed add: {}\n", .{failed});
