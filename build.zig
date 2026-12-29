@@ -391,6 +391,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     // The ref formats the comparisons with git run in: both by default, and
     // a tier that leaves one to another tier says which it runs. ReleaseFast's
     // run and the hardened one take one each, beside ReleaseSafe's of both.
+    // For src/testing/compare.zig that is more than a repeat: a run in one
+    // format draws other repositories than a run in both.
     const formats_not_given: RefFormats = if (hardened) .reftable else if (optimize == .fast) .files else .both;
     const ref_formats = b.option(
         RefFormats,

@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const testgit = @import("git.zig");
+const fs = @import("../fs/fs.zig");
 const Oid = @import("../hash/hash.zig").Oid;
 const object = @import("../object/object.zig");
 const Repository = @import("../repo/repo.zig").Repository;
@@ -484,8 +485,9 @@ test "an index's .gitattributes that is too large on the disk, unmerged, missing
             },
             // `sub/.gitattributes` is the same blob.
             .missing, .damaged => {
-                git.dir.setFilePermissions(io, loose, .default_file, .{}) catch {};
-                try git.dir.deleteFile(io, loose);
+                // git leaves an object read-only, which Windows does not
+                // delete as it is.
+                try fs.deleteFile(io, git.dir, loose);
                 if (copy == .damaged) try git.writeFile(io, loose, "bad\n");
             },
         }

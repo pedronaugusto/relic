@@ -274,7 +274,11 @@ test "concurrent reflog appends preserve every complete line" {
                     .who = .{ .name = "Writer", .email = "writer@example.com", .when_secs = 1, .offset_minutes = 0 },
                     .message = "update",
                     .policy = .existing_only,
-                }) catch {
+                }) catch |err| {
+                    // Which call it was: what other threads do at the same
+                    // time is not seen again by running it alone.
+                    std.debug.print("an append failed: {t}\n", .{err});
+                    if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
                     ctx.failed.store(true, .release);
                     return;
                 };

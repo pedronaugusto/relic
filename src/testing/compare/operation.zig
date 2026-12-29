@@ -23,6 +23,7 @@ const three_way = @import("../../merge/three_way.zig");
 const reset = @import("../../worktree/reset.zig");
 const merging = @import("../../commit/merging.zig");
 const sequencer = @import("../../commit/sequencer.zig");
+const under_way = @import("../../commit/under_way.zig");
 const commit_mod = @import("../../commit/commit.zig");
 const stash = @import("../../commit/stash.zig");
 const rebase = @import("../../rebase/rebase.zig");
@@ -485,7 +486,7 @@ fn named(gpa: Allocator, io: Io, repo: *Repository, name: []const u8) !Oid {
 
 /// `git checkout topic`: the files and the index brought from `HEAD`'s tree
 /// to the other branch's, what is staged and changed beside them kept, and
-/// `HEAD` moved.
+/// `HEAD` moved; what a command in progress left goes.
 fn change(gpa: Allocator, io: Io, repo: *Repository, force: bool, grants: Grants) !void {
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
@@ -501,7 +502,13 @@ fn change(gpa: Allocator, io: Io, repo: *Repository, force: bool, grants: Grants
         }
         try locked.commit(io);
     }
-    try head_mod.attach(io, repo, "refs/heads/topic", head.oid, .{ .who = who, .message = "checkout: moving from main to topic", .hooks = null });
+    var hex: [hash.max_hex_len]u8 = undefined;
+    const from = head.shortName() orelse (head.oid orelse return error.UnbornBranch).hex(&hex);
+    var message: [128]u8 = undefined;
+    try head_mod.attach(io, repo, "refs/heads/topic", head.oid, .{ .who = who, .message = try std.mem.print(&message, "checkout: moving from {s} to topic", .{from}), .hooks = null });
+    // git's `remove_branch_state`: what a rebase or a pick before it left.
+    try under_way.endPick(io, repo, null);
+    try merging.removeMergeState(io, repo, who, null);
 }
 
 /// `git reset --<mode> <name>`.

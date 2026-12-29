@@ -66,6 +66,11 @@ const Comparison = struct {
     }
 };
 
+/// The ref format is drawn first, so a run in one format alone draws other
+/// repositories from the same seeds than a run in both. The hardened run
+/// (reftable) and ReleaseFast's (files) are kept so: each sees some the
+/// others do not. `-Dref-formats` draws a run's again anywhere.
+///
 /// `short` cases, or the long form's. A shrink's replays cost what a case
 /// does, so they are few.
 fn drawing(short: u32, seed: u64) shakedown.CheckOptions {
