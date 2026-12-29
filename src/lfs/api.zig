@@ -925,7 +925,15 @@ pub const Options = struct {
     /// neither used nor stored (`credential.Options.now`). Without it, none
     /// of that is done.
     now: ?std.Io.Timestamp = null,
+    /// How long the custom transfer agents of an operation have, together,
+    /// to end in once told to `terminate`. One still running then is
+    /// stopped; what it moved is already in its place.
+    agent_end_limit: Io.Duration = default_agent_end_limit,
 };
+
+/// How long a custom transfer agent has to end in unless
+/// `Options.agent_end_limit` says otherwise: as long as git-lfs waits.
+pub const default_agent_end_limit: Io.Duration = aegis.units.Duration(.second, i64).literal("30s").toIoDuration();
 
 /// An access mode git-lfs records for a URL.
 pub const Access = enum { none, basic };

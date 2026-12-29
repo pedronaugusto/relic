@@ -1020,9 +1020,9 @@ fn startAgents(state: *Run, adapter: custom.Adapter) Error!void {
     const arena = guard.value().*;
     const agents = try arena.alloc(*custom.Agent, count);
     var started: usize = 0;
-    errdefer for (agents[0..started]) |a| a.deinit(state.io());
+    errdefer endAgents(state.io(), agents[0..started]);
     while (started < count) : (started += 1) {
-        agents[started] = try custom.Agent.open(server.gpa, state.io(), programs, .{ .cwd = server.base_path, .adapter = adapter, .init = .{
+        agents[started] = try custom.Agent.open(server.gpa, state.io(), programs, .{ .cwd = server.base_path, .adapter = adapter, .end_limit = server.client.options.agent_end_limit, .init = .{
             .operation = state.operation,
             .remote = server.remote,
             .concurrent = adapter.concurrent,
@@ -1037,8 +1037,15 @@ fn startAgents(state: *Run, adapter: custom.Adapter) Error!void {
 }
 
 fn stopAgents(state: *Run) void {
-    for (state.agents) |a| a.deinit(state.io());
+    endAgents(state.io(), state.agents);
     state.agents = &.{};
+}
+
+/// End `agents`: every one is told before any is waited for, so they have
+/// one limit between them.
+fn endAgents(io: Io, agents: []const *custom.Agent) void {
+    for (agents) |a| a.terminate(io);
+    for (agents) |a| a.deinit(io);
 }
 
 /// One transfer through the worker's own process.

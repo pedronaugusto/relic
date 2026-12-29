@@ -34,9 +34,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.ConfigEdit` gains `replace`. Migration: none where you make one; add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
 - `relic_lfs.api.stripQuery` is gone. Migration: print `transport.url.forMessage(url)` with `{f}`, which leaves out the user part too.
+- `relic_lfs.custom.Agent` gains the field `end_limit`. Migration: none for one from `relic_lfs.custom.Agent.open`; set `end_limit` in one made by hand.
 
 ### Added
 
+- `relic_lfs.api.Options.agent_end_limit` is how long an operation's custom transfer agents have, together, to end in once told to `terminate`, 30 seconds unless set (`relic_lfs.api.default_agent_end_limit`), and `relic_lfs.custom.Agent.OpenOptions.end_limit` the same for one agent. `relic_lfs.custom.Agent.terminate` tells one without waiting for it.
+- `transport.connection.Process.endWithin` gives a conversation's program a limit to end in, and `process.program.Running.waitTimeout` waits for one no longer than it is told.
 - `diff.driver.Drivers.behind` and `diff.WhitespaceRule.behind` give a diff of the working tree or the index the `.gitattributes` the index has.
 - `commit.merging.Options.not_put_back`, and `submodule.MergeOptions.not_put_back` for a merge inside a submodule, lists the files a stopped merge could not put back, a `merge.three_way.NotPutBack`.
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
@@ -79,6 +82,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An LFS transfer ends within `relic_lfs.api.Options.agent_end_limit` of its last object whatever its custom transfer agents do: all are told `terminate` at once, and one still running when the time is up is stopped.
 - An LFS download that goes on from a `<oid>.part` keeps what it holds however the attempt ends: a cancel, a lost connection or a full disk leaves it for the next one, and only bytes found not to be the object's are thrown away. One that already holds the whole object has its name checked and asks the server for nothing.
 - A custom transfer agent of Git LFS may answer a download with the object's own path in the store: the object is checked and stays. Any other file it names is checked, then renamed into the store, as git-lfs renames it, and copied only from another file system or through a link.
 - A Git LFS endpoint that is a `file://` URL names the repository the transport opens for it: its escapes are decoded (`my%20repo.git`), and a host before the path is left out, `localhost` among them. `FILE://` is read as `file://`, as git-lfs reads it, and a plain path is opened as it is given, a `%` in it too.

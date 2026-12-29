@@ -191,8 +191,19 @@ pub const Agent = struct {
     answer: std.heap.ArenaAllocator,
     /// What each completion names.
     arena_state: std.heap.ArenaAllocator,
+    /// How long the process has to end in once it is told to.
+    end_limit: Io.Duration,
+    /// Whether it has been told.
+    told: bool = false,
 
-    pub const OpenOptions = struct { cwd: ?[]const u8 = null, adapter: Adapter, init: Init };
+    pub const OpenOptions = struct {
+        cwd: ?[]const u8 = null,
+        adapter: Adapter,
+        init: Init,
+        /// How long the process has to end in once it is told to; one still
+        /// running then is stopped.
+        end_limit: Io.Duration = lfsapi.default_agent_end_limit,
+    };
 
     /// Start `adapter` in `cwd` and tell it `init`.
     pub fn open(gpa: Allocator, io: Io, programs: program.Programs, options: OpenOptions) Self.Error!*Agent {
@@ -221,7 +232,7 @@ pub const Agent = struct {
             conn.deinit(io);
             return err;
         };
-        a.* = .{ .gpa = gpa, .conn = conn, .line = .init(gpa), .answer = .init(gpa), .arena_state = .init(gpa) };
+        a.* = .{ .gpa = gpa, .conn = conn, .line = .init(gpa), .answer = .init(gpa), .arena_state = .init(gpa), .end_limit = options.end_limit };
         errdefer {
             a.releaseResources(io);
             gpa.destroy(a);
@@ -271,12 +282,24 @@ pub const Agent = struct {
         }
     }
 
-    /// `terminate`, and the process waited for.
-    pub fn deinit(a: *Agent, io: Io) void {
+    /// Tell the process `terminate` and close its input. Its time to end
+    /// starts here, and `deinit` waits for what is left of it, so agents
+    /// told one after the other share the time. Nothing more can be asked
+    /// of it. Telling it again does nothing.
+    pub fn terminate(a: *Agent, io: Io) void {
+        if (a.told) return;
+        a.told = true;
         // terminate is a courtesy; resource release ends the agent whether
         // or not it heard it, and a cancel stays for the caller's next
         // cancelation point.
         a.send(io, "{\"event\":\"terminate\"}\n") catch |err| if (err == error.Canceled) io.recancel();
+        connection.Process.endWithin(a.conn, io, a.end_limit);
+    }
+
+    /// `terminate`, and the process waited for, up to its `end_limit`; one
+    /// still running then is stopped.
+    pub fn deinit(a: *Agent, io: Io) void {
+        a.terminate(io);
         a.releaseResources(io);
         const gpa = a.gpa;
         a.* = undefined;
@@ -284,6 +307,7 @@ pub const Agent = struct {
     }
 
     fn releaseResources(a: *Agent, io: Io) void {
+        connection.Process.endWithin(a.conn, io, a.end_limit);
         a.conn.deinit(io);
         a.line.deinit();
         a.answer.deinit();
@@ -305,6 +329,7 @@ pub const Agent = struct {
             error.ReadFailed => return a.conn.failure(),
         };
         if (r.bufferedLen() == 0) {
+            connection.Process.endWithin(a.conn, io, a.end_limit);
             const ended = connection.Process.diagnose(a.conn, io) catch return error.Canceled;
             const said = std.mem.trim(u8, ended.stderr, " \t\r\n");
             if (said.len != 0) a.conn.setMessage(said);

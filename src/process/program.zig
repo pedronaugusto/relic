@@ -252,6 +252,13 @@ pub const Running = struct {
         return term;
     }
 
+    /// As `wait`, for no longer than `timeout`: `null` once that has passed,
+    /// with the program still running and still the caller's to end.
+    pub fn waitTimeout(running: *Running, io: Io, timeout: Io.Timeout) Child.WaitTimeoutError!?Term {
+        running.child.closeStdin(io);
+        return running.child.waitTimeout(io, timeout);
+    }
+
     /// The caller's termination policy, or conduit's immediate kill and reap.
     pub fn kill(running: *Running, io: Io) void {
         if (running.terminated) return;

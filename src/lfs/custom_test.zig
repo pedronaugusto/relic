@@ -288,6 +288,53 @@ test "a file an agent names is the store's afterwards, one it wrote in the store
     }
 }
 
+test "agents that take their time to end are waited for, and stopped once the limit they share is up" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit();
+    var ours = try fx.repo("ours", "logs", &.{});
+    defer ours.close(io);
+    {
+        var outcome = try relicUpload(&fx, ours);
+        defer outcome.deinit();
+        try expect.equal(@as(usize, 0), outcome.failures());
+    }
+    try fx.git(ours, &.{ "config", "lfs.concurrenttransfers", "3" });
+    const objects = try fx.path("objects with space");
+    defer gpa.free(objects);
+    const Case = struct { logs: []const u8, linger_ms: u32, limit: Io.Duration, ended: usize };
+    for ([_]Case{
+        .{ .logs = "logs-soon", .linger_ms = 200, .limit = lfsapi.default_agent_end_limit, .ended = 3 },
+        .{ .logs = "logs-late", .linger_ms = 30_000, .limit = .fromMilliseconds(200), .ended = 0 },
+    }) |case| {
+        errdefer std.debug.print("agents that linger {d} ms\n", .{case.linger_ms});
+        try ours.deleteTree(io, ".git/lfs/objects");
+        try fx.tmp.dir.createDirPath(io, case.logs);
+        const logs = try fx.path(case.logs);
+        defer gpa.free(logs);
+        const args = try gpa.print("'{s}' '{s}' --linger={d}", .{ objects, logs, case.linger_ms });
+        defer gpa.free(args);
+        try fx.git(ours, &.{ "config", "lfs.customtransfer.agent.args", args });
+
+        var repo = try repo_mod.Repository.open(gpa, io, ours, .{});
+        defer repo.deinit(io);
+        const server = try lfsapi.Server.open(gpa, io, &repo, "origin", .{
+            .means = .{ .programs = .{ .environ = &fx.env }, .network = &testlfs.network },
+            .agent_end_limit = case.limit,
+        });
+        defer server.deinit(io);
+        var outcome = try lfstransfer.fetch(io, server, &repo, .{});
+        defer outcome.deinit();
+        try expect.equal(@as(usize, 0), outcome.failures());
+
+        try expect.equal(@as(usize, 3), try fx.processes(case.logs));
+        const sent = try fx.sent(case.logs, ours);
+        defer gpa.free(sent);
+        try expect.equal(case.ended, std.mem.count(u8, sent, "\"ended\""));
+    }
+}
+
 test "concurrent agents start as many as git-lfs starts, one when not concurrent, and one refusing init stops the transfer" {
     const gpa = testing.allocator;
     const io = testing.io;

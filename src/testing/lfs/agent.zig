@@ -4,10 +4,12 @@
 //! per process, so git-lfs and relic can be handed the same agent and what
 //! each said to it compared.
 //!
-//! `relic-lfs-agent <objects-dir> <log-dir> [refuse-init | --pieces=<n> | --into=<dir> | --linked]`:
+//! `relic-lfs-agent <objects-dir> <log-dir> [refuse-init | --pieces=<n> | --into=<dir> | --linked | --linger=<ms>]`:
 //! `--pieces` says a download's progress in that many lines, a byte each;
 //! `--into` writes a download where a store whose objects are in `<dir>` has
-//! it, and names that file; `--linked` names a link to what it wrote.
+//! it, and names that file; `--linked` names a link to what it wrote;
+//! `--linger` takes that long to end once told to
+//! `terminate`, and logs `{"event":"ended"}` when it does.
 
 const std = @import("std");
 const Io = std.Io;
@@ -28,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
     const pieces: u32 = if (args.len > 3 and std.mem.startsWith(u8, args[3], "--pieces=")) try std.fmt.parseInt(u32, args[3]["--pieces=".len..], 10) else 0;
     const into: ?[]const u8 = if (args.len > 3 and std.mem.startsWith(u8, args[3], "--into=")) args[3]["--into=".len..] else null;
     const linked = args.len > 3 and std.mem.eql(u8, args[3], "--linked");
+    const linger: ?i64 = if (args.len > 3 and std.mem.startsWith(u8, args[3], "--linger=")) try std.fmt.parseInt(i64, args[3]["--linger=".len..], 10) else null;
     const refuse_init = args.len > 3 and std.mem.eql(u8, args[3], "refuse-init");
 
     var raw: [12]u8 = undefined;
@@ -79,6 +82,11 @@ pub fn main(init: std.process.Init) !void {
                 try w.print("{{\"event\":\"complete\",\"oid\":\"{s}\",\"error\":{{\"code\":404,\"message\":\"no such object\"}}}}\n", .{msg.oid});
             }
         } else if (std.mem.eql(u8, msg.event, "terminate")) {
+            if (linger) |ms| {
+                try io.sleep(.fromMilliseconds(ms), .awake);
+                try log_writer.interface.writeAll("{\"event\":\"ended\"}\n");
+                try log_writer.interface.flush();
+            }
             return;
         } else return error.UnknownEvent;
         try w.flush();

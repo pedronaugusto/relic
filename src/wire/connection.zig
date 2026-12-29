@@ -332,6 +332,10 @@ pub const Process = struct {
     /// `diagnose` having been asked: `warning.Warning.ssh_said`, in the
     /// slot `sayTo` kept for it.
     said_to: ?Said = null,
+    /// When the program is to have ended, set by `endWithin`: whatever waits
+    /// for it afterwards stops one still running then. An ssh has all the
+    /// time it takes.
+    ends_by: Io.Timeout = .none,
 
     /// A warning's place kept in a sink: its index there, and room in the
     /// sink's arena for as much as a tail keeps, so that filling it as the
@@ -504,7 +508,7 @@ pub const Process = struct {
             } else {
                 // Closing has no one to tell how the program ended;
                 // `finish` is where that is asked.
-                _ = p.running.wait(io) catch |err| switch (err) {
+                _ = p.awaitEnd(io) catch |err| switch (err) {
                     error.Canceled => {
                         put_back = true;
                         p.running.kill(io);
@@ -526,6 +530,28 @@ pub const Process = struct {
         p.gpa.free(p.write_buffer);
         p.gpa.destroy(p);
         if (put_back) io.recancel();
+    }
+
+    /// Wait for the program's end: how it ended, or `null` for one stopped
+    /// because it had not by `ends_by`.
+    fn awaitEnd(p: *Process, io: Io) (conduit.Child.WaitError || conduit.Child.WaitTimeoutError)!?program.Term {
+        if (p.ends_by == .none) return try p.running.wait(io);
+        if (try p.running.waitTimeout(io, p.ends_by)) |term| return term;
+        p.running.kill(io);
+        return null;
+    }
+
+    /// Say that nothing more is asked of the program and that it has
+    /// `limit` from now to end in: its input is closed, and `finish`,
+    /// `diagnose` and `deinit` stop it if it still runs when that has
+    /// passed. This itself waits for nothing, so several programs may be
+    /// told together and share the time. The first limit given stands.
+    pub fn endWithin(c: *Connection, io: Io, limit: Io.Duration) void {
+        const p = of(c) orelse return;
+        if (p.exited or p.ends_by != .none) return;
+        p.ends_by = (Io.Timeout{ .duration = .{ .raw = limit, .clock = .awake } }).toDeadline(io);
+        // Bytes a write left unsent are still tried by whoever waits.
+        if (p.writer.interface.buffered().len == 0) p.running.child.closeStdin(io);
     }
 
     /// The program behind `c`, or `null` when `c` is another transport's
@@ -565,8 +591,9 @@ pub const Process = struct {
     }
 
     /// Close the program's input and output and wait for it: whether it
-    /// succeeded. One that is still writing stops at the closed pipe, as
-    /// after git's `finish_connect`. The connection stays open for `deinit`.
+    /// succeeded, which one stopped by `endWithin`'s limit did not. One that
+    /// is still writing stops at the closed pipe, as after git's
+    /// `finish_connect`. The connection stays open for `deinit`.
     pub fn finish(c: *Connection, io: Io) Self.Error!void {
         const p = of(c) orelse return;
         if (p.exited) return;
@@ -583,13 +610,13 @@ pub const Process = struct {
             var owned = stdout;
             owned.deinit(io);
         }
-        const term = p.running.wait(io) catch |err| switch (err) {
+        const term = (p.awaitEnd(io) catch |err| switch (err) {
             error.Canceled => {
                 p.wait_canceled = true;
                 return error.Canceled;
             },
             else => return error.TransportProgramFailed,
-        };
+        }) orelse return error.TransportProgramFailed;
         p.term = term;
         switch (term) {
             .exited => |code| if (code != 0) return error.TransportProgramFailed,
@@ -618,7 +645,7 @@ pub const Process = struct {
                 var owned = stdout;
                 owned.deinit(io);
             }
-            p.term = p.running.wait(io) catch |err| switch (err) {
+            p.term = p.awaitEnd(io) catch |err| switch (err) {
                 error.Canceled => {
                     p.wait_canceled = true;
                     return error.Canceled;
