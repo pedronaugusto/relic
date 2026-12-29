@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `worktree.attributes.Error`, `worktree.ignore.FileError` and `worktree.ignore.Error` gain `worktree.attributes.CopyError`, for a damaged copy in the index. Migration: add an `else` or the names to a switch over them.
   - So do the errors of what reads attributes: `worktree.attributes.Skipped.Reason` and `worktree.attributes.Skipped.reason`, `diff.WhitespaceRule.of`, `diff.driver.Drivers.of`, `diff.driver.Drivers.ofPath`, `diff.driver.Drivers.algorithm`, `diff.driver.Drivers.isBinary`, `diff.numstat`, `diff.NumstatError`, `diff.stat.files` and `diff.stat.Error`. Migration: the same.
 - `worktree.engine.Rules` gains `sparse`, which has no default: the sparse patterns `addAll` goes by. `Repository.loadWorktree` reads them. Migration: `.sparse = null` in rules built by hand, which leaves nothing out.
+- `repo.Repository.WorktreeState` has one more private field, `sparse_patterns`. Migration: none for a state from `Repository.loadWorktree`.
 - `worktree.ignore.Checker` is relic's own and is made with a `worktree.attributes.From`. Migration: as for `addDirectory`.
 - `worktree.list`, which is `worktree.engine.list`, takes a `worktree.Inputs`. Migration: `.{ .index = &index, .db = db }` for `&index`.
 - `transport.credential.Session.authorization` and `transport.credential.Session.hasInitial` may return `error.OutOfMemory`, where they said that there is no credential. Migration: `try` them.
