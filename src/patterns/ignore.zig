@@ -10,6 +10,7 @@
 //! `command_line`). Within a level the last matching line wins.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const disk_names = @import("../fs.zig").disk_names;
 const expect = @import("shakedown").expect;
 const sweep = @import("sweep");
@@ -17,6 +18,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const attributes = @import("attributes.zig");
 const Behind = attributes.Behind;
+const Oid = @import("../hash/hash.zig").Oid;
 
 /// A working tree's ignore rules: `sweep.ignore.Stack`.
 pub const Stack = sweep.ignore.Stack;
@@ -78,21 +80,50 @@ fn isFile(io: Io, dir: Io.Dir, path: []const u8) sweep.ignore.FileError!bool {
 /// the working tree's cannot be opened (`attributes.Behind`). Neither the
 /// directory nor the file is reached through a link, as git's
 /// `PATTERN_NOFOLLOW` reads it: a `base` that is not a directory of the tree
-/// adds nothing of its own. A walk holding the directory's handle gives it
-/// to `addOpened` instead.
+/// adds nothing of its own. A link above `base` is followed: a caller that
+/// has not come down to `base` by the directories above it asks a `Checker`.
+/// A walk holding the directory's handle gives it to `addOpened` instead.
 pub fn addDirectory(stack: *Stack, io: Io, from: attributes.From, base: []const u8) FileError!void {
-    if (base.len == 0) return addOpened(stack, io, from.wt.get(), base, from.behind);
-    var dir = disk_names.openDir(io, from.wt.get(), base, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.Canceled => |e| return e,
-        // Absent, not a directory, a link, or closed to us: no level, as a
-        // walk would not enter it.
-        else => {
-            _ = try addBehind(stack, io, null, base, from.behind);
-            return;
-        },
+    _ = try addFrom(stack, io, from, base);
+}
+
+/// `addDirectory`, and whether `base` is a directory of the working tree.
+fn addFrom(stack: *Stack, io: Io, from: attributes.From, base: []const u8) FileError!bool {
+    if (base.len == 0) {
+        try addOpened(stack, io, from.wt.get(), base, from.behind);
+        return true;
+    }
+    var dir = try openReal(io, from.wt.get(), base) orelse {
+        _ = try addBehind(stack, io, null, base, from.behind);
+        return false;
     };
     defer dir.close(io);
     try addOpened(stack, io, dir, base, from.behind);
+    return true;
+}
+
+/// The directory `base` of `wt`; `null` for one a walk would not enter:
+/// absent, no directory, a link, or closed to us.
+fn openReal(io: Io, wt: Io.Dir, base: []const u8) Io.Cancelable!?Io.Dir {
+    var dir = disk_names.openDir(io, wt, base, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return null,
+    };
+    // Windows opens the link itself.
+    if (builtin.target.os.tag == .windows) {
+        const kind: Io.File.Kind = if (dir.stat(io)) |found| found.kind else |err| switch (err) {
+            error.Canceled => |e| {
+                dir.close(io);
+                return e;
+            },
+            else => .unknown,
+        };
+        if (kind != .directory) {
+            dir.close(io);
+            return null;
+        }
+    }
+    return dir;
 }
 
 /// `addDirectory` for a caller that has the directory open: `dir` is `base`.
@@ -135,7 +166,10 @@ fn skip(stack: *Stack, path: []const u8, reason: sweep.ignore.FileError) Allocat
 }
 
 /// Paths asked one at a time outside a walk, which reads the `.gitignore` of
-/// each directory above one as it is asked about, once.
+/// each directory above one as it is asked about, once. One below something
+/// that is no directory of the working tree yet, or is a link, is asked of
+/// what the index has there (`attributes.Behind`), and the working tree is
+/// asked again the next time.
 pub const Checker = struct {
     pub const Error = FileError;
 
@@ -147,6 +181,11 @@ pub const Checker = struct {
     from: attributes.From,
     /// Private: the directories read, `""` the root. Keys owned.
     read: std.StringHashMapUnmanaged(void) = .empty,
+    /// Private: where the stack stood before what the last question took
+    /// from the index below no directory of the working tree. That is let go
+    /// before the next: a level ranks by when it was added, and those of the
+    /// directories above are still to come.
+    passing: ?struct { levels: Mark, skips: usize } = null,
 
     /// A checker over `stack`, which it now owns.
     pub fn init(stack: Stack, from: attributes.From) Checker {
@@ -173,27 +212,57 @@ pub const Checker = struct {
 
     /// Whether `path` is excluded, its parents considered
     /// (`Stack.matchPath`). `path` is `/`-separated and relative to the
-    /// working tree.
+    /// working tree. The line that decided is borrowed until the next call.
     pub fn match(c: *Checker, io: Io, path: []const u8, kind: Kind) FileError!Match {
-        const gpa = c.stack.gpa;
+        c.dropPassing();
+        try c.readAbove(io, path);
+        return c.stack.matchPath(path, kind);
+    }
+
+    fn dropPassing(c: *Checker) void {
+        const before = c.passing orelse return;
+        c.passing = null;
+        c.stack.popTo(before.levels);
+        while (c.stack.skips.items.len > before.skips) c.stack.gpa.free(c.stack.skips.pop().?.source);
+    }
+
+    /// Read what the directories above `path` have and is not read yet.
+    fn readAbove(c: *Checker, io: Io, path: []const u8) FileError!void {
         var end: usize = 0;
         while (true) {
             const dir = path[0..end];
             if (!c.read.contains(dir)) {
                 // git reads nothing inside an excluded directory: all below
                 // it is excluded by it.
-                if (dir.len != 0 and c.stack.matchPath(dir, .dir).excluded) break;
-                try c.read.ensureUnusedCapacity(gpa, 1);
-                const key = try gpa.dupe(u8, dir);
-                errdefer gpa.free(key);
-                try addDirectory(&c.stack, io, c.from, dir);
-                c.read.putAssumeCapacity(key, {});
+                if (dir.len != 0 and c.stack.matchPath(dir, .dir).excluded) return;
+                try c.readDirectory(io, dir);
             }
-            end = std.mem.findScalarPos(u8, path, if (end == 0) 0 else end + 1, '/') orelse break;
+            end = std.mem.findScalarPos(u8, path, if (end == 0) 0 else end + 1, '/') orelse return;
             // A path that starts with `/` is below no directory of the tree.
-            if (end == 0) break;
+            if (end == 0) return;
         }
-        return c.stack.matchPath(path, kind);
+    }
+
+    /// Read `dir`, everything above it read: kept where it is a directory of
+    /// the working tree, and else for this question alone, as is all below
+    /// it, which the working tree is not asked for.
+    fn readDirectory(c: *Checker, io: Io, dir: []const u8) FileError!void {
+        if (c.passing != null) {
+            _ = try addBehind(&c.stack, io, null, dir, c.from.behind);
+            return;
+        }
+        const gpa = c.stack.gpa;
+        try c.read.ensureUnusedCapacity(gpa, 1);
+        const key = try gpa.dupe(u8, dir);
+        errdefer gpa.free(key);
+        const levels = c.stack.mark();
+        const skips = c.stack.skips.items.len;
+        if (try addFrom(&c.stack, io, c.from, dir)) {
+            c.read.putAssumeCapacity(key, {});
+        } else {
+            gpa.free(key);
+            c.passing = .{ .levels = levels, .skips = skips };
+        }
     }
 };
 
@@ -319,4 +388,63 @@ test "an in-tree .gitignore that is a link is not read, as git does not follow o
     defer rules.deinit();
     try addDirectory(&rules, io, .{ .wt = .of(repo.dir), .behind = null }, "");
     try std.testing.expect(!rules.match("a.log", .file).excluded);
+}
+
+test "a checker reads a directory that was not there when it is, and what the index has of it once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `gen` and `gen/sub` have a skip-worktree `.gitignore` in the index.
+    const Index = struct {
+        const vtable: Behind.VTable = .{ .find = find, .read = read };
+
+        fn find(_: *const anyopaque, _: *anyopaque, _: Io, path: []const u8) attributes.Error!?Behind.Copy {
+            const number: u8 = if (std.mem.eql(u8, path, "gen/.gitignore")) 1 else if (std.mem.eql(u8, path, "gen/sub/.gitignore")) 2 else return null;
+            var oid = Oid.zero(.sha1);
+            oid.bytes[0] = number;
+            return .{ .oid = oid, .skip_worktree = true };
+        }
+
+        fn read(_: *anyopaque, a: Allocator, _: Io, copy: Behind.Copy) attributes.Error!?[]u8 {
+            return try a.dupe(u8, if (copy.oid.bytes[0] == 1) "*.tmp\n" else "!keep.log\n");
+        }
+    };
+    var nothing: u8 = 0;
+    for ([_]?Behind{ null, .{ .index = &nothing, .objects = &nothing, .vtable = &Index.vtable } }) |behind| {
+        try tmp.dir.deleteTree(io, "gen");
+        var checker: Checker = .init(init(gpa, .{}), .{ .wt = .of(tmp.dir), .behind = behind });
+        defer checker.deinit();
+        try std.testing.expect(!(try checker.match(io, "gen/a.log", .file)).excluded);
+        const mark = checker.stack.mark();
+        for (0..2) |_| {
+            const found = try checker.match(io, "gen/a.tmp", .file);
+            try expect.equal(behind != null, found.excluded);
+            try expect.equal(mark, checker.stack.mark());
+        }
+
+        try tmp.dir.createDirPath(io, "gen/sub");
+        try tmp.dir.writeFile(io, .{ .sub_path = "gen/.gitignore", .data = "*.log\n" });
+        try std.testing.expect((try checker.match(io, "gen/a.log", .file)).excluded);
+        try std.testing.expect(!(try checker.match(io, "gen/a.tmp", .file)).excluded);
+        // The deeper directory's still ranks above the one just read.
+        try expect.equal(behind == null, (try checker.match(io, "gen/sub/keep.log", .file)).excluded);
+    }
+}
+
+test "a checker reads no .gitignore below a link in the middle of a path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "elsewhere/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/sub/.gitignore", .data = "x\n" });
+    tmp.dir.symLink(io, "elsewhere", "link", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    var checker: Checker = .init(init(gpa, .{}), .{ .wt = .of(tmp.dir), .behind = null });
+    defer checker.deinit();
+    try std.testing.expect(!(try checker.match(io, "link/sub/x", .file)).excluded);
+    try std.testing.expect((try checker.match(io, "elsewhere/sub/x", .file)).excluded);
 }
