@@ -4,8 +4,10 @@
 //! per process, so git-lfs and relic can be handed the same agent and what
 //! each said to it compared.
 //!
-//! `relic-lfs-agent <objects-dir> <log-dir> [refuse-init | --pieces=<n>]`:
-//! `--pieces` says a download's progress in that many lines, a byte each.
+//! `relic-lfs-agent <objects-dir> <log-dir> [refuse-init | --pieces=<n> | --into=<dir> | --linked]`:
+//! `--pieces` says a download's progress in that many lines, a byte each;
+//! `--into` writes a download where a store whose objects are in `<dir>` has
+//! it, and names that file; `--linked` names a link to what it wrote.
 
 const std = @import("std");
 const Io = std.Io;
@@ -24,6 +26,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 3) return error.MissingArguments;
     const objects = args[1];
     const pieces: u32 = if (args.len > 3 and std.mem.startsWith(u8, args[3], "--pieces=")) try std.fmt.parseInt(u32, args[3]["--pieces=".len..], 10) else 0;
+    const into: ?[]const u8 = if (args.len > 3 and std.mem.startsWith(u8, args[3], "--into=")) args[3]["--into=".len..] else null;
+    const linked = args.len > 3 and std.mem.eql(u8, args[3], "--linked");
     const refuse_init = args.len > 3 and std.mem.eql(u8, args[3], "refuse-init");
 
     var raw: [12]u8 = undefined;
@@ -58,13 +62,18 @@ pub fn main(init: std.process.Init) !void {
             try w.print("{{\"event\":\"complete\",\"oid\":\"{s}\"}}\n", .{msg.oid});
         } else if (std.mem.eql(u8, msg.event, "download")) {
             const from = try arena.print("{s}/{s}", .{ objects, msg.oid });
-            const tmp = try arena.print("{s}/tmp-{s}-{x}", .{ objects, msg.oid, &raw });
-            if (Io.Dir.cwd().copyFile(from, Io.Dir.cwd(), tmp, io, .{})) |_| {
+            const tmp = if (into) |dir|
+                try arena.print("{s}/{s}/{s}/{s}", .{ dir, msg.oid[0..2], msg.oid[2..4], msg.oid })
+            else
+                try arena.print("{s}/{s}-{s}-{x}", .{ objects, if (linked) "held" else "tmp", msg.oid, &raw });
+            if (Io.Dir.cwd().copyFile(from, Io.Dir.cwd(), tmp, io, .{ .make_path = into != null })) |_| {
                 for (0..pieces) |i| try w.print("{{\"event\":\"progress\",\"oid\":\"{s}\",\"bytesSoFar\":{d},\"bytesSinceLast\":1}}\n", .{ msg.oid, i + 1 });
                 if (pieces == 0)
                     try w.print("{{\"event\":\"progress\",\"oid\":\"{s}\",\"bytesSoFar\":{d},\"bytesSinceLast\":{d}}}\n", .{ msg.oid, msg.size, msg.size });
+                const named = if (linked) try arena.print("{s}/tmp-{s}-{x}", .{ objects, msg.oid, &raw }) else tmp;
+                if (linked) try Io.Dir.cwd().symLink(io, tmp, named, .{});
                 try w.print("{{\"event\":\"complete\",\"oid\":\"{s}\",\"path\":", .{msg.oid});
-                try std.json.Stringify.value(tmp, .{}, w);
+                try std.json.Stringify.value(named, .{}, w);
                 try w.writeAll("}\n");
             } else |_| {
                 try w.print("{{\"event\":\"complete\",\"oid\":\"{s}\",\"error\":{{\"code\":404,\"message\":\"no such object\"}}}}\n", .{msg.oid});

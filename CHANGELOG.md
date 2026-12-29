@@ -79,6 +79,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A custom transfer agent of Git LFS may answer a download with the object's own path in the store: the object is checked and stays. Any other file it names is checked, then renamed into the store, as git-lfs renames it, and copied only from another file system or through a link.
 - A Git LFS endpoint that is a `file://` URL names the repository the transport opens for it: its escapes are decoded (`my%20repo.git`), and a host before the path is left out, `localhost` among them. `FILE://` is read as `file://`, as git-lfs reads it, and a plain path is opened as it is given, a `%` in it too.
 - Under `core.ignoreCase` a `.git` in any case is the repository's own to `worktree.engine.status`, `worktree.engine.list`, `worktree.engine.addAll` and a checkout, as it is to `clean.clean` and to git.
 - `worktree.engine.status`, `worktree.engine.list` and `worktree.engine.differsFromIndex` never open a FIFO, a socket or a device: in a tracked file's place it is a change, and one the index has nothing for is not listed, as in git.

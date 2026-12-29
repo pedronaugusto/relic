@@ -449,11 +449,11 @@ pub const Store = struct {
     /// Errors from `place`.
     pub const PlaceError = OpenError || Io.Dir.CreateDirPathError || Io.Dir.RenameError;
 
-    /// Rename the file at `path`, a path from `base` whose bytes the caller
-    /// has found to be the object `pointer` names, to the object's own, with
-    /// the permissions the store gives its objects. Whether it was renamed:
-    /// an object already there at the right size is kept, and the file is
-    /// still the caller's.
+    /// Rename the file at `path`, absolute or from `base`, whose bytes the
+    /// caller has found to be the object `pointer` names, to the object's
+    /// own, with the permissions the store gives its objects. Whether it was
+    /// renamed: an object already there at the right size is kept, and the
+    /// file is still the caller's.
     pub fn place(store: *const Store, io: Io, path: []const u8, pointer: *const Pointer) PlaceError!bool {
         if (try store.contains(io, pointer)) return false;
         var object_buf: [max_path]u8 = undefined;

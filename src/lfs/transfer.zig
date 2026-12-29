@@ -1088,28 +1088,64 @@ fn attemptCustom(moved: *Moved, worker: usize, r: *Result, action: ?Action, veri
                 const v = verify orelse return .ok;
                 return verifyUpload(state, r, v, authenticated);
             }
-            // The agent's file, checked against the object's name on its
-            // way into the store, then given up as git-lfs gives it up.
             const named = path orelse return .{ .fail = "the custom transfer named no file" };
             const full = if (std.Io.Dir.path.isAbsolute(named)) named else try std.Io.Dir.path.join(scratch, &.{ server.base_path, named });
-            const file = core.fs.disk_names.openFile(io, .cwd(), full, .{}) catch |err|
-                return if (err == error.Canceled) error.Canceled else .{ .fail = "the custom transfer's file cannot be read" };
-            defer {
-                file.close(io);
-                // The custom transfer's file was read; removing it is best effort, as git-lfs leaves it otherwise.
-                fs.removeLeftover(io, Io.Dir.cwd(), full);
-            }
-            var buf: [64 * 1024]u8 = undefined;
-            var fr = lfs_input.stream(io, file, &buf);
-            const pointer: lfs.Pointer = .{ .oid = r.oid, .size = r.size };
-            _ = store.install(io, &fr.interface, &pointer) catch |err| switch (err) {
-                error.LfsObjectMismatch => return .{ .fail = "the custom transfer's file is not the object" },
-                error.ReadFailed => return fr.err.?,
-                else => |e| return e,
-            };
-            return .ok;
+            return takeNamed(io, store, full, &.{ .oid = r.oid, .size = r.size });
         },
     }
+}
+
+/// The file at the absolute path `full`, which a custom transfer names as
+/// the object `pointer` and gives up, taken into the store once its bytes
+/// are found to be the object. An agent may have written it where the store
+/// has it: that file stays. Any other is renamed into place, as git-lfs
+/// renames it, or copied where it cannot be, from another file system or
+/// through a link, and is gone afterwards.
+fn takeNamed(io: Io, store: *const lfs.Store, full: []const u8, pointer: *const lfs.Pointer) Error!Attempt {
+    const cwd: Io.Dir = .cwd();
+    const found: lfs.Pointer = hashed: {
+        const file = core.fs.disk_names.openFile(io, cwd, full, .{}) catch |err|
+            return if (err == error.Canceled) error.Canceled else .{ .fail = "the custom transfer's file cannot be read" };
+        defer file.close(io);
+        var buf: [64 * 1024]u8 = undefined;
+        var fr = lfs_input.stream(io, file, &buf);
+        break :hashed lfs.hashOnly(&fr.interface) catch |err| switch (err) {
+            error.ReadFailed => return fr.err.?,
+        };
+    };
+    if (!std.mem.eql(u8, &found.oid, &pointer.oid) or found.size != pointer.size) {
+        fs.removeLeftover(io, cwd, full);
+        return .{ .fail = "the custom transfer's file is not the object" };
+    }
+    var object_buf: [lfs.Store.max_path]u8 = undefined;
+    const object_path = try store.objectPath(&object_buf, &pointer.oid);
+    if (try fs.sameFile(io, cwd, full, store.base.get(), object_path)) {
+        try fs.adjustShared(io, store.base.get(), object_path, store.shared);
+        return .ok;
+    }
+    if (try renamedInto(io, store, full, pointer)) return .ok;
+    defer fs.removeLeftover(io, cwd, full);
+    if (try store.contains(io, pointer)) return .ok;
+    const file = core.fs.disk_names.openFile(io, cwd, full, .{}) catch |err|
+        return if (err == error.Canceled) error.Canceled else .{ .fail = "the custom transfer's file cannot be read" };
+    defer file.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var fr = lfs_input.stream(io, file, &buf);
+    _ = store.install(io, &fr.interface, pointer) catch |err| switch (err) {
+        error.LfsObjectMismatch => return .{ .fail = "the custom transfer's file is not the object" },
+        error.ReadFailed => return fr.err.?,
+        else => |e| return e,
+    };
+    return .ok;
+}
+
+/// Whether the file at `full` was renamed to the object's own name. One
+/// that is a link is not: what it leads to may be anyone's.
+fn renamedInto(io: Io, store: *const lfs.Store, full: []const u8, pointer: *const lfs.Pointer) Io.Cancelable!bool {
+    const found = fs.statAt(io, .cwd(), full) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    if (found == null or found.?.kind != .file) return false;
+    // A rename that failed says only that the file is to be copied.
+    return store.place(io, full, pointer) catch |err| return if (err == error.Canceled) error.Canceled else false;
 }
 
 /// Run the jobs `concurrency` at a time. Workers run on the caller's `Io`;

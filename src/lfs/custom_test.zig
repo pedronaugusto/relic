@@ -238,6 +238,56 @@ test "a standalone agent is sent what git-lfs sends it, an upload and a download
     try testing.expect(try store.store.contains(io, &pointer));
 }
 
+test "a file an agent names is the store's afterwards, one it wrote in the store itself included" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit();
+    var ours = try fx.repo("ours", "logs", &.{});
+    defer ours.close(io);
+    {
+        var outcome = try relicUpload(&fx, ours);
+        defer outcome.deinit();
+        try expect.equal(@as(usize, 0), outcome.failures());
+    }
+    const objects = try fx.path("objects with space");
+    defer gpa.free(objects);
+    const logs = try fx.path("logs");
+    defer gpa.free(logs);
+    const held = try fx.path("ours/.git/lfs/objects");
+    defer gpa.free(held);
+    for ([_]enum { beside, linked, in_store }{ .beside, .linked, .in_store }) |written| {
+        if (written == .linked and builtin.target.os.tag == .windows) continue;
+        errdefer std.debug.print("written {t}\n", .{written});
+        try ours.deleteTree(io, ".git/lfs/objects");
+        const args = switch (written) {
+            .beside => try gpa.print("'{s}' '{s}'", .{ objects, logs }),
+            .linked => try gpa.print("'{s}' '{s}' --linked", .{ objects, logs }),
+            .in_store => try gpa.print("'{s}' '{s}' '--into={s}'", .{ objects, logs, held }),
+        };
+        defer gpa.free(args);
+        try fx.git(ours, &.{ "config", "lfs.customtransfer.agent.args", args });
+        var outcome = try relicFetch(&fx, ours);
+        defer outcome.deinit();
+        try expect.equal(@as(usize, 0), outcome.failures());
+        for ([_][]const u8{ repeat("the first object\n", 64), "the second object\n" }) |content| {
+            const oid = testlfs.sha256Hex(content);
+            var name_buf: [128]u8 = undefined;
+            const name = try std.mem.print(&name_buf, ".git/lfs/objects/{s}/{s}/{s}", .{ oid[0..2], oid[2..4], &oid });
+            const have = try ours.readFileAlloc(io, name, gpa, .unlimited);
+            defer gpa.free(have);
+            try testing.expectEqualStrings(content, have);
+            // The object itself, and no link to what is the agent's.
+            try expect.equal(Io.File.Kind.file, (try ours.statFile(io, name, .{ .follow_symlinks = false })).kind);
+        }
+        // What the agent wrote for relic to take is gone from beside its own.
+        var dir = try fx.tmp.dir.openDir(io, "objects with space", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| try testing.expect(!std.mem.startsWith(u8, entry.name, "tmp-"));
+    }
+}
+
 test "concurrent agents start as many as git-lfs starts, one when not concurrent, and one refusing init stops the transfer" {
     const gpa = testing.allocator;
     const io = testing.io;
