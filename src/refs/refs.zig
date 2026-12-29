@@ -1320,7 +1320,9 @@ pub const Store = struct {
     /// old ref and log deleted, the new ref with the old log's entries and
     /// two of its own, its deletion under the old name and its creation.
     /// Both names are ones every worktree shares. `HEAD` is not moved: that
-    /// is the caller's, as it is git's `branch -m`.
+    /// is the caller's, as it is git's `branch -m`. A ref already at `new`
+    /// is there until the moved one takes its place, where git deletes it
+    /// first.
     ///
     /// The `reference-transaction` hook is told what git tells it: in the
     /// files format of `old`'s deletion, then of the deletion of a ref
@@ -1455,22 +1457,17 @@ pub const Store = struct {
     const MovingLog = struct { has_log: bool, placed: *bool };
 
     /// The steps of `moveLoose` past the log set aside: the old ref gone
-    /// for a rename, any ref at the new name gone, the log in its new
-    /// place, and the new ref written with its line.
+    /// for a rename, the log in its new place, and the new ref written, over
+    /// any ref there, with its line.
     fn placeLoose(store: *Store, gpa: Allocator, io: Io, p: Moving, moving_log: MovingLog, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
         const logs = store.commonDir();
         if (p.how == .rename) {
-            {
-                var tx = store.begin(gpa, runner);
-                defer tx.deinit(io);
-                try tx.change(p.old, null, .{ .matches = p.oid }, .{ .no_deref = true });
-                try tx.commit(io, log);
-            }
-            // git deletes a ref at the new name only where it reads one, so
-            // the hook is told of no deletion where there is none.
-            const replaced = runner != null and try store.readOid(gpa, io, p.new) != null;
-            try store.deleteRefs(gpa, io, &.{p.new}, .{ .hooks = if (replaced) runner else null });
+            var tx = store.begin(gpa, runner);
+            defer tx.deinit(io);
+            try tx.change(p.old, null, .{ .matches = p.oid }, .{ .no_deref = true });
+            try tx.commit(io, log);
         }
+        const there = try store.readOid(gpa, io, p.new) != null;
         if (moving_log.has_log) {
             const new_log = try gpa.print("logs/{s}", .{p.new});
             defer gpa.free(new_log);
@@ -1488,21 +1485,25 @@ pub const Store = struct {
         // value, so its line goes from the object to itself, and `HEAD`'s
         // too when `HEAD` names a new ref that was there already (a copy
         // onto a branch), which it reads before the ref is written.
-        const head_too = head: {
+        const head_too = p.how == .copy and there and head: {
             const head_ref = (try store.read(gpa, io, "HEAD")) orelse break :head false;
             const target = switch (head_ref) {
                 .direct => break :head false,
                 .symbolic => |target| target,
             };
             defer gpa.free(target);
-            break :head std.mem.eql(u8, target, p.new) and try store.readOid(gpa, io, p.new) != null;
+            break :head std.mem.eql(u8, target, p.new);
         };
         {
-            // git writes the new ref through its lock alone, outside any
-            // transaction, so no hook hears of it.
-            var tx = store.begin(gpa, null);
+            // git's rename deletes a ref at the new name, which its hook is
+            // told where it reads one, and writes the new ref through its
+            // lock alone, of which no hook hears. Here the one stands until
+            // the other is in its place.
+            const replaces = p.how == .rename and there;
+            var tx = store.begin(gpa, if (replaces) runner else null);
             defer tx.deinit(io);
             try tx.change(p.new, .{ .direct = p.oid }, .any, .{ .no_deref = true });
+            tx.edits.items[0].replaces = replaces;
             try tx.commit(io, null);
         }
         try store.appendLog(gpa, io, .{ .name = p.new, .old = p.oid, .new = p.oid }, log);
@@ -2372,10 +2373,12 @@ pub const Transaction = struct {
             }
         }
         edit.old = current_oid;
-        edit.unchanged = value_mod.isUnchanged(current, edit.new);
+        // One that replaces a packed ref takes its value away, the same or
+        // not.
+        edit.unchanged = !edit.replaces and value_mod.isUnchanged(current, edit.new);
         if (!try value_mod.checkExpected(tx, i, current != null, current_oid)) return;
         if (edit.new != null and current == null) try to_check.append(tx.gpa, i);
-        if (edit.new == null) {
+        if (edit.unpacks()) {
             edit.in_packed_step = true;
             tx.packed_announced = tx.hooks != null;
         }
@@ -2427,7 +2430,7 @@ pub const Transaction = struct {
         tx.packed_lock = try tx.store.lockPacked(io, tx.packed_lock_buffer, tx.waits);
         tx.packed_listing = try tx.store.readPacked(tx.gpa, io);
         for (tx.edits.items) |*edit| {
-            if (edit.via != null or edit.new != null or edit.rejected) continue;
+            if (!edit.unpacks()) continue;
             edit.was_packed = tx.packed_listing.?.find(edit.name) != null;
             tx.packed_rewrite = tx.packed_rewrite or edit.was_packed;
         }
@@ -2496,7 +2499,7 @@ pub const Transaction = struct {
 
     fn hasDeletions(tx: *const Transaction) bool {
         for (tx.edits.items) |e| {
-            if (e.via == null and e.new == null and !e.rejected) return true;
+            if (e.unpacks()) return true;
         }
         return false;
     }
@@ -2636,7 +2639,7 @@ pub const Transaction = struct {
                     .matches => |oid| if (edit.untold_old) null else .{ .oid = oid },
                     else => null,
                 },
-                .new = if (edit.new) |new| switch (new) {
+                .new = if (edit.replaces) null else if (edit.new) |new| switch (new) {
                     .direct => |oid| .{ .oid = oid },
                     .symbolic => |target| .{ .symbolic = target },
                 } else null,
@@ -2843,7 +2846,7 @@ pub const Transaction = struct {
         var deleted: std.ArrayList([]const u8) = .empty;
         defer deleted.deinit(tx.gpa);
         for (tx.edits.items) |e| {
-            if (e.via == null and e.new == null and !e.rejected) try deleted.append(tx.gpa, e.name);
+            if (e.unpacks()) try deleted.append(tx.gpa, e.name);
         }
         order.bytes([]const u8, deleted.items);
         var kept: std.ArrayList(Store.PackedEntry) = .empty;

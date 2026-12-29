@@ -757,6 +757,58 @@ test "a cancel at any step of a rename that fails leaves the old ref and its log
     try io_mod.everyCancel(gpa, io, &move);
 }
 
+test "a branch a rename replaces is there at every step, loose or packed, until the renamed one is in its place" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |is_packed| {
+        var r = try twoCommits(gpa, io, .files);
+        defer r.deinit();
+        try r.exec(io, &.{ "branch", "taken", "main" });
+        if (is_packed) try r.exec(io, &.{ "pack-refs", "--all" });
+        const packed_refs = if (is_packed) try r.readFile(io, ".git/packed-refs") else null;
+        defer if (packed_refs) |bytes| gpa.free(bytes);
+        const Move = struct {
+            r: *testgit.Repo,
+            side: Oid,
+            main: Oid,
+            packed_refs: ?[]const u8,
+            repo: Repository = undefined,
+
+            fn put(m: *@This(), name: []const u8, oid: Oid) !void {
+                var hex: [hash.max_hex_len]u8 = undefined;
+                const path = try std.testing.allocator.print(".git/refs/heads/{s}", .{name});
+                defer std.testing.allocator.free(path);
+                try m.r.writeFile(std.testing.io, path, oid.hex(&hex));
+            }
+            pub fn setUp(m: *@This(), _: *shakedown.FaultIo) !void {
+                try m.put("side", m.side);
+                if (m.packed_refs) |bytes| {
+                    m.r.dir.deleteFile(std.testing.io, ".git/refs/heads/taken") catch |err| if (err != error.FileNotFound) return err;
+                    try m.r.writeFile(std.testing.io, ".git/packed-refs", bytes);
+                } else try m.put("taken", m.main);
+                m.repo = try Repository.open(std.testing.allocator, std.testing.io, m.r.dir, .{});
+            }
+            pub fn run(m: *@This(), task_io: Io) !void {
+                try m.repo.refStore().renameRef(std.testing.allocator, task_io, .{ .old = "refs/heads/side", .new = "refs/heads/taken" }, .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null });
+            }
+            pub fn check(m: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+                try io_mod.cancelKept(task_io, result, injected);
+                const taken = (try m.repo.refStore().readOid(std.testing.allocator, std.testing.io, "refs/heads/taken")) orelse return error.TestExpectedEqual;
+                try std.testing.expect(taken.eql(m.side) or taken.eql(m.main));
+                if (result) |_| {
+                    try std.testing.expect(taken.eql(m.side));
+                    try std.testing.expect(try m.repo.refStore().readOid(std.testing.allocator, std.testing.io, "refs/heads/side") == null);
+                } else |_| {}
+            }
+            pub fn tearDown(m: *@This()) void {
+                m.repo.deinit(std.testing.io);
+            }
+        };
+        var move: Move = .{ .r = &r, .side = try oidOf(gpa, io, &r, "refs/heads/side"), .main = try oidOf(gpa, io, &r, "refs/heads/main"), .packed_refs = packed_refs };
+        try io_mod.everyCancel(gpa, io, &move);
+    }
+}
+
 test "a canceled rename's undo waits no longer than git's default for a held lock, and the next rename goes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

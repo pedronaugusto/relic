@@ -296,6 +296,11 @@ pub const Edit = struct {
     /// log gains the line, and its own value is left alone. The line's
     /// values are those of the edit at `via`.
     via: ?usize = null,
+    /// The new value goes over a ref that git deletes first, as its rename
+    /// does with a ref at the new name: the hook is told of the deletion,
+    /// and a value in `packed-refs` goes once the new one is in place. The
+    /// ref is there throughout.
+    replaces: bool = false,
     /// Set by `prepare` with `via` on a `HEAD` that is there only because it
     /// names the branch at `via`: one that names another by the time its
     /// lock is held is left out, where a symbolic ref the caller's edit went
@@ -316,6 +321,12 @@ pub const Edit = struct {
     /// this edit, or its ref no longer `follows` the one at `via`: it is
     /// left out of the commit, and so is every ref logged through it.
     rejected: bool = false,
+
+    /// Whether `packed-refs` is to have no value of this ref once the
+    /// transaction is made, which is git's step of a deletion.
+    pub fn unpacks(edit: Edit) bool {
+        return edit.via == null and !edit.rejected and (edit.new == null or edit.replaces);
+    }
 };
 
 /// Why a transaction that allows failure refused one edit: git's

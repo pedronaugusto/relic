@@ -39,6 +39,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.Transaction.Edit` gains `follows`. Migration: none where the transaction makes the edits; every field added has a default.
 - `refs.reftable.stack.Stack` gains `seen` and `list_file`, and `refs.reftable.stack.Cache.Held.main_seen` and `refs.reftable.stack.Cache.Held.worktree_seen` are gone: each stack keeps what it read of its list. Migration: none for a stack from `Stack.load`; read `seen` of the stacks in `Held.stacks`.
 - `refs.TransactionError.PublishedNotDurable` is what `refs.Transaction.commit` returns when a reftable's directory cannot be synced once its list is in place: every ref has moved, and the hook has heard `committed`. Migration: go on as after a commit, and say that the refs may not outlast a power cut; nothing is to be undone or tried again.
+- `refs.Transaction.Edit` gains the field `replaces`. Migration: none, a transaction fills it in.
 - `relic_lfs.custom.Agent` gains the field `end_limit`. Migration: none for one from `relic_lfs.custom.Agent.open`; set `end_limit` in one made by hand.
 
 ### Added
@@ -154,6 +155,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A repository that keeps a reftable's stack holds open the `tables.list` it read, as git does, so that a list written since is never taken for it. On Windows, where a file held open can keep others from replacing it, none is held.
 - A transaction in a reftable moves every ref of a stack or none, and its result says which: once the list that names its table is in place, a cancel is kept for the task's next cancelation point, a compaction that fails is left to the next one, and `reference-transaction` hears `committed`.
 - A symbolic ref that names a broken ref, or one that comes back to itself, is given another target or an object, or is deleted, in both ref formats, as git does it. So `commit.head.attach` and `commit.head.detach` take `HEAD` off a broken branch, `rev_walk.bisect` does, and `commit.branch.delete` judges the others there by their upstreams.
+- `refs.Store.renameRef`, and `commit.branch.rename` with `force`, keep the branch at the new name until the renamed one takes its place. A rename that fails or is canceled leaves it there.
 
 ## [0.32.1] - 2026-12-27
 
