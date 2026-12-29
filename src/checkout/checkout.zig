@@ -1390,6 +1390,7 @@ pub const Tracked = struct {
     /// length does not (`resized`), and neither does one that is converted
     /// on its way in and is longer than the 2 GiB a conversion reads.
     pub fn sameContent(t: Tracked, a: Allocator, entry: index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Self.Error!bool {
+        if (!holdsContent(found)) return false;
         if (!t.index.isRacy(entry) and entry.matchesStat(found.stat, t.rules.statCompare())) return true;
         if (resized(entry, found)) return false;
         // The stat says it may have changed; the content says whether it
@@ -1430,6 +1431,14 @@ pub const Tracked = struct {
         return input.file(t.io, t.wt.get(), path.bytes, a, .blob);
     }
 };
+
+/// Whether what was found at a path is something a tree can hold: a file or
+/// a symbolic link. A FIFO, a socket or a device is not: git lists none, takes
+/// one in a tracked file's place for a change, and opens neither, since a
+/// FIFO is not open until someone writes to it.
+fn holdsContent(found: fs.Entry) bool {
+    return found.kind == .file or found.kind == .sym_link;
+}
 
 /// Whether the length of the file `found` says by itself that it is not the
 /// one `entry` records, as git's `ie_modified` takes it: whatever its line
@@ -1512,13 +1521,14 @@ pub const StatusEntry = struct {
     submodule: ?SubmoduleState = null,
     /// For a file the index holds as an intent to add, when
     /// `StatusOptions.added_content` asks: what the working tree holds
-    /// there. `null` for a file longer than a conversion reads (`status`).
+    /// there. `null` for a file longer than a conversion reads, and for a
+    /// FIFO, a socket or a device (`status`).
     added: ?Added = null,
     /// For a tracked path whose file in the working tree is not the index's,
     /// when `StatusOptions.changed_content` asks: what that file holds. Read
     /// once, so the name is that of the content beside it. `null` where there
-    /// is no file, for a submodule, and for a file longer than a conversion
-    /// reads (`status`).
+    /// is no file, for a submodule, for a file longer than a conversion
+    /// reads, and for a FIFO, a socket or a device (`status`).
     changed: ?Changed = null,
 
     /// A working-tree file as it would be stored: its mode, its bytes
@@ -1788,6 +1798,9 @@ pub const StatusOptions = struct {
 /// endings, its encoding or `ident`, is read whole, 2 GiB of it at most: a
 /// longer one whose stat does not vouch for it is modified, and the other
 /// files are reported as ever.
+///
+/// A FIFO, a socket or a device is never opened: in a tracked file's place it
+/// is a change, and one the index has nothing for is not listed.
 pub fn status(
     gpa: Allocator,
     io: Io,
@@ -2235,7 +2248,7 @@ const StatusScan = struct {
                 // tree whatever the disk says: what a full index says of a
                 // `skip-worktree` entry.
                 if (try s.inSparseDirectory(path)) continue;
-                if (s.options.untracked == .no) continue;
+                if (s.options.untracked == .no or !holdsContent(found)) continue;
                 if ((try s.folded.find(path)).entry != null) continue;
                 if (s.excluded(path, false)) {
                     if (s.options.include_ignored) try s.record(path, .ignored);
@@ -2476,8 +2489,10 @@ const StatusScan = struct {
     }
 
     /// The file `found` at `path` as it would be stored, in `a`; `null` for
-    /// one longer than a conversion reads.
+    /// one longer than a conversion reads, and for a FIFO, a socket or a
+    /// device.
     fn readChanged(s: *StatusScan, a: Allocator, entry: *const index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Error!?StatusEntry.Changed {
+        if (!holdsContent(found)) return null;
         const mode = s.options.rules.modeOnDisk(found, entry.mode);
         const files = s.trackedFiles();
         if (try files.streams(a, path, found)) return .{
@@ -2506,7 +2521,7 @@ const StatusScan = struct {
         {
             return .type_changed;
         }
-        if (entry.mode != mode) return .modified;
+        if (entry.mode != mode or !holdsContent(found)) return .modified;
         const stat_matches = entry.matchesStat(found.stat, s.options.rules.statCompare());
         if (!stat_matches and s.options.stat_only == .report) return .modified;
         if (s.options.changed_content and !(stat_matches and !s.index.isRacy(entry.*))) {
@@ -2534,7 +2549,7 @@ const StatusScan = struct {
     /// to add, when `StatusOptions.added_content` asks, what it holds.
     fn recordFound(s: *StatusScan, entry: *const index_mod.Entry, path: safe_path.Checked, found: fs.Entry, change: Change) Error!void {
         try s.record(path.bytes, change);
-        if (change != .added or !s.options.added_content) return;
+        if (change != .added or !s.options.added_content or !holdsContent(found)) return;
         const bytes = s.trackedFiles().storedBytes(s.arena, path, found) catch |err| switch (err) {
             error.StreamTooLong => return,
             else => |e| return e,
@@ -5259,7 +5274,7 @@ fn foundDiffers(
     const index = inputs.index;
     const entry = inputs.entry;
     const rules = if (inputs.db) |db| given.over(index, db) else given;
-    if (found.kind == .directory) return true;
+    if (!holdsContent(found)) return true;
     if (rules.modeOnDisk(found, entry.mode) != entry.mode) return true;
     if (!index.isRacy(entry) and entry.matchesStat(found.stat, rules.statCompare())) {
         return false;
@@ -5940,7 +5955,7 @@ pub const Listing = struct {
 /// what `git ls-files --cached --others --exclude-standard --deduplicate`
 /// lists, a conflicted path once among the index's. A repository inside the
 /// working tree that the index has nothing for is one untracked path ending
-/// in `/`.
+/// in `/`; a FIFO, a socket or a device is none.
 ///
 /// A sparse directory is listed as itself, with its trailing slash, which
 /// is what `git ls-files --sparse` prints, and the walk for untracked paths
@@ -6057,7 +6072,7 @@ const ListScan = struct {
                 continue;
             }
             if (s.index.find(path) != null or unmergedEntry(s.index, path) != null) continue;
-            if ((try s.folded.find(path)).entry != null) continue;
+            if (!holdsContent(found) or (try s.folded.find(path)).entry != null) continue;
             if (s.rules.ignore) |rules| {
                 if (rules.matchPath(path, .file).excluded) continue;
             }

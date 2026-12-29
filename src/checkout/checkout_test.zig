@@ -2108,6 +2108,73 @@ test "a checkout, forced or not, refuses to lose what a file marked assume-uncha
     };
 }
 
+extern "c" fn mkfifoat(dir: std.c.fd_t, path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+fn makeFifo(dir: Io.Dir, name: [*:0]const u8) !void {
+    switch (builtin.target.os.tag) {
+        .windows, .wasi => return error.SkipZigTest,
+        .linux => {
+            const linux = std.os.linux;
+            if (linux.errno(linux.mknodat(dir.handle, name, linux.S.IFIFO | 0o600, 0)) != .SUCCESS) return error.NoFifo;
+        },
+        else => if (mkfifoat(dir.handle, name, 0o600) != 0) return error.NoFifo,
+    }
+}
+
+test "a FIFO is never opened: not listed where the index has nothing, a change where it has a file, as git has it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "empty", "");
+    try git.writeFile(io, "full", "full\n");
+    try git.writeFile(io, "kept", "kept\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "files" });
+    try git.writeFile(io, "meant", "");
+    try git.exec(io, &.{ "add", "-N", "meant" });
+    for ([_][:0]const u8{ "empty", "full", "meant" }) |path| {
+        try git.dir.deleteFile(io, path);
+        try makeFifo(git.dir, path);
+    }
+    try makeFifo(git.dir, "pipe");
+    try git.writeFile(io, ".git/info/exclude", "*.log\n");
+    try makeFifo(git.dir, "pipe.log");
+    const theirs = try git.run(io, &.{ "status", "--porcelain", "--ignored" });
+    defer gpa.free(theirs);
+    try std.testing.expectEqualStrings(" M empty\n M full\n A meant\n", theirs);
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    const inputs: worktree.Inputs = .{ .index = &index, .db = repo.objectDatabase() };
+    for ([_]bool{ false, true }) |contents| {
+        var status = try worktree.status(gpa, io, git.dir, inputs, .{
+            .rules = state.rules(),
+            .head_tree = try repo.headTree(io),
+            .include_ignored = true,
+            .added_content = contents,
+            .changed_content = contents,
+            .programs = null,
+        });
+        defer status.deinit();
+        try expect.equal(@as(usize, 3), status.entries.len);
+        try expect.equal(worktree.Change.modified, status.find("empty").?.unstaged);
+        try expect.equal(worktree.Change.modified, status.find("full").?.unstaged);
+        try expect.equal(worktree.Change.added, status.find("meant").?.unstaged);
+        for (status.entries) |entry| try std.testing.expect(entry.changed == null and entry.added == null);
+    }
+    for ([_][]const u8{ "empty", "full" }) |path| {
+        try std.testing.expect(try worktree.differsFromIndex(gpa, io, git.dir, .{ .index = &index, .entry = index.find(path).?.*, .programs = null }, state.rules()));
+    }
+    var listing = try worktree.list(gpa, io, git.dir, inputs, state.rules());
+    defer listing.deinit();
+    try expect.equal(@as(usize, 0), listing.untracked().len);
+}
+
 test "a directory where the index has a file is not listed itself, whatever it holds, as git status has it" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

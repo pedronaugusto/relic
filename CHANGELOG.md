@@ -78,6 +78,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `worktree.engine.status`, `worktree.engine.list` and `worktree.engine.differsFromIndex` never open a FIFO, a socket or a device: in a tracked file's place it is a change, and one the index has nothing for is not listed, as in git.
 - `worktree.engine.status`, `worktree.engine.differsFromIndex` and `worktree.engine.Tracked` tell a file of another length than the index records by its length, without reading it, as git does: one whose line endings alone changed is modified. With `changed_content` it is listed only where it would be stored as something else, as `git diff` lists it.
 - A file that a filter, its line endings, its encoding or `ident` converts, and that is longer than the 2 GiB a conversion reads, is modified for `worktree.engine.status` where its stat does not vouch for it, and the other files are reported. `worktree.engine.StatusEntry.changed` and `worktree.engine.StatusEntry.added` are null for it.
 - On Windows a path of more than 4,096 bytes, or with a component of more than 255 UTF-16 units, is an unsafe one to write in the working tree, a ref's or a submodule's name of more than 4,096 bytes is an invalid one, and a link's target of more than 3,800 bytes is written as a file that holds it.
