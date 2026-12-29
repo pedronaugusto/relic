@@ -47,6 +47,13 @@ pub const FoldedNames = struct {
         names.* = undefined;
     }
 
+    /// Whether `name`, one of a working tree's own, is its `.git`: in any
+    /// case under `core.ignoreCase`, as git's `treat_path` and
+    /// `read_directory` compare it (`fspathcmp`). A walk passes it over.
+    pub fn isDotGit(names: *const FoldedNames, name: []const u8) bool {
+        return if (names.fold) std.ascii.eqlIgnoreCase(name, ".git") else std.mem.eql(u8, name, ".git");
+    }
+
     /// What the index has at `path`, whatever its case there. Of names that
     /// differ in case alone the first in the index's order is given.
     pub fn find(names: *FoldedNames, path: []const u8) Allocator.Error!Name {
@@ -134,6 +141,14 @@ test "a name is found whatever its case, and a directory is spelled as the index
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     try std.testing.expectEqualStrings("Src/Deep/New/B.c", try names.spelled(arena.allocator(), "src/deep/New/B.c"));
+
+    // The repository's own directory too.
+    const cased: FoldedNames = .init(gpa, &index, false);
+    for ([_][]const u8{ ".git", ".GIT", ".Git" }) |name| {
+        try std.testing.expect(names.isDotGit(name));
+        try std.testing.expect(cased.isDotGit(name) == std.mem.eql(u8, name, ".git"));
+    }
+    try std.testing.expect(!names.isDotGit(".gitx"));
 
     // An entry that leaves names nothing, and one that joins does.
     var leaving: std.StringHashMapUnmanaged(void) = .empty;

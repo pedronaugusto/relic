@@ -2108,6 +2108,79 @@ test "a checkout, forced or not, refuses to lose what a file marked assume-uncha
     };
 }
 
+test "a .git in another case is the repository's own under core.ignoreCase, to status, list and add, as in git" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.setConfig(io, "core.ignoreCase", "true");
+    try git.writeFile(io, "a", "a\n");
+    try git.exec(io, &.{ "add", "a" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "a" });
+    // Where the filesystem folds case the directory itself is renamed, and
+    // is found all the same; elsewhere another one stands beside it.
+    try git.dir.rename(".git", git.dir, ".GIT", io);
+    if (git.dir.access(io, ".git", .{})) |_| {} else |err| switch (err) {
+        error.FileNotFound => {
+            try git.dir.rename(".GIT", git.dir, ".git", io);
+            try git.writeFile(io, ".GIT/x", "x\n");
+        },
+        else => |e| return e,
+    }
+    // A directory with nothing else in it holds nothing.
+    try git.writeFile(io, "new/.GIT/x", "x\n");
+    for ([_][]const u8{ "-uall", "-unormal" }) |untracked| {
+        const theirs = try git.run(io, &.{ "status", "--porcelain", untracked });
+        defer gpa.free(theirs);
+        try std.testing.expectEqualStrings("", theirs);
+    }
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    const inputs: worktree.Inputs = .{ .index = &index, .db = repo.objectDatabase() };
+    for (std.enums.values(worktree.StatusOptions.Untracked)) |untracked| {
+        var status = try worktree.status(gpa, io, git.dir, inputs, .{ .rules = state.rules(), .head_tree = try repo.headTree(io), .untracked = untracked, .programs = null });
+        defer status.deinit();
+        try expect.equal(@as(usize, 0), status.entries.len);
+    }
+    var listing = try worktree.list(gpa, io, git.dir, inputs, state.rules());
+    defer listing.deinit();
+    try expect.equal(@as(usize, 0), listing.untracked().len);
+    const added = try worktree.addAll(gpa, io, git.dir, inputs, .{ .rules = state.rules(), .programs = null });
+    try expect.equal(@as(u32, 0), added.added);
+    try expect.equal(@as(u32, 0), added.unsafe_paths);
+}
+
+test "a repository in a directory a checkout has a file for stays, whatever the case of its .git, and the checkout is refused" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ ".git", ".GIT" }) |name| {
+        errdefer std.debug.print("under {s}\n", .{name});
+        var repo = try testgit.Repo.init(gpa, io, &.{});
+        defer repo.deinit();
+        try repo.setConfig(io, "core.ignoreCase", "true");
+        try repo.writeFile(io, ".gitignore", "*.log\n");
+        try repo.writeFile(io, "d", "a file\n");
+        try repo.exec(io, &.{ "add", "-A" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", "b" });
+        try repo.exec(io, &.{ "tag", "b" });
+        try repo.exec(io, &.{ "rm", "-q", "d" });
+        try repo.writeFile(io, "d/a", "a\n");
+        try repo.exec(io, &.{ "add", "-A" });
+        try repo.exec(io, &.{ "commit", "-q", "-m", "a" });
+        // All it holds is ignored, which would otherwise give way.
+        const held = try gpa.print("d/{s}/x.log", .{name});
+        defer gpa.free(held);
+        try repo.writeFile(io, held, "x\n");
+        try std.testing.expect(try refusesCheckout(gpa, io, &repo, false));
+        for ([_][]const u8{ held, "d/a" }) |path| try repo.dir.access(io, path, .{});
+    }
+}
+
 extern "c" fn mkfifoat(dir: std.c.fd_t, path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 fn makeFifo(dir: Io.Dir, name: [*:0]const u8) !void {

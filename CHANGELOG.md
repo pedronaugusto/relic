@@ -78,6 +78,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Under `core.ignoreCase` a `.git` in any case is the repository's own to `worktree.engine.status`, `worktree.engine.list`, `worktree.engine.addAll` and a checkout, as it is to `clean.clean` and to git.
 - `worktree.engine.status`, `worktree.engine.list` and `worktree.engine.differsFromIndex` never open a FIFO, a socket or a device: in a tracked file's place it is a change, and one the index has nothing for is not listed, as in git.
 - `worktree.engine.status`, `worktree.engine.differsFromIndex` and `worktree.engine.Tracked` tell a file of another length than the index records by its length, without reading it, as git does: one whose line endings alone changed is modified. With `changed_content` it is listed only where it would be stored as something else, as `git diff` lists it.
 - A file that a filter, its line endings, its encoding or `ident` converts, and that is longer than the 2 GiB a conversion reads, is modified for `worktree.engine.status` where its stat does not vouch for it, and the other files are reported. `worktree.engine.StatusEntry.changed` and `worktree.engine.StatusEntry.added` are null for it.

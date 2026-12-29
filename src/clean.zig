@@ -359,8 +359,7 @@ const Walk = struct {
     /// git's `treat_path`.
     fn treatPath(w: *Walk, path: []const u8, name: []const u8, kind: Io.File.Kind, parent_excluded: bool) Error!Treated {
         const none: Treated = .{ .state = .none, .excluded = false };
-        const is_dot_git = if (w.case_fold) std.ascii.eqlIgnoreCase(name, ".git") else std.mem.eql(u8, name, ".git");
-        if (is_dot_git) return none;
+        if (w.folded.isDotGit(name)) return none;
         if (w.spec) |spec| if (spec.simplifyAway(path)) return none;
         const is_dir = kind == .directory;
         if (!is_dir and try w.inIndex(path)) return none;

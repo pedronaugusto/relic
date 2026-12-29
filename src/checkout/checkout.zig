@@ -934,7 +934,7 @@ const Walker = struct {
         var scan = try dir_scan.Scan.init(w.gpa, w.io, dir, .{ .precompose = w.options.rules.precompose_unicode });
         defer scan.deinit();
         while (try scan.next()) |item| {
-            if (std.mem.eql(u8, item.name, ".git")) continue;
+            if (w.folded.isDotGit(item.name)) continue;
             const name = try w.gpa.dupe(u8, item.name);
             errdefer w.gpa.free(name);
             try entries.append(w.gpa, .{ .name = name, .entry = item.entry });
@@ -2193,7 +2193,7 @@ const StatusScan = struct {
             // A step is one file: the scan reads names in batches, and an
             // unchanged file reads nothing more.
             try s.io.checkCancel();
-            if (std.mem.eql(u8, item.name, ".git")) continue;
+            if (s.folded.isDotGit(item.name)) continue;
             const path = if (dir_path.len == 0)
                 try s.arena.dupe(u8, item.name)
             else
@@ -2443,7 +2443,7 @@ const StatusScan = struct {
 
     const Name = struct { name: []const u8, kind: Io.File.Kind };
 
-    /// The entries of `path` other than `.git`, their names in the arena.
+    /// The entries of `path` other than its `.git`, their names in the arena.
     /// Read whole before any is looked at, so no directory handle is held
     /// open across the recursion.
     fn readNames(s: *StatusScan, path: []const u8) Error!std.ArrayList(Name) {
@@ -2458,7 +2458,7 @@ const StatusScan = struct {
         while (try scan.next()) |item| {
             // The untracked directories' files, once each.
             try s.io.checkCancel();
-            if (std.mem.eql(u8, item.name, ".git")) continue;
+            if (s.folded.isDotGit(item.name)) continue;
             try out.append(s.gpa, .{ .name = try s.arena.dupe(u8, item.name), .kind = item.entry.kind });
         }
         return out;
@@ -4900,7 +4900,7 @@ const InTheWay = struct {
         defer dir.close(w.io);
         var it: fs.Names = .init(dir, w.precompose);
         while (try it.next(w.io)) |item| {
-            if (std.mem.eql(u8, item.name, ".git")) return false;
+            if (w.folded.isDotGit(item.name)) return false;
             const path = try w.arena.print("{s}/{s}", .{ dir_path, item.name });
             if (item.kind == .directory) {
                 if (!try w.directoryGoes(path)) return false;
@@ -6032,7 +6032,7 @@ const ListScan = struct {
             // A step is one file: the scan reads names in batches, and an
             // unchanged file reads nothing more.
             try s.io.checkCancel();
-            if (std.mem.eql(u8, item.name, ".git")) continue;
+            if (s.folded.isDotGit(item.name)) continue;
             const path = if (dir_path.len == 0)
                 try s.arena.dupe(u8, item.name)
             else
