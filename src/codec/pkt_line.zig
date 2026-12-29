@@ -15,6 +15,7 @@
 const Self = @This();
 
 const std = @import("std");
+const hexDigit = @import("../text.zig").percent.hexDigit;
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
@@ -75,13 +76,7 @@ pub fn read(r: *Io.Reader) Self.ReadError!Packet {
 pub fn parseLength(head: *const [4]u8) ?usize {
     var len: usize = 0;
     for (head) |c| {
-        const digit: usize = switch (c) {
-            '0'...'9' => c - '0',
-            'a'...'f' => c - 'a' + 10,
-            'A'...'F' => c - 'A' + 10,
-            else => return null,
-        };
-        len = len * 16 + digit;
+        len = len * 16 + (hexDigit(c) orelse return null);
     }
     if (len > max_line) return null;
     return len;

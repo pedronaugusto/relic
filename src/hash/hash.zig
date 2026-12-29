@@ -12,6 +12,7 @@ const sha1dc = @import("sha1dc.zig");
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const hexDigit = @import("../text.zig").percent.hexDigit;
 
 /// A repository's hash function.
 ///
@@ -107,8 +108,8 @@ pub const Oid = struct {
         var oid: Oid = .zero(k);
         var i: usize = 0;
         while (i < k.rawLen()) : (i += 1) {
-            const hi = try hexDigit(text[i * 2]);
-            const lo = try hexDigit(text[i * 2 + 1]);
+            const hi = hexDigit(text[i * 2]) orelse return error.InvalidCharacter;
+            const lo = hexDigit(text[i * 2 + 1]) orelse return error.InvalidCharacter;
             oid.bytes[i] = (hi << 4) | lo;
         }
         return oid;
@@ -239,15 +240,6 @@ pub const Oid = struct {
 };
 
 const hex_digits = "0123456789abcdef";
-
-fn hexDigit(c: u8) Oid.ParseError!u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => error.InvalidCharacter,
-    };
-}
 
 /// The object hash: `"<type> <size>\0"` and then the content.
 ///

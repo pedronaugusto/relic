@@ -20,6 +20,7 @@ const std = @import("std");
 const expect = @import("shakedown").expect;
 const ctype = @import("../text.zig").ctype;
 const encoding = @import("../text.zig").encoding;
+const hexDigit = @import("../text.zig").percent.hexDigit;
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
 
@@ -368,15 +369,6 @@ fn skipHeader(line: []const u8, hdr: []const u8) ?[]const u8 {
     return rest[i..];
 }
 
-fn hexVal(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
-
 fn decodeQ(a: Allocator, out: *std.ArrayList(u8), in_raw: []const u8, rfc2047: bool) Allocator.Error!void {
     const in = cstr(in_raw);
     var i: usize = 0;
@@ -386,8 +378,8 @@ fn decodeQ(a: Allocator, out: *std.ArrayList(u8), in_raw: []const u8, rfc2047: b
         if (c == '=') {
             if (i >= in.len or in[i] == '\n') break;
             if (i + 1 < in.len) {
-                if (hexVal(in[i])) |hi| {
-                    if (hexVal(in[i + 1])) |lo| {
+                if (hexDigit(in[i])) |hi| {
+                    if (hexDigit(in[i + 1])) |lo| {
                         try out.append(a, (hi << 4) | lo);
                         i += 2;
                         continue;

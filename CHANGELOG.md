@@ -56,6 +56,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.tree_editor.Editor`: files put into a tree and removed from it at any depth, without an index.
 - `relic_lfs.api.Exchange.isTooLong`: whether a read of the body failed because it holds more than `reader` was told to take.
 - `relic_lfs.api.Exchange.isOutOfMemory`: whether a read of the body failed for want of memory.
+- `wire.credential.basicHeader` makes an `Authorization` value of the `Basic` scheme from a user and a password.
 
 ### Changed
 

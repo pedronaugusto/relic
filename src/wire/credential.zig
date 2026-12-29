@@ -156,6 +156,29 @@ pub const Parts = struct {
 /// git's `TIME_MAX`: a password with no expiry.
 const no_expiry: u64 = std.math.maxInt(u64);
 
+/// An `Authorization` value of the `Basic` scheme, `Basic ` and the base64 of
+/// `user:password`, in an owner that wipes it; so is `user:password` on the
+/// way.
+pub fn basicHeader(gpa: Allocator, user: []const u8, password: []const u8) Allocator.Error!SecretBytes {
+    const scheme = "Basic ";
+    const plain_len = user.len + 1 + password.len;
+    var plain_secret = try SecretBytes.init(gpa, plain_len);
+    defer plain_secret.deinit(gpa);
+    plain_secret.resizeWithinCapacity(plain_len) catch aegis.assert.never("the owner was made with exactly this capacity");
+    const plain = plain_secret.exposeMut();
+    @memcpy(plain[0..user.len], user);
+    plain[user.len] = ':';
+    @memcpy(plain[user.len + 1 ..], password);
+    const encoder = std.base64.standard.Encoder;
+    const header_len = scheme.len + encoder.calcSize(plain_len);
+    var header = try SecretBytes.init(gpa, header_len);
+    header.resizeWithinCapacity(header_len) catch aegis.assert.never("the owner was made with exactly this capacity");
+    const text = header.exposeMut();
+    @memcpy(text[0..scheme.len], scheme);
+    _ = encoder.encode(text[scheme.len..], plain);
+    return header;
+}
+
 /// The credential for one URL, over the life of one conversation.
 ///
 /// It speaks git's helper protocol as git 2.55 speaks it, capabilities
@@ -435,22 +458,7 @@ pub const Session = struct {
         };
         const user = s.username orelse return null;
         const password = reveal(&s.password) orelse return null;
-        const encoder = std.base64.standard.Encoder;
-        const plain_len = user.len + 1 + password.len;
-        var plain_secret = try SecretBytes.init(s.gpa, plain_len);
-        defer plain_secret.deinit(s.gpa);
-        plain_secret.resizeWithinCapacity(plain_len) catch aegis.assert.never("the owner was made with exactly this capacity");
-        const plain = plain_secret.exposeMut();
-        @memcpy(plain[0..user.len], user);
-        plain[user.len] = ':';
-        @memcpy(plain[user.len + 1 ..], password);
-        const header_len = "Basic ".len + encoder.calcSize(plain_len);
-        var header = try SecretBytes.init(s.gpa, header_len);
-        header.resizeWithinCapacity(header_len) catch aegis.assert.never("the owner was made with exactly this capacity");
-        const text = header.exposeMut();
-        @memcpy(text[0.."Basic ".len], "Basic ");
-        _ = encoder.encode(text["Basic ".len..], plain);
-        s.header = header;
+        s.header = try basicHeader(s.gpa, user, password);
         return reveal(&s.header);
     }
 

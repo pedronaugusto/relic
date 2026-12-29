@@ -15,6 +15,7 @@ const retention = @import("keep.zig");
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const hexDigit = @import("../text.zig").percent.hexDigit;
 const shakedown = @import("shakedown");
 const airlock_testing = @import("airlock.testing");
 const io_mod = @import("../testing/io.zig");
@@ -387,7 +388,7 @@ pub const Index = struct {
         // zeros after them.
         var least: [hash.max_raw_len]u8 = @splat(0);
         for (prefix, 0..) |c, i| {
-            const digit = hexVal(c) catch return null;
+            const digit = hexDigit(c) orelse return null;
             least[i / 2] |= if (i % 2 == 0) digit << 4 else digit;
         }
         const raw = least[0..index.kind.rawLen()];
@@ -425,15 +426,6 @@ pub const Index = struct {
         }
     };
 };
-
-fn hexVal(c: u8) !u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => error.InvalidCharacter,
-    };
-}
 
 /// Errors from reading a packfile.
 pub const Error = error{

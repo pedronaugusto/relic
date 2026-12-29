@@ -1059,7 +1059,7 @@ pub const Client = struct {
         }
         const user = if (parts.user) |u| try percentDecode(a, u) else null;
         const m = n.find(host, user) orelse return null;
-        return .{ .header = try basicHeader(c.gpa, m.login, m.password), .host = host };
+        return .{ .header = try credential.basicHeader(c.gpa, m.login, m.password), .host = host };
     }
 
     /// Release everything, forgetting every credential.
@@ -1705,13 +1705,13 @@ pub const Client = struct {
             // A password in the URL is sent whatever the access mode, as
             // git-lfs sends it.
             if (UrlParts.parse(url)) |parts| {
-                if (parts.password) |password| attempt.header = try basicHeader(c.gpa, parts.user orelse "", password);
+                if (parts.password) |password| attempt.header = try credential.basicHeader(c.gpa, parts.user orelse "", password);
             }
             return attempt;
         }
         const found = try c.credentialUrl(shared, url, operation);
         if (found.inline_auth) |u| {
-            attempt.header = try basicHeader(c.gpa, u.user, u.password);
+            attempt.header = try credential.basicHeader(c.gpa, u.user, u.password);
             return attempt;
         }
         if (try c.netrcAuth(shared, scratch, found.url.?)) |n| {
@@ -2896,26 +2896,6 @@ fn hasHeader(headers: []const http.Header, name: []const u8) bool {
 
 /// A URL's user and password.
 const Userinfo = struct { user: []const u8, password: []const u8 };
-
-/// `Basic <base64 of user:password>`, and `user:password` on the way, each
-/// in an owner that wipes it.
-fn basicHeader(gpa: Allocator, user: []const u8, password: []const u8) Allocator.Error!aegis.SecretBytes {
-    const plain_len = user.len + 1 + password.len;
-    var plain = try aegis.SecretBytes.init(gpa, plain_len);
-    defer plain.deinit(gpa);
-    plain.resizeWithinCapacity(plain_len) catch aegis.assert.never("the owner was made with exactly this capacity");
-    const bytes = plain.exposeMut();
-    @memcpy(bytes[0..user.len], user);
-    bytes[user.len] = ':';
-    @memcpy(bytes[user.len + 1 ..], password);
-    const encoder = std.base64.standard.Encoder;
-    const out_len = "Basic ".len + encoder.calcSize(plain_len);
-    var out = try aegis.SecretBytes.init(gpa, out_len);
-    out.resizeWithinCapacity(out_len) catch aegis.assert.never("the owner was made with exactly this capacity");
-    @memcpy(out.exposeMut()[0.."Basic ".len], "Basic ");
-    _ = encoder.encode(out.exposeMut()["Basic ".len..], bytes);
-    return out;
-}
 
 /// `bytes` in an owner of its own that wipes them.
 fn secretCopy(gpa: Allocator, bytes: []const u8) Allocator.Error!aegis.SecretBytes {

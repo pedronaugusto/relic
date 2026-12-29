@@ -9,6 +9,7 @@ const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const config_mod = @import("config.zig");
 const decimal = @import("../text.zig").decimal;
+const hexDigit = @import("../text.zig").percent.hexDigit;
 
 /// The sequence that ends every colour, git's `GIT_COLOR_RESET`.
 pub const reset = "\x1b[m";
@@ -189,16 +190,6 @@ fn parseSingle(word: []const u8) ?Single {
     if (n < 16) return .{ .ansi = @as(u8, @intCast(n)) - 8 + 90 };
     if (n < 256) return .{ .@"256" = @intCast(n) };
     return null;
-}
-
-/// A hexadecimal digit's value, or `null` for any other byte.
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
 }
 
 /// The attribute's code, or its `no` form's.

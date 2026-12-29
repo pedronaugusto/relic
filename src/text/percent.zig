@@ -11,12 +11,14 @@ const Allocator = std.mem.Allocator;
 /// The byte two hex digits name, or `null` when either is not one: git's
 /// `hex2chr`.
 pub fn hexPair(high: u8, low: u8) ?u8 {
-    const h = digit(high) orelse return null;
-    const l = digit(low) orelse return null;
+    const h = hexDigit(high) orelse return null;
+    const l = hexDigit(low) orelse return null;
     return (h << 4) | l;
 }
 
-fn digit(c: u8) ?u8 {
+/// The value of a hexadecimal digit of either case, or `null` for any other
+/// byte.
+pub fn hexDigit(c: u8) ?u8 {
     return switch (c) {
         '0'...'9' => c - '0',
         'a'...'f' => c - 'a' + 10,
