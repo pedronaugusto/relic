@@ -393,6 +393,25 @@ test "ssh is started for git-lfs-authenticate as git-lfs starts it, and its toke
     try testing.expect(std.mem.find(u8, seen, " ?\n") == null);
 }
 
+test "a retry's batch answered about another object leaves the object out, and it is not transferred" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const content = try noise(gpa, 8 * 1024, 63);
+    defer gpa.free(content);
+    var ours = try committed(fx, "ours", "!false", &.{.{ "a.bin", content }});
+    defer ours.close(io);
+    fx.server.setBatchesAnswered(1);
+    try fx.server.fail(.{ .route = .upload, .status = 500 });
+    var pushed = try relicUploadHead(fx, ours, .{});
+    defer pushed.deinit();
+    try expect.equal(@as(usize, 1), pushed.results.len);
+    try expect.equal(lfstransfer.Result.Status.failed, pushed.results[0].status);
+    try testing.expectEqualStrings("the server's answer left the object out", pushed.results[0].message.?);
+    try expect.equal(@as(usize, 0), fx.server.objectCount());
+}
+
 test "a failed transfer is retried with a fresh batch, a 429 is waited out, and one that keeps failing is named" {
     const gpa = testing.allocator;
     const io = testing.io;

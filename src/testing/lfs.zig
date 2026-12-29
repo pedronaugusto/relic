@@ -209,6 +209,10 @@ pub const Server = struct {
     /// how their expiry is written.
     expiring: u32 = 0,
     expiring_kind: Expiring = .in,
+    /// How many batches are still answered about the objects asked for: the
+    /// ones after say of another object that the server has it. `null` for
+    /// every one.
+    batches_answered: ?u32 = null,
     /// One `<operation> <ref>` line per batch: the ref's name in quotes,
     /// `no name`, or `no ref`.
     batch_refs: std.ArrayList(u8) = .empty,
@@ -468,6 +472,24 @@ pub const Server = struct {
         if (s.expiring == 0) return .none;
         s.expiring -= 1;
         return s.expiring_kind;
+    }
+
+    /// Answer `count` batches about the objects asked for, and each after
+    /// them about another object, with nothing to do for it.
+    pub fn setBatchesAnswered(s: *Server, count: u32) void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        s.batches_answered = count;
+    }
+
+    /// Whether the next batch is answered about the objects asked for.
+    fn takeBatchAnswered(s: *Server) bool {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        const left = s.batches_answered orelse return true;
+        if (left == 0) return false;
+        s.batches_answered = left - 1;
+        return true;
     }
 
     /// Encode zstd bodies as frames that declare a window of `log` bits,
@@ -806,6 +828,11 @@ pub const Server = struct {
             const name: []const u8 = if (b.ref) |r| (if (r.name) |n| try arena.print("\"{s}\"", .{n}) else "no name") else "no ref";
             try s.batch_refs.print(s.gpa, "{s} {s}\n", .{ b.operation, name });
         }
+        const json_header: []const http.Header = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }};
+        if (!s.takeBatchAnswered()) {
+            const text = try arena.print("{{\"transfer\":\"basic\",\"objects\":[{{\"oid\":\"{s}\",\"size\":1}}],\"hash_algo\":\"sha256\"}}", .{&sha256Hex("another object")});
+            return request.respond(text, .{ .keep_alive = false, .extra_headers = json_header });
+        }
         const upload = std.mem.eql(u8, b.operation, "upload");
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
@@ -839,7 +866,7 @@ pub const Server = struct {
             try w.writeByte('}');
         }
         try w.writeAll("],\"hash_algo\":\"sha256\"}");
-        return request.respond(out.written(), .{ .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }} });
+        return request.respond(out.written(), .{ .keep_alive = false, .extra_headers = json_header });
     }
 
     fn newLockLocked(s: *Server, path: []const u8, owner: []const u8) !Lock {

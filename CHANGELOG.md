@@ -115,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The user and the password in a Git LFS URL are sent decoded, as git sends a remote's: `p%40ss` as `p@ss`. An escape that is none, and `%00`, are sent as they are written.
 - `worktree.ignore.Checker` reads a directory's `.gitignore` once the directory is there, however often a path below it was asked about before, and none below a link in the middle of a path, as git follows none.
 - A Git LFS transfer that the server called authenticated and answers with a 401 fails at that answer, once an attempt, and no `lfs.<url>.access` is written for it.
+- The answer to a Git LFS retry's batch is taken by the object it names, as the first batch's is: one about another object fails the transfer, and an upload is not called done by it.
 
 ## [0.32.1] - 2026-12-27
 

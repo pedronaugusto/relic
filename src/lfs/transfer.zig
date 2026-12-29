@@ -1374,7 +1374,10 @@ fn runJob(state: *Run, job: *Job, worker: usize) Error!void {
                     else => |e| return e,
                 };
                 defer again.arena.deinit();
-                const o = if (again.response.objects.len == 1) &again.response.objects[0] else {
+                // By its name, as the first batch's answer is taken.
+                const o = for (again.response.objects) |*o| {
+                    if (std.mem.eql(u8, o.oid, &r.oid)) break o;
+                } else {
                     r.status = .failed;
                     r.message = "the server's answer left the object out";
                     return;
