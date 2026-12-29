@@ -116,6 +116,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.ignore.Checker` reads a directory's `.gitignore` once the directory is there, however often a path below it was asked about before, and none below a link in the middle of a path, as git follows none.
 - A Git LFS transfer that the server called authenticated and answers with a 401 fails at that answer, once an attempt, and no `lfs.<url>.access` is written for it.
 - The answer to a Git LFS retry's batch is taken by the object it names, as the first batch's is: one about another object fails the transfer, and an upload is not called done by it.
+- relic's credential cache daemon (`transport.credential_cache_daemon`) forgets and wipes what it holds as it ends, however it ends, one run by its `InProcess` too.
 
 ## [0.32.1] - 2026-12-27
 

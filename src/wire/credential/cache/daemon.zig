@@ -4,8 +4,8 @@
 //! `Daemon.listen` makes the socket's directory, readable by its owner
 //! alone, refused when it is looser, and binds the socket; `Daemon.run`
 //! answers clients one at a time until it is told `exit` or has held
-//! nothing for thirty seconds, and closes the socket however it ends. It
-//! keeps time by the `Io` it runs on.
+//! nothing for thirty seconds, and however it ends closes the socket and
+//! wipes what it holds. It keeps time by the `Io` it runs on.
 //! `InProcess` runs daemons on tasks of this process, as the `Starter` the
 //! credential options take.
 
@@ -121,11 +121,17 @@ pub const Daemon = struct {
     /// The socket removed and closed, where `run` has not ended and done it
     /// already, and every credential forgotten, its secrets wiped.
     pub fn deinit(d: *Daemon) void {
-        d.stopListening();
-        for (d.entries.items) |*e| e.item.deinit();
-        d.entries.deinit(d.gpa);
+        d.end();
         d.gpa.free(d.socket_path);
         d.* = undefined;
+    }
+
+    /// What git's daemon leaves when its process is gone: no socket, and no
+    /// credential in memory. Nothing where it has ended already.
+    fn end(d: *Daemon) void {
+        d.stopListening();
+        for (d.entries.items) |*e| e.item.deinit();
+        d.entries.clearAndFree(d.gpa);
     }
 
     /// The socket's file removed, then the socket closed, which lets go of
@@ -142,11 +148,13 @@ pub const Daemon = struct {
     /// or nothing has been held for the grace period. A request git's
     /// daemon dies on -- a boolean or a URL it cannot read -- ends it too,
     /// as `error.InvalidCredentialAnswer`. A daemon runs once: when this
-    /// returns its socket is removed and closed.
+    /// returns its socket is removed and closed, and every credential
+    /// forgotten, its secrets wiped.
     pub fn run(d: *Daemon) RunError!void {
         // However it ends, its socket goes, as git's tempfile does and its
         // process's sockets do: a client it never accepted reads the end.
-        defer d.stopListening();
+        // What it holds goes with it, as a process's memory does.
+        defer d.end();
         var pending: Pending = .{};
         defer pending.end(d.io);
         while (true) {
@@ -154,9 +162,10 @@ pub const Daemon = struct {
             var stream = (try d.acceptWithin(&pending, wait)) orelse continue;
             defer stream.deinit(d.io);
             if (try d.serveOne(stream.borrow().*) == .exit) {
-                // The socket goes before the client hears the end, as
-                // git's daemon removes it at exit and only then closes.
-                d.stopListening();
+                // The socket and what is held go before the client hears
+                // the end, as git's daemon removes the one at exit and only
+                // then closes.
+                d.end();
                 return;
             }
         }
@@ -412,7 +421,8 @@ fn answer(w: *Io.Writer, e: *const Session, authtype_asked: bool) Io.Writer.Erro
 /// Daemons on tasks of this process, for as long as it runs: the
 /// `cache.Starter` that serves a caller with no daemon process of its own.
 /// A daemon that ends -- `exit`, nothing held, a request git's dies on --
-/// removes and closes its socket, and stays listed until `deinit`.
+/// removes and closes its socket, wipes what it holds, and stays listed,
+/// empty, until `deinit`.
 pub const InProcess = struct {
     pub const Error = cache.StartError;
 
@@ -541,6 +551,46 @@ test "a daemon that ends lets go of a client it never accepted, whether its time
             try expect.failure(error.InvalidCredentialAnswer, d.run());
         } else try d.run();
         try expectLetGo(io, second.borrow().*);
+    }
+}
+
+test "a daemon that ends holds no credential, whether it was told exit, it died on a request or it was canceled" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const socket = try testSocket(gpa, io, tmp.dir);
+    defer gpa.free(socket);
+    const address = try Io.net.UnixAddress.init(socket);
+    const Case = struct {
+        /// What a client asks; none, and the daemon is canceled.
+        asked: ?[]const u8 = null,
+        failure: ?RunError = null,
+    };
+    for ([_]Case{
+        .{ .asked = "action=exit\ntimeout=0\n\n" },
+        .{ .asked = "action=get\ntimeout=0\nephemeral=maybe\n\n", .failure = error.InvalidCredentialAnswer },
+        .{ .failure = error.Canceled },
+    }) |case| {
+        var d = try Daemon.listen(gpa, io, socket);
+        defer d.deinit();
+        try d.entries.ensureUnusedCapacity(gpa, 1);
+        const held = (try readRequest(gpa, "action=store\ntimeout=60\nprotocol=https\nhost=h.example\nusername=u\npassword=p\n\n")) orelse return error.TestRequestPassedOver;
+        d.entries.appendAssumeCapacity(.{ .item = held.session, .expiration = d.now() + 3600 });
+        const ended = if (case.asked) |text| ended: {
+            var client = try reactor.net.connectUnix(io, &address);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            var w = client.borrow().writer(io, &buf);
+            try w.interface.writeAll(text);
+            try w.interface.flush();
+            break :ended d.run();
+        } else ended: {
+            var running = try io.concurrent(Daemon.run, .{&d});
+            break :ended running.cancel(io);
+        };
+        if (case.failure) |want| try expect.failure(want, ended) else try ended;
+        try expect.equal(@as(usize, 0), d.entries.items.len);
     }
 }
 
