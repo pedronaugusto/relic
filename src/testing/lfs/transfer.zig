@@ -4,9 +4,8 @@
 //!
 //! It is started as `<helper> --root=<dir> --log=<dir> [--user=<name>]
 //! [--no-version] [--lock-cursors=<a,b,...>]
-//! [--long-answer=<args|lines|version>] [--refuse-batch=<bytes>] <path>
-//! <operation>`. The repository
-//! is `<root>/<path>`, made bare when there is none; its objects are kept in
+//! [--long-answer=<args|lines|version>] [--refuse-batch=<bytes>]
+//! [--long-object=<bytes>] <path> <operation>`. The repository is `<root>/<path>`, made bare when there is none; its objects are kept in
 //! `<root>/lfs-objects`, a `lfs.server.Directory`, and its locks where the
 //! server keeps them. Every connection is `--user`, and takes locks at
 //! 2026-09-24T10:00:00Z. Batch answers name each object's
@@ -20,7 +19,8 @@
 //! `--long-answer` answers whatever is asked once the version is agreed with
 //! eighty megabytes of arguments, or of lines; or, for `version`, answers
 //! the version so. `--refuse-batch` answers a batch 403, its reason that
-//! many bytes long.
+//! many bytes long, and `--long-object` a `get-object` with that many bytes
+//! whatever the object's size, which it states as it is.
 //!
 //! Every request is written to a file in the `--log` directory on the way
 //! out, one file per connection: the command, its arguments sorted, and its
@@ -126,6 +126,13 @@ pub fn main(init: std.process.Init) !void {
             try session.status(403, &.{}, &.{reason});
             continue;
         };
+        if (options.long_object) |length| if (std.mem.startsWith(u8, req.command, "get-object ")) {
+            const oid = req.command["get-object ".len..];
+            const size = (try directory.store().size(io, relative, oid[0..64])) orelse return error.FileNotFound;
+            // A client that has had enough closes the pipe.
+            longObject(&out.interface, size, length) catch return;
+            continue;
+        };
         if (!try session.answer(gpa, req)) return;
     }
 }
@@ -205,9 +212,26 @@ fn longAnswer(out: *Io.Writer, part: []const u8) !void {
     try out.flush();
 }
 
+/// A `get-object`'s answer that says `size` and sends `length` bytes.
+fn longObject(out: *Io.Writer, size: u64, length: usize) !void {
+    const piece: [32_000]u8 = @splat('x');
+    var line: [32]u8 = undefined;
+    try pkt_line.write(out, "status 200\n");
+    try pkt_line.write(out, try std.mem.print(&line, "size={d}\n", .{size}));
+    try pkt_line.delim(out);
+    var left = length;
+    while (left != 0) {
+        const n = @min(left, piece.len);
+        try pkt_line.write(out, piece[0..n]);
+        left -= n;
+    }
+    try pkt_line.flush(out);
+    try out.flush();
+}
+
 /// What the helper was started with: `--root=`, `--log=`, `--user=`,
-/// `--lock-cursors=`, `--long-answer=`, `--refuse-batch=` and
-/// `--no-version`, then the repository's path and the operation.
+/// `--lock-cursors=`, `--long-answer=`, `--refuse-batch=`,
+/// `--long-object=` and `--no-version`, then the repository's path and the operation.
 const Options = struct {
     root: []const u8 = ".",
     log_dir: ?[]const u8 = null,
@@ -216,6 +240,7 @@ const Options = struct {
     lock_cursors: ?[]const u8 = null,
     long_answer: ?[]const u8 = null,
     refuse_batch: ?usize = null,
+    long_object: ?usize = null,
     path: []const u8 = "",
     operation: []const u8 = "",
 
@@ -235,6 +260,8 @@ const Options = struct {
                 options.long_answer = arg["--long-answer=".len..];
             } else if (std.mem.startsWith(u8, arg, "--refuse-batch=")) {
                 options.refuse_batch = try std.fmt.parseInt(usize, arg["--refuse-batch=".len..], 10);
+            } else if (std.mem.startsWith(u8, arg, "--long-object=")) {
+                options.long_object = try std.fmt.parseInt(usize, arg["--long-object=".len..], 10);
             } else if (std.mem.eql(u8, arg, "--no-version")) {
                 options.offer_version = false;
             } else try rest.append(gpa, arg);

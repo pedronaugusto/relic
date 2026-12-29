@@ -82,6 +82,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An LFS object longer than its pointer says is refused over git-lfs-transfer after one byte too many, as over HTTP, and the conversation ends there.
 - relic's own Git LFS filter keeps a pointer as it is only below 1024 bytes, as git-lfs does: a longer file that begins with one is content, stored as an object and replaced by its pointer.
 - An LFS transfer ends within `relic_lfs.api.Options.agent_end_limit` of its last object whatever its custom transfer agents do: all are told `terminate` at once, and one still running when the time is up is stopped.
 - An LFS download that goes on from a `<oid>.part` keeps what it holds however the attempt ends: a cancel, a lost connection or a full disk leaves it for the next one, and only bytes found not to be the object's are thrown away. One that already holds the whole object has its name checked and asks the server for nothing.

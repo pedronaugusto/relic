@@ -525,6 +525,46 @@ test "a batch refused with a reason longer than a message says its status and th
     try testing.expect(std.mem.startsWith(u8, outcome.results[0].message.?, "batch response: status 403 from server (rrrr"));
 }
 
+test "an object longer than its pointer says is refused over git-lfs-transfer as it comes, with nothing kept" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var s = try Ssh.init("--long-object=1048576");
+    defer s.deinit();
+    const contents = [_][]const u8{ "the first of two\n", "the second of two\n" };
+    var d = try s.repo("ours", &.{ .{ "a.bin", contents[0] }, .{ "b.bin", contents[1] } });
+    defer d.close(io);
+    var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+    defer repo.deinit(io);
+    {
+        const server = try t.openServer(s.fx, &repo);
+        defer server.deinit(io);
+        var objects: [contents.len]lfstransfer.Object = undefined;
+        for (contents, &objects) |content, *o| o.* = .{ .oid = testlfs.sha256Hex(content), .size = content.len };
+        var uploaded = try lfstransfer.upload(io, server, &objects, .{});
+        defer uploaded.deinit();
+        try t.expectNoFailures(&uploaded);
+    }
+    try t.emptyStore(s.fx, d);
+    free(try s.take());
+    {
+        const server = try t.openServer(s.fx, &repo);
+        defer server.deinit(io);
+        var fetched = try lfstransfer.fetch(io, server, &repo, .{});
+        defer fetched.deinit();
+        try expect.equal(@as(usize, contents.len), fetched.failures());
+        for (fetched.results) |r| try testing.expectEqualStrings("the server sent more than the object's size", r.message.?);
+    }
+    // The second is asked for at once on a conversation of its own: on the
+    // first one's it would fail, and be tried again with a batch more.
+    const down = try s.take();
+    defer free(down);
+    try expect.equal(@as(usize, 1), std.mem.count(u8, down[0], "> batch\n"));
+    try expect.equal(@as(usize, contents.len), std.mem.count(u8, down[0], "> get-object "));
+    const listing = try t.storeListing(s.fx, d);
+    defer gpa.free(listing);
+    try testing.expectEqualStrings("", listing);
+}
+
 test "an answer with more arguments or lines than a client keeps ends the conversation" {
     const gpa = testing.allocator;
     const io = testing.io;

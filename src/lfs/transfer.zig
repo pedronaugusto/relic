@@ -2121,13 +2121,21 @@ fn attemptDownloadSsh(moved: *Moved, t: *lfsssh.Transfer, worker: usize, r: *Res
         return .{ .fail = "the server's answer gave a size that is not one" };
     };
     var data: SshData = .init(conn, state);
-    var counting: Counting = .init(&data.interface, moved);
+    // One byte past the object says there is more, and no other is stored.
+    var bounded = data.interface.limited(.limited64(r.size +| 1), &.{});
+    var counting: Counting = .init(&bounded.interface, moved);
     const pointer: lfs.Pointer = .{ .oid = r.oid, .size = r.size };
     const installed = state.server.store().install(io, &counting.interface, &pointer);
     counting.flush();
     if (data.failed) |err| return sshRetry(state, err);
     const attempt: Attempt = if (installed) |_| .ok else |err| switch (err) {
-        error.LfsObjectMismatch => .{ .fail = "the bytes the server sent are not the object" },
+        error.LfsObjectMismatch => mismatch: {
+            if (bounded.remaining != .nothing) break :mismatch .{ .fail = "the bytes the server sent are not the object" };
+            // However much is still to come is not read for the next
+            // answer: the next request starts another conversation.
+            conn.ended = true;
+            return .{ .fail = too_long };
+        },
         error.ReadFailed => .{ .retry = .{ .message = "the download broke off" } },
         // Nothing more is asked after one of these, so what the server has
         // still to send is not read for it.
