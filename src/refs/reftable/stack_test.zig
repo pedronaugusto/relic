@@ -1159,6 +1159,50 @@ test "a ref past the first block of the top of a table's index is read, in a tab
     try expect.equal(@as(usize, 400), tags.entries.len);
 }
 
+test "a symbolic ref to a ref with a name of more than a kilobyte is updated and logged, as git does it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var git = try testgit.Repo.init(gpa, io, &.{"--ref-format=reftable"});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    const long = "refs/heads/" ++ @as([1200]u8, @splat('n'));
+    const text = try git.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(text);
+    const tip = try hash_mod.Oid.parse(.sha1, text);
+    const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    {
+        var tx = repo.beginRefs(null);
+        defer tx.deinit(io);
+        try tx.create(long, .{ .direct = tip });
+        try tx.commit(io, null);
+    }
+    // The line of `HEAD`'s log takes what the long name resolves to.
+    {
+        var tx = repo.beginRefs(null);
+        defer tx.deinit(io);
+        try tx.change("HEAD", .{ .symbolic = long }, .any, .{ .no_deref = true });
+        try tx.commit(io, .{ .who = who, .message = "to the long name", .policy = .standard });
+    }
+    // And so does what an edit of `HEAD` itself expects of it.
+    {
+        var tx = repo.beginRefs(null);
+        defer tx.deinit(io);
+        try tx.change("HEAD", .{ .direct = tip }, .{ .matches = tip }, .{ .no_deref = true });
+        try tx.prepare(io);
+        tx.abort(io);
+    }
+    const at = try git.line(io, &.{ "symbolic-ref", "HEAD" });
+    defer gpa.free(at);
+    try std.testing.expectEqualStrings(long, at);
+    const logged = try git.line(io, &.{ "reflog", "-1", "--format=%H %gs", "HEAD" });
+    defer gpa.free(logged);
+    const want = try gpa.print("{s} to the long name", .{text});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, logged);
+}
+
 test "refs with names too long for two to share a block are written, and git reads them" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

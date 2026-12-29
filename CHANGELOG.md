@@ -142,6 +142,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `core.preferSymlinkRefs`, a ref written as a symbolic link is there whenever its update is canceled: the old one, or the new one with the cancel kept for the task.
 - `refs.Transaction.delete` deletes a ref with a bad name, such as `refs/heads/a..b`, as `git update-ref -d` does, and as `refs.Store.deleteRefs` does.
 - `core.logAllRefUpdates` is read as git reads it: `always`, or any of git's booleans, a name with no value and an integer among them. Any other value refuses the repository with `error.NotABoolean`.
+- In a reftable, a symbolic ref that names a ref with a name of more than 1,024 bytes is updated and logged like any other, as git does it.
 
 ## [0.32.1] - 2026-12-27
 

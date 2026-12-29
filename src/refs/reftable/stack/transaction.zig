@@ -135,13 +135,14 @@ fn logRecords(gpa: Allocator, arena: Allocator, io: Io, store: anytype, name: []
 /// transaction's own new values taking precedence. `null` for a name that
 /// is not there, which is an unborn branch's shape.
 fn resolveIn(gpa: Allocator, stacks: *const Stacks, name: []const u8, pending: anytype) refs.ReadError!?Oid {
-    var buf: [1024]u8 = undefined;
+    // The target the stacks gave last, which `current` may be; one of the
+    // transaction's own values is the transaction's.
+    var owned: ?[]const u8 = null;
+    defer if (owned) |text| gpa.free(text);
     var current: []const u8 = name;
     var depth: u8 = 0;
     while (depth <= refs.max_symbolic_depth) : (depth += 1) {
         var value: ?refs.Ref = null;
-        var owned: ?[]const u8 = null;
-        defer if (owned) |o| gpa.free(o);
         var overridden = false;
         const Maybe = if (@TypeOf(pending) == @TypeOf(null)) ?*const struct { edits: struct { items: []const refs.Edit }, by_name: std.StringHashMapUnmanaged(usize) } else if (@typeInfo(@TypeOf(pending)) == .optional) @TypeOf(pending) else ?@TypeOf(pending);
         const maybe: Maybe = pending;
@@ -149,20 +150,16 @@ fn resolveIn(gpa: Allocator, stacks: *const Stacks, name: []const u8, pending: a
             overridden = true;
             value = tx.edits.items[at].new;
         };
-        if (!overridden) {
-            value = try readIn(gpa, stacks, current);
-            if (value) |v| switch (v) {
-                .symbolic => |t| owned = t,
-                .direct => {},
-            };
-        }
+        if (!overridden) value = try readIn(gpa, stacks, current);
         const found = value orelse return null;
         switch (found) {
             .direct => |oid| return oid,
             .symbolic => |target| {
-                if (target.len > buf.len) return error.MalformedRef;
-                @memcpy(buf[0..target.len], target);
-                current = buf[0..target.len];
+                if (!overridden) {
+                    if (owned) |text| gpa.free(text);
+                    owned = target;
+                }
+                current = target;
             },
         }
     }
