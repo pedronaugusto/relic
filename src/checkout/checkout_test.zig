@@ -3060,6 +3060,30 @@ test "a gitlink replaces what the caller last saw at its path and nothing else" 
     try wt.access(io, "sub/mine", .{});
 }
 
+test "nothing stands as it was at a path with no directory above it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try path_mod.checked("d/f", .{ .use = .worktree, .protect = .{} });
+    const was = try worktree.Standing.at(io, tmp.dir, .sha1, path);
+    try std.testing.expect(was == .absent);
+    try expect.failure(error.LocalChangesWouldBeOverwritten, was.require(io, tmp.dir, path));
+    try tmp.dir.createDirPath(io, "d");
+    try was.require(io, tmp.dir, path);
+}
+
+test "nothing stands as it was at a path whose directory has become a link" {
+    // A link needs a privilege Windows may not grant.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "elsewhere", "d", .{ .is_directory = true });
+    const path = try path_mod.checked("d/f", .{ .use = .worktree, .protect = .{} });
+    try expect.failure(error.LocalChangesWouldBeOverwritten, worktree.Standing.require(.absent, io, tmp.dir, path));
+}
+
 test "nothing is written or removed past a symbolic link in the working tree, and a forced checkout replaces the link as git's does" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

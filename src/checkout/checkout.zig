@@ -4398,7 +4398,13 @@ pub const Standing = union(enum) {
     /// Look at `path`, hashing by `kind`. A path under a symbolic link has
     /// nothing at it, being no path of the working tree.
     pub fn at(io: Io, wt: Io.Dir, kind: hash.Kind, path: safe_path.Checked) Self.Error!Standing {
-        if (!try realLeadingPath(io, wt, path.bytes)) return .absent;
+        return try reached(io, wt, kind, path) orelse .absent;
+    }
+
+    /// `at`, or `null` where one of the directories above `path` is missing
+    /// or is no directory.
+    fn reached(io: Io, wt: Io.Dir, kind: hash.Kind, path: safe_path.Checked) Self.Error!?Standing {
+        if (!try realLeadingPath(io, wt, path.bytes)) return null;
         const found = (try fs.statAt(io, wt, path.bytes)) orelse return .absent;
         return switch (found.kind) {
             .directory => .directory,
@@ -4420,7 +4426,8 @@ pub const Standing = union(enum) {
     }
 
     /// `error.LocalChangesWouldBeOverwritten` where `path` holds anything
-    /// else by now.
+    /// else by now, and where a directory above it is missing or is a link:
+    /// what is renamed to `path` then goes somewhere else.
     pub fn require(was: Standing, io: Io, wt: Io.Dir, path: safe_path.Checked) Self.Error!void {
         const kind = switch (was) {
             .file => |file| file.oid.kind,
@@ -4428,7 +4435,8 @@ pub const Standing = union(enum) {
             // No name is compared.
             .absent, .directory, .special => .sha1,
         };
-        if (!was.eql(try at(io, wt, kind, path))) return error.LocalChangesWouldBeOverwritten;
+        const is = try reached(io, wt, kind, path) orelse return error.LocalChangesWouldBeOverwritten;
+        if (!was.eql(is)) return error.LocalChangesWouldBeOverwritten;
     }
 
     /// What `path` holds once a file can be renamed to it: a directory, once
