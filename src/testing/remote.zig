@@ -314,9 +314,14 @@ pub const HttpServer = struct {
         /// does; off, every answer closes it.
         keep_alive: bool = false,
         /// Under `keep_alive`, close the first connection a second request
-        /// comes on, and answer nothing, as a server does whose wait for it
-        /// had just run out.
-        hang_up: bool = false,
+        /// comes on, and answer nothing.
+        hang_up: enum {
+            never,
+            /// As a server does whose wait for it had just run out.
+            at_once,
+            /// The request is carried out first: its answer is lost.
+            carried_out,
+        } = .never,
         /// Serve upload-pack with this program — relic's own — as git's
         /// HTTP backend runs one, rather than with `git http-backend`.
         upload_pack: ?[]const u8 = null,
@@ -455,7 +460,7 @@ pub const HttpServer = struct {
     fn hangsUp(s: *HttpServer) bool {
         s.log_mutex.lockUncancelable(s.io);
         defer s.log_mutex.unlock(s.io);
-        if (!s.options.hang_up or s.hung_up != 0) return false;
+        if (s.options.hang_up == .never or s.hung_up != 0) return false;
         s.hung_up += 1;
         return true;
     }
@@ -488,7 +493,12 @@ pub const HttpServer = struct {
         var kept = false;
         while (true) : (kept = true) {
             var request = server.receiveHead() catch return;
-            if (kept and s.hangsUp()) return;
+            if (kept and s.hangsUp()) {
+                if (s.options.hang_up == .at_once) return;
+                var nowhere: Io.Writer.Discarding = .init(&write_buffer);
+                server.out = &nowhere.writer;
+                return s.answer(&request);
+            }
             s.answering(.one_more);
             defer s.answering(.one_fewer);
             try s.answer(&request);

@@ -445,7 +445,7 @@ test "a request that a kept connection closes under goes once more over another,
     var served = try tmp.dir.openDir(io, "served", .{});
     defer served.close(io);
     try served.writeFile(io, .{ .sub_path = "object", .data = "its bytes" });
-    const server = try testremote.HttpServer.start(gpa, io, served, .{ .files = true, .keep_alive = true, .hang_up = true });
+    const server = try testremote.HttpServer.start(gpa, io, served, .{ .files = true, .keep_alive = true, .hang_up = .at_once });
     defer server.stop();
     const url = try server.url(gpa, "files/object");
     defer gpa.free(url);

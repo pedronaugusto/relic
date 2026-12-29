@@ -1835,6 +1835,14 @@ const Http = struct {
 
     /// Send `body` as one `POST`, again with the credential a 401 asks
     /// for, as git's `post_rpc` does, its successful answer in flight.
+    ///
+    /// Where a kept connection closes under it before a byte of the answer,
+    /// it goes once more over another, as curl sends git's. The server may
+    /// have carried the first one out. Asked twice, upload-pack changes
+    /// nothing. A push names the value each ref has, so what was carried out
+    /// is refused the second time, by the server's own look at that value:
+    /// the ref is `rejected_by_remote` with the server's reason, as git's is
+    /// `[remote rejected]`, though it holds what was pushed.
     fn postWhole(h: *Http, body: []const u8, gzipped: bool) Error!void {
         var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
         defer arena_state.deinit();
@@ -1849,6 +1857,7 @@ const Http = struct {
                 .url = url,
                 .headers = try h.headers(arena, true, authorization, gzipped),
                 .body = .{ .bytes = body },
+                .idempotent = true,
                 .diagnostics = &h.diagnostics,
             }) catch |err| return h.clientFailed(err);
             const res = &h.in_flight.?;

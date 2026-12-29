@@ -1868,15 +1868,11 @@ test "a request that a kept connection closes under goes once more over another,
     var logs: [2]?[]u8 = @splat(null);
     defer for (logs) |log| if (log) |l| gpa.free(l);
     for (&logs, 0..) |*log, who| {
-        // The first request is refused for want of the credential, and the
-        // one that carries it is hung up on.
-        const server = try testremote.HttpServer.start(gpa, io, root.dir, .{
-            .keep_alive = true,
-            .hang_up = true,
-            .basic_auth = .{ .user = "ada", .password = "secret" },
-        });
+        // The refs are asked for with a GET, and the POST after it is hung
+        // up on.
+        const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .keep_alive = true, .hang_up = .at_once });
         defer server.stop();
-        const url = try gpa.print("http://ada:secret@127.0.0.1:{d}/repo.git", .{server.port});
+        const url = try server.url(gpa, "repo.git");
         defer gpa.free(url);
         var r = try testgit.Repo.init(gpa, io, &.{});
         defer r.deinit();
@@ -1890,6 +1886,62 @@ test "a request that a kept connection closes under goes once more over another,
         try expect.equal(@as(u32, 2), server.connectionCount());
     }
     try testing.expectEqualStrings(logs[0].?, logs[1].?);
+}
+
+test "a push carried out whose answer was lost goes once more, and is told what git is told" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    for ([_][]const u8{ "HEAD:refs/heads/made", "HEAD:refs/heads/behind", ":refs/heads/behind" }) |spec| {
+        errdefer std.debug.print("push {s}\n", .{spec});
+        var root = testing.tmpDir(.{ .iterate = true });
+        defer root.cleanup();
+        try servedRepo(gpa, io, &root, 2);
+        var bare = try root.dir.openDir(io, "repo.git", .{});
+        defer bare.close(io);
+        gpa.free(try testremote.gitInput(gpa, io, bare, &.{ "config", "http.receivepack", "true" }, ""));
+        var logs: [2]?[]u8 = @splat(null);
+        defer for (logs) |log| if (log) |l| gpa.free(l);
+        var theirs: []u8 = &.{};
+        defer gpa.free(theirs);
+        for (&logs, 0..) |*log, who| {
+            // As it was before the push of the one before.
+            gpa.free(try testremote.gitInput(gpa, io, bare, &.{ "update-ref", "refs/heads/behind", "HEAD~1" }, ""));
+            gpa.free(try testremote.gitInput(gpa, io, bare, &.{ "update-ref", "-d", "refs/heads/made" }, ""));
+            const server = try testremote.HttpServer.start(gpa, io, root.dir, .{ .keep_alive = true, .hang_up = .carried_out });
+            defer server.stop();
+            const url = try server.url(gpa, "repo.git");
+            defer gpa.free(url);
+            if (who == 0) {
+                var ran = try program.run(gpa, io, .{ .environ = &env }, .{
+                    .argv = &[_][]const u8{"git"} ++ testgit.default_settings ++ [_][]const u8{ "push", "--porcelain", url, spec },
+                    .cwd = .{ .dir = .of(source.dir) },
+                    .stderr = .capture,
+                }, .{});
+                defer ran.deinit(gpa);
+                try testing.expect(!ran.succeeded());
+                theirs = try gpa.dupe(u8, ran.stdout);
+            } else {
+                var repo = try repo_mod.Repository.open(gpa, io, source.dir, .{});
+                defer repo.deinit(io);
+                var outcome = try push_mod.push(gpa, io, &repo, url, .{ .hooks = null, .who = test_who, .refspecs = &.{spec}, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+                defer outcome.deinit();
+                try expect.equal(@as(usize, 1), outcome.refs.len);
+                try expect.equal(push_mod.RefResult.Status.rejected_by_remote, outcome.refs[0].status);
+                const said = try gpa.print("[remote rejected] ({s})\n", .{outcome.refs[0].message.?});
+                defer gpa.free(said);
+                errdefer std.debug.print("relic said {s}git said\n{s}", .{ said, theirs });
+                try testing.expect(std.mem.find(u8, theirs, said) != null);
+            }
+            log.* = try server.requests(gpa);
+            try expect.equal(@as(u32, 1), server.hung_up);
+            try expect.equal(@as(u32, 2), server.connectionCount());
+        }
+        try testing.expectEqualStrings(logs[0].?, logs[1].?);
+    }
 }
 
 fn relicFetchV(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Environ.Map, v2: bool, remote: []const u8) !void {

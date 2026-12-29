@@ -167,6 +167,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `commit.branch.delete` and `commit.branch.deleteMerged` canceled once the branches are gone take their sections of the configuration too, `commit.stash.drop` of the last stash takes `refs/stash`, and `commit.notes.mergeCommit` ends the merge it has committed.
 - A command whose refs have moved in a reftable that could not be synced after it does the rest of its work and returns `error.PublishedNotDurable` last: a merge, a rebase, a stash, a fetch, a clone, a submodule's update and the others. A push that is served goes on, answers `ok` and warns the pusher.
 - `commit.stash.createAutostash` leaves no name behind, and resets nothing, where the ref that names the stash cannot be made durable. In a reftable that is `error.InputOutput`.
+- A fetch or a push whose request a kept connection closes under, before any answer, sends it once more over another, as git does. A push the server had already carried out is then refused by the server, as git's is.
 
 ## [0.32.1] - 2026-12-27
 
