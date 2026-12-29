@@ -73,6 +73,12 @@ pub const Error = error{
     SeveralUrls,
     /// "Will not delete all non-push URLs".
     LastUrl,
+    /// A remote-tracking ref that `rename` would move is damaged, its file
+    /// holding no ref or an object name of zeros, or its name one that no ref
+    /// may have; or one that `remove` would delete is damaged so that no
+    /// deletion takes it: "cannot lock ref '<name>': reference broken".
+    /// Nothing is written, and the options' `damaged` names the ref.
+    DamagedRef,
 } || remote_mod.Error || Repository.PrepareConfigError || refs_mod.Store.ReadLogError || refs_mod.TransactionError;
 
 /// How many times a call works its change out where another process writes the
@@ -210,6 +216,23 @@ pub const Setting = struct {
     path: []const u8,
 };
 
+/// Where `rename` and `remove` write the name of the ref that a `DamagedRef`
+/// is about.
+pub const Damaged = struct {
+    buffer: [512]u8 = undefined,
+    len: usize = 0,
+
+    /// The ref's full name, cut to the buffer, or empty when none is damaged.
+    pub fn name(d: *const Damaged) []const u8 {
+        return d.buffer[0..d.len];
+    }
+
+    fn set(d: *Damaged, text: []const u8) void {
+        d.len = @min(text.len, d.buffer.len);
+        @memcpy(d.buffer[0..d.len], text[0..d.len]);
+    }
+};
+
 /// Which remote `rename` renames, and to what.
 pub const RenameInputs = struct { old: []const u8, new: []const u8 };
 
@@ -219,6 +242,8 @@ pub const RenameOptions = struct {
     who: object.Signature,
     /// Told of the refs by `reference-transaction`, or `null` for no hook.
     hooks: ?*hooks.Runner,
+    /// Given the name of the ref that a `DamagedRef` is about.
+    damaged: ?*Damaged = null,
 };
 
 /// What `rename` did beside renaming the section.
@@ -264,8 +289,9 @@ pub const Renamed = struct {
 /// one ref. git renames.
 ///
 /// An old name the configuration does not have is `NoSuchRemote`, and one
-/// whose section in `config` no edit finds `RemoteNotInConfig`; either way
-/// nothing is written.
+/// whose section in `config` no edit finds `RemoteNotInConfig`. A damaged ref
+/// under `refs/remotes/<old>/` has no value to move and is `DamagedRef`, where
+/// git stops halfway. In each of these nothing is written.
 ///
 /// Where the refs cannot be written once the configuration is, the remote has
 /// its new name, and the refs that did not move stand under
@@ -334,7 +360,7 @@ fn renameOnce(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, o
         return renamed;
     }
 
-    var moving: Moving = .{ .store = repo.refStore(), .gpa = gpa, .arena = arena, .who = options.who };
+    var moving: Moving = .{ .store = repo.refStore(), .gpa = gpa, .arena = arena, .who = options.who, .damaged = options.damaged };
     try moving.plan(io, inputs);
     // Before the transaction, so that its lock, which is the logs' own in a
     // reftable, is given up by the time they are taken away.
@@ -382,6 +408,7 @@ const Moving = struct {
     gpa: Allocator,
     arena: Allocator,
     who: object.Signature,
+    damaged: ?*Damaged,
     refs: std.ArrayList(One) = .empty,
     /// The new names whose log this call wrote.
     made: std.ArrayList([]const u8) = .empty,
@@ -393,7 +420,8 @@ const Moving = struct {
     /// Every ref under the old name with what it will be under the new,
     /// `RefAlreadyExists` where a ref has the new name, and
     /// `RefNameConflict` where a new name is a directory of a ref that is
-    /// there or has one for its own: a remote nested in itself.
+    /// there or has one for its own: a remote nested in itself. A damaged ref
+    /// is there as any other is, and one under the old name is `DamagedRef`.
     fn plan(m: *Moving, io: Io, names: RenameInputs) Self.Error!void {
         const from = try m.arena.print("refs/remotes/{s}/", .{names.old});
         const to = try m.arena.print("refs/remotes/{s}/", .{names.new});
@@ -414,6 +442,13 @@ const Moving = struct {
                 else
                     try m.arena.dupe(u8, target) },
             } });
+        }
+        for (listing.broken) |broken| {
+            if (std.mem.startsWith(u8, broken.name, from)) {
+                if (m.damaged) |damaged| damaged.set(broken.name);
+                return error.DamagedRef;
+            }
+            try there.put(m.arena, try m.arena.dupe(u8, broken.name), {});
         }
         for (m.refs.items) |ref| {
             if (there.contains(ref.new)) return error.RefAlreadyExists;
@@ -489,6 +524,8 @@ const Moving = struct {
 pub const RemoveOptions = struct {
     /// Told of the refs by `reference-transaction`, or `null` for no hook.
     hooks: ?*hooks.Runner,
+    /// Given the name of the ref that a `DamagedRef` is about.
+    damaged: ?*Damaged = null,
 };
 
 /// What `remove` did beside removing the section.
@@ -522,6 +559,11 @@ pub const Removed = struct {
 /// `.merge` goes with the last `.remote` that `config` gives its branch. A
 /// branch with several loses them all, where git leaves them for a remote that
 /// is gone.
+///
+/// A damaged ref goes with the others where its name is one no ref may have or
+/// its file holds an object name of zeros, as in git. One whose file holds no
+/// ref is `DamagedRef`: git deletes no such ref, and takes the settings of the
+/// branches before it finds out.
 ///
 /// A name the configuration does not have is `NoSuchRemote`, and one whose
 /// section in `config` no edit finds `RemoteNotInConfig`. The refs are locked
@@ -557,15 +599,20 @@ fn removeOnce(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, optio
     {
         var listing = try repo.refStore().list(gpa, io, "refs/");
         defer listing.deinit();
-        for (listing.entries) |entry| {
-            if (try own.sourceOf(arena, entry.name) == null) continue;
+        var found: std.ArrayList([]const u8) = .empty;
+        for (listing.entries) |entry| try found.append(arena, entry.name);
+        const sound = found.items.len;
+        for (listing.broken) |broken| try found.append(arena, broken.name);
+        for (found.items, 0..) |ref, i| {
+            if (try own.sourceOf(arena, ref) == null) continue;
             const shared = for (others.items) |*other| {
-                if (try other.sourceOf(arena, entry.name) != null) break true;
+                if (try other.sourceOf(arena, ref) != null) break true;
             } else false;
             if (shared) continue;
-            if (std.mem.startsWith(u8, entry.name, "refs/remotes/")) {
-                try doomed.append(arena, try arena.dupe(u8, entry.name));
-            } else if (std.mem.cutPrefix(u8, entry.name, "refs/heads/")) |branch| {
+            if (std.mem.startsWith(u8, ref, "refs/remotes/")) {
+                if (i >= sound) try expectDeletable(gpa, io, repo, ref, options.damaged);
+                try doomed.append(arena, try arena.dupe(u8, ref));
+            } else if (std.mem.cutPrefix(u8, ref, "refs/heads/")) |branch| {
                 try kept.append(arena, try arena.dupe(u8, branch));
             }
         }
@@ -605,6 +652,26 @@ fn removeOnce(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, optio
     _ = try write.commit(io);
     removed.arena = arena_state.state;
     return removed;
+}
+
+/// `DamagedRef`, named in `damaged`, where no deletion takes `ref`, a ref the
+/// store lists as broken: one of it alone is prepared and given up, which is
+/// told to no hook.
+fn expectDeletable(gpa: Allocator, io: Io, repo: *Repository, ref: []const u8, damaged: ?*Damaged) Self.Error!void {
+    var tx = repo.refStore().begin(gpa, null);
+    defer tx.deinit(io);
+    prepareDeletion(&tx, io, ref) catch |err| switch (err) {
+        error.MalformedRef, error.InvalidRefName => {
+            if (damaged) |d| d.set(ref);
+            return error.DamagedRef;
+        },
+        else => |e| return e,
+    };
+}
+
+fn prepareDeletion(tx: *refs_mod.Transaction, io: Io, ref: []const u8) refs_mod.TransactionError!void {
+    try tx.change(ref, null, .any, .{ .no_deref = true });
+    try tx.prepare(io);
 }
 
 /// What `setUrl` does with a remote's URLs.

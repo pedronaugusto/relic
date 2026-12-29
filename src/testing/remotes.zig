@@ -897,6 +897,105 @@ test "a call that finds the configuration written anew each time it goes to chan
     }
 }
 
+/// A file under `refs/` that holds no ref, or stands under a name none may
+/// have.
+const DamagedFile = struct { ref: []const u8, holds: []const u8 };
+
+const zeros = "0000000000000000000000000000000000000000\n";
+
+/// `change` is `DamagedRef` in the files format with `file` there, names it, and
+/// leaves it and the configuration, refs and logs as they were.
+fn expectDamaged(file: DamagedFile, change: enum { rename, remove }) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    errdefer std.debug.print("{t} with {s} holding \"{s}\"\n", .{ change, file.ref, file.holds });
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    const path = try std.mem.concat(gpa, u8, &.{ ".git/", file.ref });
+    defer gpa.free(path);
+    try pair.ours.writeFile(io, path, file.holds);
+    const before = try stateOf(gpa, io, pair.ours.dir);
+    defer gpa.free(before);
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var damaged: remotes.Damaged = .{};
+        switch (change) {
+            .rename => try expect.failure(error.DamagedRef, remotes.rename(gpa, io, &repo, .{ .old = "origin", .new = "up" }, .{ .who = who, .hooks = null, .damaged = &damaged })),
+            .remove => try expect.failure(error.DamagedRef, remotes.remove(gpa, io, &repo, "origin", .{ .hooks = null, .damaged = &damaged })),
+        }
+        try std.testing.expectEqualStrings(file.ref, damaged.name());
+    }
+    const after = try stateOf(gpa, io, pair.ours.dir);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    const held = try pair.ours.readFile(io, path);
+    defer gpa.free(held);
+    try std.testing.expectEqualStrings(file.holds, held);
+}
+
+test "a tracking ref whose file holds no ref keeps its remote from being removed, and is named" {
+    for ([_]DamagedFile{
+        .{ .ref = "refs/remotes/origin/bad", .holds = "" },
+        .{ .ref = "refs/remotes/origin/bad", .holds = "no ref\n" },
+        .{ .ref = "refs/remotes/origin/b..d", .holds = "" },
+    }) |file| try expectDamaged(file, .remove);
+}
+
+test "a damaged tracking ref keeps its remote from being renamed, and is named" {
+    for ([_]DamagedFile{
+        .{ .ref = "refs/remotes/origin/bad", .holds = "" },
+        .{ .ref = "refs/remotes/origin/bad", .holds = "no ref\n" },
+        .{ .ref = "refs/remotes/origin/bad", .holds = zeros },
+        .{ .ref = "refs/remotes/origin/b..d", .holds = zeros },
+    }) |file| try expectDamaged(file, .rename);
+}
+
+test "a damaged ref under a new name is there as any other is, and refuses the rename" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    try pair.ours.writeFile(io, ".git/refs/remotes/up/main", "");
+    const before = try stateOf(gpa, io, pair.ours.dir);
+    defer gpa.free(before);
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        try expect.failure(error.RefAlreadyExists, remotes.rename(gpa, io, &repo, .{ .old = "origin", .new = "up" }, .{ .who = who, .hooks = null }));
+    }
+    const after = try stateOf(gpa, io, pair.ours.dir);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a removal takes the damaged tracking refs that git deletes, one of zeros and one of a bad name" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    const damaged = [_][]const u8{ ".git/refs/remotes/origin/bad", ".git/refs/remotes/origin/b..d" };
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| {
+        const tip = try r.line(io, &.{ "rev-parse", "main" });
+        defer gpa.free(tip);
+        for (damaged, [_][]const u8{ zeros, tip }) |path, holds| try r.writeFile(io, path, holds);
+    }
+    try pair.git.exec(io, &.{ "remote", "remove", "origin" });
+    {
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        try removes("origin", 5, &.{})(gpa, io, &repo);
+    }
+    try expectSame(&pair, io);
+    for (damaged) |path| if (try pair.ours.readOptional(io, path)) |held| {
+        gpa.free(held);
+        return error.TestUnexpectedResult;
+    };
+}
+
 test "a remote's HEAD that no ref can be named after leaves no remote behind" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
