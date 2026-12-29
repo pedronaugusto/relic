@@ -17,7 +17,9 @@
 //! again from what it says then, so a call answers as it would have had the
 //! other come first: a remote that is gone by then is `NoSuchRemote`, one
 //! that is there `RemoteExists`, a URL that is gone `NoSuchUrl` and one that
-//! is the last by then `LastUrl`.
+//! is the last by then `LastUrl`. The names and URLs a call is given may be
+//! ones the repository's configuration lent, as `Config.subsections` lends
+//! them: they are copied before it is read again.
 //!
 //! Reading a remote is `transport.remote`'s, and reaching one is a
 //! `transport.Session`'s: nothing here goes to the network.
@@ -131,8 +133,17 @@ pub const AddInputs = struct { name: []const u8, url: []const u8 };
 /// git's `-f`. A remote that the repository's configuration says anything of
 /// by the time the new one is written is `RemoteExists`.
 pub fn add(gpa: Allocator, io: Io, repo: *Repository, inputs: AddInputs, options: AddOptions) Self.Error!void {
+    var kept: std.heap.ArenaAllocator = .init(gpa);
+    defer kept.deinit();
+    const arena = kept.allocator();
+    const own: AddInputs = .{ .name = try arena.dupe(u8, inputs.name), .url = try arena.dupe(u8, inputs.url) };
+    var given = options;
+    const track = try arena.alloc([]const u8, options.track.len);
+    for (options.track, track) |branch, *copy| copy.* = try arena.dupe(u8, branch);
+    given.track = track;
+    if (given.head) |*head| head.branch = try arena.dupe(u8, head.branch);
     var tries: usize = 0;
-    while (true) return addOnce(gpa, io, repo, inputs, options) catch |err| {
+    while (true) return addOnce(gpa, io, repo, own, given) catch |err| {
         try orAgain(&tries, err);
         continue;
     };
@@ -300,8 +311,12 @@ pub const Renamed = struct {
 /// under the new name, and what is left under the old is the caller's to
 /// delete. No log is lost.
 pub fn rename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, options: RenameOptions) Self.Error!Renamed {
+    var kept: std.heap.ArenaAllocator = .init(gpa);
+    defer kept.deinit();
+    const arena = kept.allocator();
+    const own: RenameInputs = .{ .old = try arena.dupe(u8, inputs.old), .new = try arena.dupe(u8, inputs.new) };
     var tries: usize = 0;
-    while (true) return renameOnce(gpa, io, repo, inputs, options) catch |err| {
+    while (true) return renameOnce(gpa, io, repo, own, options) catch |err| {
         try orAgain(&tries, err);
         continue;
     };
@@ -572,8 +587,12 @@ pub const Removed = struct {
 /// refs go and `config` after them, the task not canceled from the one to the
 /// other, so a call that fails between them can be made again.
 pub fn remove(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, options: RemoveOptions) Self.Error!Removed {
+    var kept: std.heap.ArenaAllocator = .init(gpa);
+    defer kept.deinit();
+    const arena = kept.allocator();
+    const own = try arena.dupe(u8, name);
     var tries: usize = 0;
-    while (true) return removeOnce(gpa, io, repo, name, options) catch |err| {
+    while (true) return removeOnce(gpa, io, repo, own, options) catch |err| {
         try orAgain(&tries, err);
         continue;
     };
@@ -704,8 +723,17 @@ pub const UrlInputs = struct { name: []const u8, change: UrlChange };
 /// written: of two calls that each remove one of the last two, one is
 /// `LastUrl`.
 pub fn setUrl(gpa: Allocator, io: Io, repo: *Repository, inputs: UrlInputs, options: UrlOptions) Self.Error!void {
+    var kept: std.heap.ArenaAllocator = .init(gpa);
+    defer kept.deinit();
+    const arena = kept.allocator();
+    const own: UrlInputs = .{ .name = try arena.dupe(u8, inputs.name), .change = switch (inputs.change) {
+        .set => |url| .{ .set = try arena.dupe(u8, url) },
+        .add => |url| .{ .add = try arena.dupe(u8, url) },
+        .replace => |r| .{ .replace = .{ .old = try arena.dupe(u8, r.old), .new = try arena.dupe(u8, r.new) } },
+        .remove => |url| .{ .remove = try arena.dupe(u8, url) },
+    } };
     var tries: usize = 0;
-    while (true) return setUrlOnce(gpa, io, repo, inputs, options) catch |err| {
+    while (true) return setUrlOnce(gpa, io, repo, own, options) catch |err| {
         try orAgain(&tries, err);
         continue;
     };

@@ -526,16 +526,22 @@ pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInp
     var outcome: MergedOutcome = .{ .arena = .init(gpa), .deleted = &.{}, .kept = &.{} };
     errdefer outcome.arena.deinit();
     const a = outcome.arena.allocator();
+    // The configuration may have lent the names it is asked about, which it
+    // lets go of as it is read again.
+    const upstreams = try a.alloc([]const u8, inputs.upstreams.len);
+    for (inputs.upstreams, upstreams) |given, *own| own.* = try a.dupe(u8, given);
+    const patterns = try a.alloc([]const u8, inputs.branches.len);
+    for (inputs.branches, patterns) |given, *own| own.* = try a.dupe(u8, given);
     _ = try repo.refreshConfig(io, .{});
     const config = repo.configuration();
 
-    const forked = try a.alloc([]const u8, inputs.upstreams.len);
-    for (inputs.upstreams, forked) |arg, *pattern| {
+    const forked = try a.alloc([]const u8, upstreams.len);
+    for (upstreams, forked) |arg, *pattern| {
         pattern.* = (try refs_pretty.forkedPattern(a, io, repo, arg)) orelse return error.NotABranchOrPattern;
     }
     var listing = refs_pretty.Listing.init(gpa, io, repo, .{});
     defer listing.deinit();
-    try listing.collect(.{ .kinds = .{ .branches = true }, .patterns = inputs.branches, .match_as_path = false, .forked = forked });
+    try listing.collect(.{ .kinds = .{ .branches = true }, .patterns = patterns, .match_as_path = false, .forked = forked });
 
     const busy = try head_mod.checkedOutBranches(a, io, repo);
     var deletable: std.array_hash_map.String(Deleted) = .empty;

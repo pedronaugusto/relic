@@ -897,6 +897,68 @@ test "a call that finds the configuration written anew each time it goes to chan
     }
 }
 
+/// What the setting `name` holds, lent by the configuration.
+fn lent(repo: *const Repository, name: []const u8) []const u8 {
+    return repo.configuration().get(name).?;
+}
+
+fn renamesLent(gpa: std.mem.Allocator, io: Io, repo: *Repository) !void {
+    var renamed = try remotes.rename(gpa, io, repo, .{ .old = lent(repo, "names.old"), .new = lent(repo, "names.new") }, .{ .who = who, .hooks = null });
+    renamed.deinit();
+}
+
+fn removesLent(gpa: std.mem.Allocator, io: Io, repo: *Repository) !void {
+    var removed = try remotes.remove(gpa, io, repo, lent(repo, "names.old"), .{ .hooks = null });
+    removed.deinit();
+}
+
+fn addsLent(gpa: std.mem.Allocator, io: Io, repo: *Repository) !void {
+    try remotes.add(gpa, io, repo, .{ .name = lent(repo, "names.new"), .url = lent(repo, "names.url") }, .{ .track = &.{lent(repo, "names.branch")}, .head = .{ .branch = lent(repo, "names.branch"), .who = who, .hooks = null } });
+}
+
+fn setsLent(gpa: std.mem.Allocator, io: Io, repo: *Repository) !void {
+    try remotes.setUrl(gpa, io, repo, .{ .name = lent(repo, "names.old"), .change = .{ .replace = .{ .old = lent(repo, "remote.origin.url"), .new = lent(repo, "names.url") } } }, .{});
+}
+
+test "a call may be given what the configuration lent, which another process then writes" {
+    // Long enough that no allocator still has the bytes by chance.
+    const long: [6000]u8 = @splat('u');
+    const url = "https://example.com/" ++ long;
+    const Case = struct { git: []const []const u8, do: *const fn (std.mem.Allocator, Io, *Repository) anyerror!void };
+    const settings = .{ .{ "names.old", "origin" }, .{ "names.new", "other" }, .{ "names.branch", "main" }, .{ "names.url", url } };
+    for ([_]Case{
+        .{ .git = &.{ "remote", "rename", "origin", "other" }, .do = renamesLent },
+        .{ .git = &.{ "remote", "remove", "origin" }, .do = removesLent },
+        .{ .git = &.{ "remote", "add", "-t", "main", "-m", "main", "other", url }, .do = addsLent },
+        .{ .git = &.{ "remote", "set-url", "origin", url }, .do = setsLent },
+    }) |case| {
+        for ([_]bool{ false, true }) |at_lock| {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            errdefer std.debug.print("git {s} {s}{s}\n", .{ case.git[0], case.git[1], if (at_lock) " just before the lock" else "" });
+            var pair: Pair = undefined;
+            try Pair.init(gpa, io, &pair, .files, script);
+            defer pair.deinit();
+            try pair.env.put("GIT_COMMITTER_NAME", who.name);
+            try pair.env.put("GIT_COMMITTER_EMAIL", who.email);
+            inline for (settings) |setting| {
+                for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| try r.exec(io, &.{ "config", setting[0], setting[1] });
+            }
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            const other = [_][]const u8{ "config", "written.meanwhile", "yes" };
+            try pair.git.exec(io, &other);
+            try pair.git.exec(io, case.git);
+            if (!at_lock) try pair.ours.exec(io, &other);
+            var beside: WrittenMeanwhile = .init(io, .{ .other = &pair.ours, .args = &other, .times = @intFromBool(at_lock) });
+            try case.do(gpa, beside.io(), &repo);
+            if (beside.state.failure) |err| return err;
+            try expect.equal(@as(usize, 0), beside.state.times);
+            try expectSame(&pair, io);
+        }
+    }
+}
+
 /// A file under `refs/` that holds no ref, or stands under a name none may
 /// have.
 const DamagedFile = struct { ref: []const u8, holds: []const u8 };
