@@ -797,6 +797,12 @@ fn findChanges(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), keep
             }
         }
         const on_disk = try ctx.side(path, entry, .compared);
+        // One staged that `HEAD` has not, with no file: git looks for what
+        // `HEAD` has or the disk, and keeps the entry as it is staged.
+        if (on_disk == null and in_head == null) {
+            if (entry != null) found.changed = true;
+            continue;
+        }
         if (entry != null and !sameSide(on_disk, entrySide(entry))) found.changed = true;
         // An entry that only says a file will be added is in no tree.
         const recorded: ?merge.Side = if (entry) |e| (if (e.intent_to_add) null else entrySide(e)) else null;
@@ -955,6 +961,9 @@ fn workTree(ctx: *Ctx, updates: []const Update) Error!Oid {
             _ = temp.remove(u.path);
             continue;
         };
+        // An entry kept without its file has no room beside a file on the
+        // disk where a directory of its path was.
+        try temp.takeRoom(u.path);
         try temp.add(.{ .path = u.path, .oid = s.oid, .mode = s.mode });
     }
     try ctx.finishStreamed();

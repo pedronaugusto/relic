@@ -60,6 +60,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a loose object is synced unless `core.fsyncObjectFiles` is `false`, and a set `core.fsync` starts with loose objects, as git has both there. They were left unsynced.
 - The objects a merge is made again with for `log --remerge-diff` are not synced under `core.fsync`, as git passes over them: they are thrown away.
 - In a file with many lines alike, `diff.blame`, a diff with no context (`git diff -U0`) with its counts, and a merge's combined diff name the same line as new as git does. They could name another of the like lines, and `blame` its older commit.
+- A stash keeps a file staged as new whose file is gone from the disk, as git's does, and popped without its index brings it back.
 
 ## [0.32.1] - 2026-12-27
 

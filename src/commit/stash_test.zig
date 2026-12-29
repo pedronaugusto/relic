@@ -763,6 +763,79 @@ test "a stash records the file on the disk where only the index differs from HEA
     }
 }
 
+test "a stash keeps a file staged as new whose file is gone, as git's does, and brings it back" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Gone = enum { alone, changed_beside, in_directory, over_file, empty_directory_there, file_above };
+    for (try Format.all(gpa, io)) |format| for (std.enums.values(Gone)) |gone| for ([_]bool{ false, true }) |with_index| {
+        errdefer std.debug.print("{t} --index {}\n", .{ gone, with_index });
+        var twin = try Twin.create(gpa, io, format);
+        defer twin.destroy(gpa);
+        try twin.write(io, "a", "one\n");
+        try twin.write(io, "b", "one\n");
+        try twin.both(io, &.{ "add", "." });
+        try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+        const path = switch (gone) {
+            .alone, .changed_beside, .empty_directory_there => "n",
+            .in_directory, .file_above => "d/n",
+            .over_file => "a/n",
+        };
+        if (gone == .over_file) try twin.both(io, &.{ "rm", "-q", "a" });
+        try twin.write(io, path, "new\n");
+        try twin.both(io, &.{ "add", path });
+        try twin.remove(io, path);
+        for ([_]*testgit.Repo{ &twin.git, &twin.relic }) |r| switch (gone) {
+            .alone, .in_directory, .over_file => {},
+            .changed_beside => try r.writeFile(io, "b", "two\n"),
+            .empty_directory_there => try r.dir.createDir(io, "n", .default_dir),
+            .file_above => {
+                try r.dir.deleteDir(io, "d");
+                try r.writeFile(io, "d", "untracked\n");
+            },
+        };
+        var repo = try twin.open(gpa, io);
+        defer repo.deinit(io);
+        try twin.git.exec(io, &.{ "stash", "push", "-q" });
+        _ = (try stash.push(io, &repo, .{ .who = who, .grants = .none })).?;
+        try twin.expectSame(io, &.{ "rev-parse", "stash", "stash^2", "stash^{tree}" });
+        if (gone == .file_above) continue;
+        const paths = [_][]const u8{ "b", path };
+        try twin.expectSameState(io, paths[0..1]);
+        try twin.git.exec(io, if (with_index) &.{ "stash", "pop", "-q", "--index" } else &.{ "stash", "pop", "-q" });
+        var popped = try stash.pop(io, &repo, 0, .{ .who = who, .index = with_index, .grants = .none });
+        defer popped.deinit();
+        try twin.expectSameState(io, &paths);
+        const back = try twin.relic.readFile(io, path);
+        defer gpa.free(back);
+        try testing.expectEqualStrings("new\n", back);
+    };
+}
+
+test "a stash takes a file standing where a directory of a file staged as new was, and not both" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var twin = try Twin.create(gpa, io, .files);
+    defer twin.destroy(gpa);
+    try twin.write(io, "a", "one\n");
+    try twin.both(io, &.{ "add", "." });
+    try twin.both(io, &.{ "commit", "-q", "-m", "base" });
+    try twin.both(io, &.{ "rm", "-q", "a" });
+    try twin.write(io, "a/n", "new\n");
+    try twin.both(io, &.{ "add", "a" });
+    const git = &twin.relic;
+    try git.dir.deleteTree(io, "a");
+    try git.writeFile(io, "a", "a file again\n");
+    var repo = try twin.open(gpa, io);
+    defer repo.deinit(io);
+    _ = (try stash.push(io, &repo, .{ .who = who, .grants = .none })).?;
+    try git.exec(io, &.{ "fsck", "--no-progress" });
+    for ([_][2][]const u8{ .{ "stash", "a\n" }, .{ "stash^2", "a/n\n" } }) |each| {
+        const names = try git.run(io, &.{ "ls-tree", "-r", "--name-only", each[0] });
+        defer gpa.free(names);
+        try testing.expectEqualStrings(each[1], names);
+    }
+}
+
 test "a stash that does not hold what stands where a file goes back is refused before anything changes" {
     const gpa = testing.allocator;
     const io = testing.io;
