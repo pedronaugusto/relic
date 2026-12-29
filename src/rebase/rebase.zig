@@ -3663,12 +3663,12 @@ fn commitStagedChanges(r: *Run) Error!void {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(text));
+    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     {
-        // Once `HEAD` has moved a cancel waits until nothing says there is
+        // `HEAD` has moved: a cancel waits until nothing says there is
         // something to commit still.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
         try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
         try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
         try state_file.remove(io, repo.gitDirectory(), "SQUASH_MSG");
@@ -3765,11 +3765,11 @@ fn amendFinalFixup(r: *Run, h: head_mod.Head, final: FinalFixup) Error!void {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(cleaned));
+    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     {
-        // A cancel waits here too, once `HEAD` has moved.
+        // `HEAD` has moved: a cancel waits here too.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
         try r.removeState("amend");
         try repo.refStore().special().delete(io, .merge_head);
     }

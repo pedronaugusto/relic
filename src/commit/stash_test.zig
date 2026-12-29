@@ -24,6 +24,8 @@ const object = @import("../object/object.zig");
 const Oid = @import("../hash/hash.zig").Oid;
 const Repository = @import("../repo/repo.zig").Repository;
 const program = @import("../process.zig").program;
+const testing_io = @import("../testing/io.zig");
+const settle = @import("../testing/every_cancel.zig").settle;
 
 const who: object.Signature = .{
     .name = "Fixture",
@@ -589,6 +591,53 @@ test "a pop and a drop take out the stash they were asked for, whatever was push
         defer gpa.free(named);
         try testing.expect((try Oid.parse(.sha1, named)).eql(theirs));
     }
+}
+
+test "the only stash dropped, canceled at any step, goes with the ref that names it, or stays whole" {
+    const Drop = struct {
+        fixture: *testgit.Repo,
+        copy: ?testgit.Repo = null,
+
+        pub fn setUp(d: *@This(), _: *shakedown.FaultIo) !void {
+            d.copy = try testgit.Repo.copyOfUnrefreshed(testing.allocator, testing.io, d.fixture);
+            try settle(testing.io, &d.copy.?);
+        }
+        pub fn tearDown(d: *@This()) void {
+            if (d.copy) |*copy| copy.deinit();
+            d.copy = null;
+        }
+        pub fn run(d: *@This(), io: Io) !void {
+            var repo = try Repository.open(testing.allocator, io, d.copy.?.dir, .{});
+            defer repo.deinit(io);
+            _ = try stash.drop(io, &repo, 0, .{ .hooks = null });
+        }
+        pub fn check(d: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            const io = testing.io;
+            try testing_io.cancelKept(run_io, result, injected);
+            var repo = try Repository.open(testing.allocator, io, d.copy.?.dir, .{});
+            defer repo.deinit(io);
+            const named = try repo.refStore().readOid(testing.allocator, io, "refs/stash") != null;
+            var listed = try stash.list(io, &repo);
+            defer listed.deinit();
+            try expect.equal(@as(usize, if (named) 1 else 0), listed.entries.len);
+            if (result) |_| try testing.expect(!named) else |_| {}
+        }
+    };
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = testing.allocator;
+            const io = testing.io;
+            var fixture = try testgit.Repo.init(gpa, io, format.initArgs());
+            defer fixture.deinit();
+            try fixture.writeFile(io, "a", "one\n");
+            try fixture.exec(io, &.{ "add", "a" });
+            try fixture.exec(io, &.{ "commit", "-q", "-m", "one" });
+            try fixture.writeFile(io, "a", "two\n");
+            try fixture.exec(io, &.{ "stash", "push", "-q" });
+            var drop: Drop = .{ .fixture = &fixture };
+            try testing_io.everyCancel(gpa, io, &drop);
+        }
+    }.f);
 }
 
 test "stashes pushed and dropped here are git's list: two pushes keep both, the oldest, the newest and the last dropped" {

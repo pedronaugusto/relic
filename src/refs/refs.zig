@@ -2779,14 +2779,18 @@ pub const Transaction = struct {
     /// a file of its own may be the old one, since its bytes are synced and
     /// its name is not, as git leaves it.
     ///
-    /// An error after installation begins may leave a committed prefix;
+    /// A cancel ends it, and `prepare`, which waits for the locks and runs
+    /// the hook, before any ref has moved. From the first one's move until
+    /// the last one's a cancel waits, and is kept for the task's next
+    /// cancelation point: `error.Canceled` says that nothing has moved.
+    ///
+    /// Another error after installation begins may leave a committed prefix;
     /// callers must reread every affected ref. `PublishedNotDurable` is
     /// none of those: every ref has moved, the hook has heard `committed`,
     /// and only whether the move outlasts a power cut is not known. In a
     /// reftable every ref of a stack moves at once, when its list is
-    /// replaced; a cancel from then on is kept for the task's next
-    /// cancelation point, and a compaction after it that fails is no error
-    /// of the transaction's.
+    /// replaced, and a compaction after it that fails is no error of the
+    /// transaction's.
     ///
     /// A deletion also removes the ref from `packed-refs`, because a packed
     /// entry left behind is a ref that comes back, and removes the ref's
@@ -2816,25 +2820,14 @@ pub const Transaction = struct {
         // reference stays referenced; then each deleted ref's log, then its
         // packed entry, then its loose file, each while its lock is held,
         // so a writer waiting on a lock never has its ref removed after it.
-        try tx.install(io, log);
-        for (tx.edits.items) |edit| {
-            if (edit.via != null or edit.new != null or edit.rejected) continue;
-            try reflog.delete(tx.gpa, io, tx.store.dirFor(edit.name), edit.name);
-        }
-        if (tx.packed_rewrite) try tx.removeFromPacked(io);
+        // A hook between or after them can be canceled: `announceSettled`
+        // puts the cancel back.
+        try tx.moveRefs(io, log);
         if (tx.packed_announced) {
             tx.packed_announced = false;
             tx.announceSettled(io, .committed, true);
         }
-        for (tx.edits.items) |edit| {
-            if (edit.via != null or edit.new != null or edit.rejected) continue;
-            tx.store.dirFor(edit.name).deleteFile(io, edit.name) catch |err| switch (err) {
-                // Packed alone, a directory of other refs, or one they were
-                // in, at its name.
-                error.FileNotFound, error.IsDir => {},
-                else => |e| return e,
-            };
-        }
+        try tx.removeLoose(io);
 
         tx.finished = true;
         tx.releaseLocks(io);
@@ -2847,6 +2840,34 @@ pub const Transaction = struct {
         // The refs have moved; a hook failing now changes nothing, and its
         // status is not an error of the transaction's.
         if (tx.hooks != null) tx.announceSettled(io, .committed, false);
+    }
+
+    /// Every update in place, and the logs and packed entries of the deleted
+    /// refs gone, with cancels held off.
+    fn moveRefs(tx: *Transaction, io: Io, log: ?LogMessage) TransactionError!void {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try tx.install(io, log);
+        for (tx.edits.items) |edit| {
+            if (edit.via != null or edit.new != null or edit.rejected) continue;
+            try reflog.delete(tx.gpa, io, tx.store.dirFor(edit.name), edit.name);
+        }
+        if (tx.packed_rewrite) try tx.removeFromPacked(io);
+    }
+
+    /// The loose files of the deleted refs gone, with cancels held off.
+    fn removeLoose(tx: *Transaction, io: Io) TransactionError!void {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        for (tx.edits.items) |edit| {
+            if (edit.via != null or edit.new != null or edit.rejected) continue;
+            tx.store.dirFor(edit.name).deleteFile(io, edit.name) catch |err| switch (err) {
+                // Packed alone, a directory of other refs, or one they were
+                // in, at its name.
+                error.FileNotFound, error.IsDir => {},
+                else => |e| return e,
+            };
+        }
     }
 
     /// The objects written before this transaction, durable before the first
@@ -2903,11 +2924,9 @@ pub const Transaction = struct {
 
     /// The symbolic ref of `edit` made a link to its target's name, its lock
     /// given up with the rest; where no link can be made, the text after all.
-    /// The ref is removed before the link is made, so a cancel waits for the
-    /// task's next cancelation point: it never leaves the ref gone.
+    /// The ref is removed before the link is made: a cancel, which waits
+    /// here, never leaves it gone.
     fn installLink(edit: *Edit, io: Io, dir: Io.Dir) TransactionError!void {
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
         if (!symlinkRef(io, dir, edit.name, edit.new.?.symbolic)) try edit.lock.?.commit(io);
     }
 

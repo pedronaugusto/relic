@@ -814,6 +814,65 @@ test "a rename of the checked-out branch canceled at any step leaves the branch,
     }.f);
 }
 
+/// `topic` and `side` deleted, each with a section of the configuration its
+/// own, in a copy for each run.
+const CanceledDelete = struct {
+    fixture: *testgit.Repo,
+    copy: ?testgit.Repo = null,
+
+    const names = [_][]const u8{ "topic", "side" };
+
+    pub fn setUp(c: *CanceledDelete, _: *shakedown.FaultIo) !void {
+        c.copy = try testgit.Repo.copyOfUnrefreshed(std.testing.allocator, std.testing.io, c.fixture);
+        try settle(std.testing.io, &c.copy.?);
+    }
+
+    pub fn tearDown(c: *CanceledDelete) void {
+        if (c.copy) |*copy| copy.deinit();
+        c.copy = null;
+    }
+
+    pub fn run(c: *CanceledDelete, io: Io) !void {
+        var repo = try Repository.open(std.testing.allocator, io, c.copy.?.dir, .{});
+        defer repo.deinit(io);
+        var outcome = try branch.delete(std.testing.allocator, io, &repo, .{ .names = &names }, .{ .hooks = null });
+        outcome.deinit();
+    }
+
+    pub fn check(c: *CanceledDelete, run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        try testing_io.cancelKept(run_io, result, injected);
+        var repo = try Repository.open(gpa, io, c.copy.?.dir, .{});
+        defer repo.deinit(io);
+        const kept = try repo.refStore().readOid(gpa, io, "refs/heads/topic") != null;
+        try expect.equal(kept, try repo.refStore().readOid(gpa, io, "refs/heads/side") != null);
+        try expect.equal(kept, repo.configuration().get("branch.topic.remote") != null);
+        try expect.equal(kept, repo.configuration().get("branch.side.remote") != null);
+        if (result) |_| try std.testing.expect(!kept) else |err| try expect.equal(err == error.Canceled, kept);
+    }
+};
+
+test "a delete canceled at any step takes every branch with its section of the configuration, or none" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var fixture = try testgit.Repo.init(gpa, io, format.initArgs());
+            defer fixture.deinit();
+            try fixture.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+            for (CanceledDelete.names) |name| {
+                try fixture.exec(io, &.{ "branch", name });
+                const setting = try gpa.print("branch.{s}.remote", .{name});
+                defer gpa.free(setting);
+                try fixture.exec(io, &.{ "config", setting, "origin" });
+            }
+            var canceled: CanceledDelete = .{ .fixture = &fixture };
+            try testing_io.everyCancel(gpa, io, &canceled);
+        }
+    }.f);
+}
+
 fn expectSameIn(pair: *Pair, io: Io, args: []const []const u8) !void {
     pair.git.report_failures = false;
     pair.ours.report_failures = false;

@@ -598,6 +598,9 @@ pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInp
     const doomed = try a.alloc([]const u8, deletable.count());
     for (deletable.keys(), doomed) |name, *ref| ref.* = try a.print("refs/heads/{s}", .{name});
     try repo.refStore().deleteRefs(gpa, io, doomed, .{ .hooks = options.hooks });
+    // The branches are gone: a cancel waits until their settings are.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     while (true) {
         var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
         for (deletable.keys()) |name| try edits.append(a, .{ .remove_section = .{ .section = "branch", .subsection = name } });
@@ -811,6 +814,9 @@ pub fn delete(gpa: Allocator, io: Io, repo: *Repository, inputs: DeleteInputs, o
     if (doomed.items.len == 0) return outcome;
 
     try store.deleteRefs(gpa, io, doomed_refs.items, .{ .hooks = options.hooks });
+    // The branches are gone: a cancel waits until their settings are.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     var edits: std.ArrayList(Repository.ConfigEdit) = .empty;
     for (doomed.items) |gone| try edits.append(a, .{ .remove_section = .{ .section = "branch", .subsection = gone.name } });
     _ = try repo.writeConfig(io, .local, edits.items, .{});

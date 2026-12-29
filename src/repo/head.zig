@@ -102,6 +102,12 @@ pub const Log = struct {
 /// `HEAD` names a branch, as git does.
 /// The ref must still hold `from.oid`, which is what stops a move racing a
 /// second writer from losing that writer's commit.
+///
+/// A cancel ends it while it waits for a lock or the hook is asked, and
+/// `HEAD` is then where it was. Once a ref has moved, the cancel is kept for
+/// the task's next cancelation point, and between the move and the return
+/// there is none: a caller that holds cancels off from the return on loses
+/// nothing of what goes with the move.
 pub fn advance(io: Io, repo: *Repository, from: Head, new: Oid, log: Log) Self.Error!void {
     // A move to where it already is changes no ref. git still writes the
     // line to `HEAD`'s log when `HEAD` names a branch, because its update of

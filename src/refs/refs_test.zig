@@ -1310,7 +1310,37 @@ test "a new value that cannot be synced fails the transaction before any ref mov
     }
 }
 
-test "a cancel at any step of a transaction whose locks are closed leaves no lock, and moves no ref before all are ready" {
+test "a cancel ends a transaction that waits for a lock, however long it may wait, and moves nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var store: refs.Store = try .init(gpa, .sha1, tmp.dir, tmp.dir, .{});
+    defer store.deinit();
+    store.configureLocks(.{ .loose = .{ .wait = .max } });
+    const one = try Oid.parse(.sha1, &@as([40]u8, @splat('1')));
+    {
+        var tx = store.begin(gpa, null);
+        defer tx.deinit(io);
+        try tx.create("refs/heads/free", .{ .direct = one });
+        try tx.create("refs/heads/held", .{ .direct = one });
+        try tx.commit(io, null);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "refs/heads/held.lock", .data = "" });
+    const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .sleep, .n = 2 } }, .fault = .cancel, .times = 1 }};
+    const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+    defer faults.deinit();
+    const waiting = faults.io();
+    const two = try Oid.parse(.sha1, &@as([40]u8, @splat('2')));
+    var tx = store.begin(gpa, null);
+    defer tx.deinit(waiting);
+    try tx.update("refs/heads/free", .{ .direct = two }, .any);
+    try tx.update("refs/heads/held", .{ .direct = two }, .any);
+    try expect.failure(error.Canceled, tx.commit(waiting, null));
+    for ([_][]const u8{ "refs/heads/free", "refs/heads/held" }) |name| try expect.equal(@as(?Oid, one), try store.readOid(gpa, io, name));
+}
+
+test "a cancel at any step of a transaction whose locks are closed leaves no lock, and moves every ref, or none where it ends as canceled" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const Move = struct {
@@ -1320,7 +1350,6 @@ test "a cancel at any step of a transaction whose locks are closed leaves no loc
         /// Made for each run, so none starts from what another left.
         tmp: std.testing.TmpDir = undefined,
         store: refs.Store = undefined,
-        prepared: bool = false,
 
         fn change(m: *@This(), task_io: Io, new: Oid, expected: refs.Expected) !void {
             var tx = m.store.begin(std.testing.allocator, null);
@@ -1331,7 +1360,6 @@ test "a cancel at any step of a transaction whose locks are closed leaves no loc
             }
             const before = airlock_testing.openDescriptors();
             try tx.prepare(task_io);
-            m.prepared = true;
             try std.testing.expect(airlock_testing.openDescriptors() <= before + held_descriptors);
             try tx.commit(task_io, null);
         }
@@ -1341,7 +1369,6 @@ test "a cancel at any step of a transaction whose locks are closed leaves no loc
             m.store = try .init(std.testing.allocator, .sha1, m.tmp.dir, m.tmp.dir, .{});
             errdefer m.store.deinit();
             try m.change(std.testing.io, m.one, .must_not_exist);
-            m.prepared = false;
         }
         pub fn run(m: *@This(), task_io: Io) !void {
             try m.change(task_io, m.two, .{ .matches = m.one });
@@ -1353,7 +1380,7 @@ test "a cancel at any step of a transaction whose locks are closed leaves no loc
             for (0..count) |i| {
                 var buffer: [64]u8 = undefined;
                 const found = (try m.store.readOid(std.testing.allocator, std.testing.io, try branchName(&buffer, i))) orelse return error.TestExpectedEqual;
-                if (found.eql(m.two)) try std.testing.expect(m.prepared) else try std.testing.expect(found.eql(m.one) and !done);
+                try std.testing.expect(found.eql(if (done) m.two else m.one));
             }
         }
         pub fn tearDown(m: *@This()) void {

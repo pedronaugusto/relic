@@ -160,6 +160,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A loose ref that is renamed or copied has its log whole, the line of the move too, before it is at the new name, all under the one lock. A cancel from then on is kept for the task's next cancelation point.
 - `commit.branch.rename` and `commit.branch.copy` leave the branch, every worktree's `HEAD` that names it and its section of the configuration on one name when they are canceled: the cancel stops them before the branch has moved, or waits for the task's next cancelation point. `error.PublishedNotDurable` comes back once all three are written.
 - A commit that ends a merge, a cherry-pick, a revert or a rebase's stop takes `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` and `MERGE_MSG` with it though the task is canceled once `HEAD` has moved: the cancel waits until they are gone.
+- A cancel ends a ref transaction, and `commit.head.advance`, while it waits for a lock, however long that may be, or for its `prepared` hook, and nothing has moved. Once the first ref moves it waits until the last one has, loose refs and `packed-refs` too, and is kept for the task's next cancelation point.
+- `patch.am` canceled once it has made a commit is at the next patch, so that `patch.am.proceed` and `patch.am.abort` go on from there.
+- `commit.branch.delete` and `commit.branch.deleteMerged` canceled once the branches are gone take their sections of the configuration too, `commit.stash.drop` of the last stash takes `refs/stash`, and `commit.notes.mergeCommit` ends the merge it has committed.
+- `commit.stash.createAutostash` leaves no name behind where the name cannot be made durable.
 
 ## [0.32.1] - 2026-12-27
 

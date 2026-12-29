@@ -1595,11 +1595,16 @@ fn dropCommit(io: Io, repo: *Repository, listed: Listed, options: DropOptions) E
         try repo.refStore().expireLog(gpa, io, &dropping, .{ .name = ref_name, .rewrite = true, .update_ref = true });
         // The list moved between the look and the lock: look again.
         if (!dropping.dropped) continue;
-        // A stash pushed since the last one went has moved the ref, and
-        // stays with it.
-        if (dropping.remaining == 0) if (before) |ref| deleteRef(io, repo, ref, options) catch |err| switch (err) {
-            error.ExpectedValueMismatch => {},
-            else => |e| return e,
+        if (dropping.remaining == 0) if (before) |ref| {
+            // The list is empty: a cancel waits until nothing names it.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            deleteRef(io, repo, ref, options) catch |err| switch (err) {
+                // A stash pushed since the last one went has moved the ref,
+                // and stays with it.
+                error.ExpectedValueMismatch => {},
+                else => |e| return e,
+            };
         };
         return true;
     }
@@ -1681,7 +1686,8 @@ pub const AutostashOptions = struct {
 /// differs from `HEAD`. A path marked `skip-worktree` or assume-unchanged is
 /// as `push` has it. A ref at `place` must not be there already. Where
 /// the reset fails, nothing is left at `place`: the work is still where it
-/// was, or, with some of it reset, on the stash list as `autostash`.
+/// was, or, with some of it reset, on the stash list as `autostash`. Where
+/// the name cannot be made durable, nothing is reset either.
 pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, given: AutostashOptions) Self.Error!?Oid {
     var held: granted.Granted = try .init(io, repo, given.grants);
     defer held.deinit(io);
@@ -1707,7 +1713,10 @@ pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, given: Autos
             try tx.commit(io, null);
             // A ref in a file is synced and its name is not, as git leaves
             // it; this one alone names the work the reset takes away.
-            if (repo.refStore().refFormat() == .files and repo.refStore().referenceSync() != .none) try fs.syncDirectory(io, repo.gitDirectory(), ".");
+            if (repo.refStore().refFormat() == .files and repo.refStore().referenceSync() != .none) fs.syncDirectory(io, repo.gitDirectory(), ".") catch |err| {
+                giveUpAutostash(io, repo, place, made, options);
+                return err;
+            };
         },
     }
     resetToHead(io, repo, options) catch |err| {

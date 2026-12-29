@@ -172,7 +172,9 @@ fn conflictScript(io: Io, repo: *testgit.Repo) anyerror!void {
 /// A stop whose conflict is resolved and staged, gone on with in a copy for
 /// each run.
 const CanceledCommit = struct {
-    const Op = enum { merge, pick, rebase };
+    /// `fixup`: a rebase's chain whose last fixup failed and is skipped, so
+    /// that `HEAD` is committed again with its message cleaned.
+    const Op = enum { merge, pick, rebase, fixup };
 
     stopped: *testgit.Repo,
     op: Op,
@@ -201,7 +203,7 @@ const CanceledCommit = struct {
                 var out = try sequencer.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
                 out.deinit();
             },
-            .rebase => {
+            .rebase, .fixup => {
                 var out = try rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
                 out.deinit();
             },
@@ -222,29 +224,59 @@ const CanceledCommit = struct {
         const store = repo.refStore();
         try std.testing.expect(!try store.special().exists(io, .merge_head));
         try std.testing.expect(!try store.root().exists(gpa, io, .cherry_pick_head));
-        try expect.failure(error.FileNotFound, c.copy.?.dir.access(io, ".git/MERGE_MSG", .{}));
+        for ([_][]const u8{ ".git/MERGE_MSG", ".git/rebase-merge/amend" }) |path| {
+            errdefer std.debug.print("{s} is there\n", .{path});
+            try expect.failure(error.FileNotFound, c.copy.?.dir.access(io, path, .{}));
+        }
     }
 };
+
+/// Stop a rebase of `topic` at the last fixup of a chain of two, taken back.
+fn stopAtFixup(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo) !void {
+    try repo.exec(io, &.{ "checkout", "-q", "topic" });
+    try repo.writeFile(io, "more", "more\n");
+    try repo.exec(io, &.{ "add", "more" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "more" });
+    var sheet: std.ArrayList(u8) = .empty;
+    defer sheet.deinit(gpa);
+    for ([_][2][]const u8{ .{ "pick", "topic~2" }, .{ "fixup", "topic" }, .{ "fixup", "topic~1" } }) |line| {
+        const oid = try history.oidOf(gpa, io, repo, line[1]);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        try sheet.print(gpa, "{s} {s}\n", .{ line[0], oid.hex(&hex) });
+    }
+    {
+        var env = try repo.environMap().clone(gpa);
+        defer env.deinit();
+        repo.environ = &env;
+        defer repo.environ = null;
+        try history.gitRebaseInteractive(io, repo, sheet.items, &.{"main"});
+    }
+    try repo.dir.access(io, ".git/rebase-merge/amend", .{});
+    try repo.exec(io, &.{ "checkout", "-q", "HEAD", "--", "f" });
+}
 
 test "a commit that ends a merge, a pick or a rebase's stop, canceled at any step, leaves nothing to commit once HEAD has moved" {
     try testgit.eachRefFormat(struct {
         fn f(format: testgit.RefFormat) !void {
             const gpa = std.testing.allocator;
             const io = std.testing.io;
-            for ([_]CanceledCommit.Op{ .merge, .pick, .rebase }) |op| {
-                // The longest, and the same commit in either format.
-                if (op == .rebase and format == .reftable) continue;
+            for (std.enums.values(CanceledCommit.Op)) |op| {
+                // The longest two, and the same commits in either format.
+                if ((op == .rebase or op == .fixup) and format == .reftable) continue;
                 var stopped = try testgit.Repo.init(gpa, io, format.initArgs());
                 defer stopped.deinit();
                 try conflictScript(io, &stopped);
                 if (op == .rebase) try stopped.exec(io, &.{ "checkout", "-q", "topic" });
-                try history.gitMayFail(io, &stopped, switch (op) {
-                    .merge => &.{ "merge", "topic" },
-                    .pick => &.{ "cherry-pick", "topic" },
-                    .rebase => &.{ "rebase", "main" },
-                });
-                try stopped.writeFile(io, "f", "both\n");
-                try stopped.exec(io, &.{ "add", "f" });
+                switch (op) {
+                    .merge => try history.gitMayFail(io, &stopped, &.{ "merge", "topic" }),
+                    .pick => try history.gitMayFail(io, &stopped, &.{ "cherry-pick", "topic" }),
+                    .rebase => try history.gitMayFail(io, &stopped, &.{ "rebase", "main" }),
+                    .fixup => try stopAtFixup(gpa, io, &stopped),
+                }
+                if (op != .fixup) {
+                    try stopped.writeFile(io, "f", "both\n");
+                    try stopped.exec(io, &.{ "add", "f" });
+                }
                 var canceled: CanceledCommit = .{ .stopped = &stopped, .op = op, .before = try history.oidOf(gpa, io, &stopped, "HEAD") };
                 testing_io.everyCancel(gpa, io, &canceled) catch |err| {
                     std.debug.print("in a {t}\n", .{op});

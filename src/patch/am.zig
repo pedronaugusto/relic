@@ -974,12 +974,25 @@ fn doCommit(s: *Session) Error!void {
     const log_message = try s.a.print("{s}: {s}", .{ s.options.reflog_action orelse "am", subjectOf(s.msg.?) });
     try head_mod.advance(io, repo, head, commit, .{ .who = committer, .message = log_message, .hooks = s.options.grants.hooks });
     try s.commits.append(s.kept, commit);
-    if (s.rebasing) try recordRewritten(s, commit);
-    _ = try runHook(s, "post-applypatch", &.{});
+    if (s.rebasing) {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try recordRewritten(s, commit);
+    }
+    // The patch is in `HEAD`, so a cancel is put back until `next` has said
+    // so: nothing before it can take one.
+    _ = runHook(s, "post-applypatch", &.{}) catch |err| switch (err) {
+        error.Canceled => io.recancel(),
+        else => |e| return e,
+    };
 }
 
-/// `am_next`. Everything of the mail in hand is let go.
+/// `am_next`. Everything of the mail in hand is let go, and a cancel waits
+/// until the session is at the next one: half of it is a patch in `HEAD`
+/// that the session still has to apply.
 fn next(s: *Session) Error!void {
+    const protection = s.io.swapCancelProtection(.blocked);
+    defer _ = s.io.swapCancelProtection(protection);
     s.author_name = null;
     s.author_email = null;
     s.author_date = null;

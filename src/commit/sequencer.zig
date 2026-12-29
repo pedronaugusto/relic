@@ -447,9 +447,9 @@ fn updateAbortSafety(gpa: Allocator, io: Io, repo: *Repository) Error!void {
     try writeAbortSafety(io, repo, head.oid);
 }
 
-/// `updateAbortSafety` where `HEAD` was just moved to `at`: in one with the
-/// move, so that no cancel comes between the two and an abort then takes the
-/// move for another's.
+/// `updateAbortSafety` where `HEAD` was just moved to `at`, by a caller that
+/// holds cancels off from the move on: none comes between the two, after
+/// which an abort would take the move for another's.
 fn followHead(io: Io, repo: *Repository, at: Oid) Error!void {
     if (try state_file.exists(io, repo.gitDirectory(), seq_dir)) try writeAbortSafety(io, repo, at);
 }
@@ -750,10 +750,10 @@ fn finishPick(r: *Replay, head: head_mod.Head, commit: object.Commit, tree: Oid,
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try arena.print("{s}: {s}", .{ r.action.name(), firstLine(cleaned) });
+    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
         try followHead(io, repo, made);
     }
     try commit_hooks.postCommit(arena, io, null);
@@ -1054,12 +1054,12 @@ fn commitStaged(r: *Replay) Error!Oid {
         try arena.print("commit (cherry-pick): {s}", .{firstLine(cleaned)})
     else
         try arena.print("commit: {s}", .{firstLine(cleaned)});
+    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
     {
-        // Once `HEAD` has moved a cancel waits until nothing says the pick
-        // is still to be committed.
+        // `HEAD` has moved: a cancel waits until nothing says the pick is
+        // still to be committed.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
         try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
         try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, r.options.grants.hooks);
     }

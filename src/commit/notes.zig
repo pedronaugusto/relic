@@ -1825,6 +1825,9 @@ pub fn mergeCommit(gpa: Allocator, io: Io, repo: *Repository, who: object.Signat
     const log = try std.mem.concat(gpa, u8, &.{ "notes: ", std.mem.trim(u8, subject, " \t\n\r") });
     defer gpa.free(log);
     try updateRef(io, repo, local_ref, .{ .new = result, .expected = if (parent) |p| .{ .matches = p } else .any }, .{ .who = who, .message = log, .hooks = runner });
+    // The merge is made: a cancel waits until nothing says it is still to be.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     try mergeAbort(io, repo, runner);
     return result;
 }
@@ -2267,6 +2270,60 @@ test "notes merge under every strategy leaves what git notes merge leaves, and a
             }
         }
     }.inFormat);
+}
+
+test "a notes merge's commit canceled at any step has moved the notes and is no merge any more, or neither" {
+    const testing_io = @import("../testing/io.zig");
+    const settle = @import("../testing/every_cancel.zig").settle;
+    const Conclude = struct {
+        fixture: *testgit.Repo,
+        before: Oid,
+        copy: ?testgit.Repo = null,
+
+        pub fn setUp(c: *@This(), _: *shakedown.FaultIo) !void {
+            c.copy = try testgit.Repo.copyOfUnrefreshed(std.testing.allocator, std.testing.io, c.fixture);
+            try settle(std.testing.io, &c.copy.?);
+        }
+        pub fn tearDown(c: *@This()) void {
+            if (c.copy) |*made| made.deinit();
+            c.copy = null;
+        }
+        pub fn run(c: *@This(), run_io: Io) !void {
+            var repo = try Repository.open(std.testing.allocator, run_io, c.copy.?.dir, .{});
+            defer repo.deinit(run_io);
+            _ = try mergeCommit(std.testing.allocator, run_io, &repo, fixture_who, null);
+        }
+        pub fn check(c: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            try testing_io.cancelKept(run_io, result, injected);
+            var repo = try Repository.open(gpa, io, c.copy.?.dir, .{});
+            defer repo.deinit(io);
+            const notes = (try repo.refStore().readOid(gpa, io, "refs/notes/commits")) orelse return error.TestExpectedEqual;
+            const merging = try repo.refStore().root().read(gpa, io, .notes_merge_partial) != null;
+            try expect.equal(notes.eql(c.before), merging);
+            if (result) |_| try std.testing.expect(!merging) else |_| {}
+        }
+    };
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try testgit.requireGit(gpa, io);
+    var t: Twin = undefined;
+    try Twin.initDiverged(gpa, io, &t, .files);
+    defer t.deinit();
+    const before = try t.git.line(io, &.{ "rev-parse", "refs/notes/commits" });
+    defer gpa.free(before);
+    gpa.free(try gitOrFailed(io, &t.git, &.{ "notes", "merge", "-s", "manual", "other" }));
+    // An index, whose time `settle` sets.
+    try t.git.exec(io, &.{ "read-tree", "--empty" });
+    {
+        var dir = try t.git.dir.openDir(io, ".git/NOTES_MERGE_WORKTREE", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| try dir.writeFile(io, .{ .sub_path = entry.name, .data = "resolved\n" });
+    }
+    var conclude: Conclude = .{ .fixture = &t.git, .before = try Oid.parse(.sha1, before) };
+    try testing_io.everyCancel(gpa, io, &conclude);
 }
 
 test "prune keeps the notes on objects another process packed since the repository was opened, and drops those on objects that are gone" {
