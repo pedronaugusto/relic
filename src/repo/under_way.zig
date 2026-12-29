@@ -82,10 +82,12 @@ pub fn endPick(io: Io, repo: *Repository, runner: ?*hooks.Runner) ErrorNamespace
 /// `endPick`, and the sequence it was the last of: git's
 /// `sequencer_post_commit_cleanup`. A sequence with more to do stays, for
 /// its `--continue` to go on with.
+///
+/// The sequence goes first and the pick after it: wherever this stops, the
+/// pick is still one to end, and the next call takes away what is left.
 pub fn endLastPick(io: Io, repo: *Repository, runner: ?*hooks.Runner) ErrorNamespace.Error!void {
-    const picking = try isPicking(io, repo);
+    if (try isPicking(io, repo) and try atLast(io, repo)) try removeState(io, repo, sequence_dir);
     try endPick(io, repo, runner);
-    if (picking and try atLast(io, repo)) try removeState(io, repo, sequence_dir);
 }
 
 /// Remove `sub_path` of the git directory, where the state of an operation
@@ -99,13 +101,14 @@ pub fn removeState(io: Io, repo: *Repository, sub_path: []const u8) Io.Dir.Delet
 
 /// Whether the sequence has one instruction left, the one it stopped at:
 /// git's `have_finished_the_last_pick`. One that cannot be read is not at
-/// its last, as in git.
+/// its last, as in git; one with no instructions at all has nothing to go on
+/// with, and is what a removal left that did not come to its end.
 fn atLast(io: Io, repo: *Repository) error{ OutOfMemory, Canceled }!bool {
     const text = (state_file.read(repo.allocator(), io, repo.gitDirectory(), sequence_todo) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return false,
-    }) orelse return false;
+    }) orelse return true;
     defer repo.allocator().free(text);
     const end = std.mem.findScalar(u8, text, '\n') orelse return true;
     return end + 1 == text.len;

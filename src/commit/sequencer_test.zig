@@ -212,6 +212,85 @@ test "no memory to read CHERRY_PICK_HEAD or REVERT_HEAD is an error, not neither
     }
 }
 
+/// A pick under way and, of its sequence, the files of `kept`.
+fn plantPick(git: *testgit.Repo, oid: []const u8, todo: []const u8, kept: []const []const u8) !void {
+    const io = std.testing.io;
+    try git.dir.deleteTree(io, ".git/sequencer");
+    try git.writeFile(io, ".git/CHERRY_PICK_HEAD", oid);
+    for (kept) |name| {
+        const path = try std.testing.allocator.print(".git/sequencer/{s}", .{name});
+        defer std.testing.allocator.free(path);
+        try git.writeFile(io, path, if (std.mem.eql(u8, name, "todo")) todo else oid);
+    }
+}
+
+fn expectNoPick(git: *testgit.Repo) !void {
+    for ([_][]const u8{ ".git/sequencer", ".git/CHERRY_PICK_HEAD" }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        try expect.failure(error.FileNotFound, git.dir.access(std.testing.io, path, .{}));
+    }
+}
+
+test "the end of a sequence's last pick canceled anywhere is finished by the next one" {
+    const gpa = std.testing.allocator;
+    const Sweep = struct {
+        git: *testgit.Repo,
+        oid: []const u8,
+
+        pub fn setUp(s: *@This(), _: *shakedown.FaultIo) !void {
+            try plantPick(s.git, s.oid, "pick one\n", &.{ "todo", "head", "abort-safety", "opts" });
+        }
+        pub fn tearDown(_: *@This()) void {}
+        pub fn run(s: *@This(), io: Io) !void {
+            var repo = try Repository.open(gpa, io, s.git.dir, .{});
+            defer repo.deinit(io);
+            try under_way.endLastPick(io, &repo, null);
+        }
+        pub fn check(s: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            const io = std.testing.io;
+            if (result) |_| try expectNoPick(s.git) else |_| {
+                var repo = try Repository.open(gpa, io, s.git.dir, .{});
+                defer repo.deinit(io);
+                try under_way.endLastPick(io, &repo, null);
+                try expectNoPick(s.git);
+            }
+            try testing_io.cancelKept(run_io, result, injected);
+        }
+    };
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "f", "one\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    const oid = try git.run(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(oid);
+    var sweep: Sweep = .{ .git = &git, .oid = oid };
+    try testing_io.everyCancel(gpa, io, &sweep);
+}
+
+test "a sequence with no instructions goes with its pick, and one with more to do stays" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.writeFile(io, "f", "one\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "one" });
+    const oid = try git.run(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(oid);
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    // What a crash in the middle of taking the directory away leaves.
+    try plantPick(&git, oid, "", &.{ "head", "opts" });
+    try under_way.endLastPick(io, &repo, null);
+    try expectNoPick(&git);
+    try plantPick(&git, oid, "pick one\npick two\n", &.{ "todo", "head" });
+    try under_way.endLastPick(io, &repo, null);
+    try expect.failure(error.FileNotFound, git.dir.access(io, ".git/CHERRY_PICK_HEAD", .{}));
+    try git.dir.access(io, ".git/sequencer/todo", .{});
+}
+
 test "a commit that cannot be built for want of memory is OutOfMemory" {
     const Check = struct {
         fn run(gpa: std.mem.Allocator) !void {
