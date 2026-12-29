@@ -151,7 +151,12 @@ test "a fetch takes and stores what a server advertises as git fetch does" {
     }
     var stored: usize = 0;
     for (warnings.items.items) |w| {
-        if (w == .promisor_stored) stored += 1;
+        if (w != .promisor_stored) continue;
+        stored += 1;
+        // The new filter is told, and of a token only that it is stored.
+        const is_token = std.mem.eql(u8, w.promisor_stored.field, "token");
+        try expect.equal(is_token, w.promisor_stored.new.len == 0);
+        try expect.equal(is_token, w.promisor_stored.old.len == 0);
     }
     try expect.equal(@as(usize, 2), stored);
 }

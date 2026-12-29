@@ -105,8 +105,8 @@ pub fn storeAdvertised(io: Io, repo: *Repository, creates: []const promisors.Cre
                 .token => "token",
             },
             .remote = store.remote,
-            .old = store.old,
-            .new = store.new,
+            .old = if (store.field == .token) "" else store.old,
+            .new = if (store.field == .token) "" else store.new,
         } });
     }
 }

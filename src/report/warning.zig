@@ -58,8 +58,8 @@ pub const Warning = union(enum) {
     /// `promisor-remote`: the text.
     promisor: []const u8,
     /// A field a server advertised for a promisor remote, stored as
-    /// `promisor.storeFields` asks: `filter` or `token`, the remote, the
-    /// value before and after.
+    /// `promisor.storeFields` asks: its name, the remote, the value before
+    /// and after. Of a `token` both values are empty: a message has none.
     promisor_stored: struct { field: []const u8, remote: []const u8, old: []const u8, new: []const u8 },
     /// `http.version` names neither `HTTP/1.1` nor `HTTP/2`: the value.
     http_version_unknown: []const u8,
@@ -184,7 +184,10 @@ pub const Warning = union(enum) {
             .fsck => |f| arena.print("object {s}: {s}", .{ f.object, f.message }),
             .fsck_unknown_message => |name| arena.print("Skipping unknown msg id '{s}'", .{name}),
             .promisor => |text| text,
-            .promisor_stored => |s| arena.print("Storing new {s} from server for remote '{s}'.\n    '{s}' -> '{s}'", .{ s.field, s.remote, s.old, s.new }),
+            .promisor_stored => |s| if (s.old.len == 0 and s.new.len == 0)
+                arena.print("Storing new {s} from server for remote '{s}'.", .{ s.field, s.remote })
+            else
+                arena.print("Storing new {s} from server for remote '{s}'.\n    '{s}' -> '{s}'", .{ s.field, s.remote, s.old, s.new }),
             .credentials_in_url => |redacted| arena.print("URL '{s}' uses plaintext credentials", .{redacted}),
             .remote_helper => |text| text,
             .private_ref_not_moved => |r| arena.print("update_ref failed for ref '{s}': {s}", .{ r.ref, r.reason }),
