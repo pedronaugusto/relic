@@ -126,10 +126,16 @@ pub const Stack = struct {
         // one too, and a list that does not is a format error.
         if (text.len > 0 and text[text.len - 1] != '\n') return error.MalformedTablesList;
         var names: std.ArrayList([]const u8) = .empty;
+        // A table named twice is a list no writer leaves: its records would
+        // count twice, and a compaction of one would take the other's file.
+        var named: std.StringHashMapUnmanaged(void) = .empty;
+        defer named.deinit(gpa);
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
-            try names.append(arena, (try checkTableName(line)).bytes);
+            const name = (try checkTableName(line)).bytes;
+            if ((try named.getOrPut(gpa, name)).found_existing) return error.MalformedTablesList;
+            try names.append(arena, name);
         }
         const tables = try arena.alloc(reftable.Table, names.items.len);
         const files = try arena.alloc(Io.File, names.items.len);
@@ -607,12 +613,17 @@ pub const internal = struct {
     pub const closeUnclaimed = Stack.closeUnclaimed;
 };
 
-test "a tables.list whose last name has no newline is refused, as git's parse_names refuses it" {
+test "a tables.list whose last name has no newline is refused, as git's parse_names refuses it, and so is one that names a table twice" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "tables.list", .data = "0x000000000001-0x000000000001-01234567.ref" });
+    try expect.failure(error.MalformedTablesList, Stack.load(gpa, io, tmp.dir, .sha1));
+    // A table is named once: the file is there, and is not opened twice.
+    const name = "0x000000000001-0x000000000001-01234567.ref";
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tables.list", .data = name ++ "\n" ++ name ++ "\n" });
     try expect.failure(error.MalformedTablesList, Stack.load(gpa, io, tmp.dir, .sha1));
     // Empty is an empty stack.
     try tmp.dir.writeFile(io, .{ .sub_path = "tables.list", .data = "" });

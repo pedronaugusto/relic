@@ -34,6 +34,7 @@ pub const Error = error{
     /// `tables.list` names a table that is not there, and still does after
     /// reading it again; or it could not be looked at at all.
     ReftableMissing,
-    /// A line of `tables.list` that is not a table's name.
+    /// A line of `tables.list` that is not a table's name, or names a table
+    /// an earlier line names.
     MalformedTablesList,
 } || reftable.Error || Allocator.Error || aegis.own.ReadFileError || Io.Dir.OpenError || Io.Cancelable;
