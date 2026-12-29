@@ -703,7 +703,7 @@ test "a rename that fails on its way puts the old ref and its log back, as git's
     var before = try store.readLog(gpa, io, "refs/heads/side");
     defer before.deinit();
     // The new ref's lock is held, so the last step fails, with the old
-    // ref deleted and its log at the new name by then.
+    // ref deleted and its log set aside by then.
     try r.writeFile(io, ".git/refs/heads/moved.lock", "");
     try expect.failure(error.LockHeld, store.renameRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/moved" }, .{ .log = .{ .who = who, .message = "Branch: renamed" }, .hooks = null }));
     try std.testing.expect((try oidOf(gpa, io, &r, "refs/heads/side")).eql(side));
@@ -757,7 +757,7 @@ test "a cancel at any step of a rename that fails leaves the old ref and its log
     try io_mod.everyCancel(gpa, io, &move);
 }
 
-test "a branch a rename replaces is there at every step, loose or packed, until the renamed one is in its place" {
+test "a rename over a branch, canceled at any step, is made whole or not at all, both branches and their logs, loose or packed" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     for ([_]bool{ false, true }) |is_packed| {
@@ -767,11 +767,17 @@ test "a branch a rename replaces is there at every step, loose or packed, until 
         if (is_packed) try r.exec(io, &.{ "pack-refs", "--all" });
         const packed_refs = if (is_packed) try r.readFile(io, ".git/packed-refs") else null;
         defer if (packed_refs) |bytes| gpa.free(bytes);
+        const side_log = try r.readFile(io, ".git/logs/refs/heads/side");
+        defer gpa.free(side_log);
+        const taken_log = try r.readFile(io, ".git/logs/refs/heads/taken");
+        defer gpa.free(taken_log);
         const Move = struct {
             r: *testgit.Repo,
             side: Oid,
             main: Oid,
             packed_refs: ?[]const u8,
+            side_log: []const u8,
+            taken_log: []const u8,
             repo: Repository = undefined,
 
             fn put(m: *@This(), name: []const u8, oid: Oid) !void {
@@ -782,6 +788,8 @@ test "a branch a rename replaces is there at every step, loose or packed, until 
             }
             pub fn setUp(m: *@This(), _: *shakedown.FaultIo) !void {
                 try m.put("side", m.side);
+                try m.r.writeFile(std.testing.io, ".git/logs/refs/heads/side", m.side_log);
+                try m.r.writeFile(std.testing.io, ".git/logs/refs/heads/taken", m.taken_log);
                 if (m.packed_refs) |bytes| {
                     m.r.dir.deleteFile(std.testing.io, ".git/refs/heads/taken") catch |err| if (err != error.FileNotFound) return err;
                     try m.r.writeFile(std.testing.io, ".git/packed-refs", bytes);
@@ -793,19 +801,138 @@ test "a branch a rename replaces is there at every step, loose or packed, until 
             }
             pub fn check(m: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
                 try io_mod.cancelKept(task_io, result, injected);
-                const taken = (try m.repo.refStore().readOid(std.testing.allocator, std.testing.io, "refs/heads/taken")) orelse return error.TestExpectedEqual;
-                try std.testing.expect(taken.eql(m.side) or taken.eql(m.main));
-                if (result) |_| {
-                    try std.testing.expect(taken.eql(m.side));
-                    try std.testing.expect(try m.repo.refStore().readOid(std.testing.allocator, std.testing.io, "refs/heads/side") == null);
-                } else |_| {}
+                const gpa_in = std.testing.allocator;
+                const done = if (result) |_| true else |_| false;
+                const store = m.repo.refStore();
+                const taken = (try store.readOid(gpa_in, std.testing.io, "refs/heads/taken")) orelse return error.TestExpectedEqual;
+                try std.testing.expect(taken.eql(if (done) m.side else m.main));
+                const log = try m.r.readFile(std.testing.io, ".git/logs/refs/heads/taken");
+                defer gpa_in.free(log);
+                if (done) {
+                    try std.testing.expect(try store.readOid(gpa_in, std.testing.io, "refs/heads/side") == null);
+                    try std.testing.expect(!try store.logExists(gpa_in, std.testing.io, "refs/heads/side"));
+                    try std.testing.expect(std.mem.startsWith(u8, log, m.side_log));
+                    try std.testing.expect(std.mem.endsWith(u8, log, "\tBranch: renamed\n"));
+                    return;
+                }
+                try std.testing.expectEqualStrings(m.taken_log, log);
+                const side = (try store.readOid(gpa_in, std.testing.io, "refs/heads/side")) orelse return error.TestExpectedEqual;
+                try std.testing.expect(side.eql(m.side));
+                const old_log = try m.r.readFile(std.testing.io, ".git/logs/refs/heads/side");
+                defer gpa_in.free(old_log);
+                try std.testing.expectEqualStrings(m.side_log, old_log);
             }
             pub fn tearDown(m: *@This()) void {
                 m.repo.deinit(std.testing.io);
             }
         };
-        var move: Move = .{ .r = &r, .side = try oidOf(gpa, io, &r, "refs/heads/side"), .main = try oidOf(gpa, io, &r, "refs/heads/main"), .packed_refs = packed_refs };
+        var move: Move = .{ .r = &r, .side = try oidOf(gpa, io, &r, "refs/heads/side"), .main = try oidOf(gpa, io, &r, "refs/heads/main"), .packed_refs = packed_refs, .side_log = side_log, .taken_log = taken_log };
         try io_mod.everyCancel(gpa, io, &move);
+    }
+}
+
+/// Another writer that moves `side` to `to`, with a line in its log, when a
+/// planned call is reached, and lets go of the lock it did that under.
+const Mover = struct {
+    hook: shakedown.Hook = .{ .run = move },
+    r: *testgit.Repo,
+    to: Oid,
+    /// Whether a rename has taken the log away with the ref: the writer
+    /// starts another.
+    starts_log: bool,
+    lock: ?[]const u8 = null,
+
+    const line = "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 Other <o@example.com> 1700000001 +0000\tanother writer's\n";
+
+    fn move(hook: *shakedown.Hook, io: Io) void {
+        const mover: *Mover = @alignCast(@fieldParentPtr("hook", hook));
+        mover.moveTo(io) catch |err| std.debug.panic("the other writer: {t}", .{err});
+    }
+
+    fn moveTo(mover: *Mover, io: Io) !void {
+        const gpa = std.testing.allocator;
+        const path = ".git/logs/refs/heads/side";
+        const before = if (mover.starts_log) try gpa.dupe(u8, "") else try mover.r.readFile(io, path);
+        defer gpa.free(before);
+        const after = try std.mem.concat(gpa, u8, &.{ before, line });
+        defer gpa.free(after);
+        try mover.r.writeFile(io, path, after);
+        var hex: [hash.max_hex_len]u8 = undefined;
+        try mover.r.writeFile(io, ".git/refs/heads/side", mover.to.hex(&hex));
+        if (mover.lock) |lock| try mover.r.dir.deleteFile(io, lock);
+    }
+};
+
+test "a rename or a copy that fails leaves a commit another writer made on the old branch meanwhile, and its log line" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const When = enum {
+        /// The rename waits for the old branch's lock.
+        before_rename,
+        /// It waits for the new one's, the old branch gone by then.
+        after_deletion,
+        /// A copy waits for the new one's.
+        in_copy,
+    };
+    for ([_]When{ .before_rename, .after_deletion, .in_copy }) |when| {
+        var r = try twoCommits(gpa, io, .files);
+        defer r.deinit();
+        var repo = try Repository.open(gpa, io, r.dir, .{});
+        defer repo.deinit(io);
+        const store = repo.refStore();
+        const main = try oidOf(gpa, io, &r, "main");
+        const before = try r.readFile(io, ".git/logs/refs/heads/side");
+        defer gpa.free(before);
+        const old_lock = ".git/refs/heads/side.lock";
+        try r.writeFile(io, if (when == .before_rename) old_lock else ".git/refs/heads/moved.lock", "");
+        var mover: Mover = .{ .r = &r, .to = main, .starts_log = when == .after_deletion, .lock = if (when == .before_rename) old_lock else null };
+        const plan = [_]shakedown.IoPlan.Entry{
+            .{ .at = .{ .nth = .{ .call = .sleep, .n = 1 } }, .fault = .{ .call = .{ .hook = &mover.hook } }, .times = 1 },
+        };
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
+        defer faults.deinit();
+        const which: refs.Store.MoveNames = .{ .old = "refs/heads/side", .new = "refs/heads/moved" };
+        const options: refs.Store.MoveOptions = .{ .log = .{ .who = who, .message = "Branch: moved" }, .hooks = null };
+        switch (when) {
+            .before_rename => try expect.failure(error.ExpectedValueMismatch, store.renameRef(gpa, faults.io(), which, options)),
+            .after_deletion => try expect.failure(error.LockHeld, store.renameRef(gpa, faults.io(), which, options)),
+            .in_copy => try expect.failure(error.LockHeld, store.copyRef(gpa, faults.io(), which, options)),
+        }
+        try expect.equal(@as(usize, 1), faults.fired().len);
+        try std.testing.expect((try oidOf(gpa, io, &r, "refs/heads/side")).eql(main));
+        try std.testing.expect(!try gitHas(io, &r, "refs/heads/moved"));
+        const want = try std.mem.concat(gpa, u8, &.{ before, Mover.line });
+        defer gpa.free(want);
+        const after = try r.readFile(io, ".git/logs/refs/heads/side");
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(want, after);
+    }
+}
+
+test "a copy onto the branch HEAD names writes the move's line in both logs, and keeps the log of the branch where the copied one has none" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |logged| {
+        var theirs = try twoCommits(gpa, io, .files);
+        defer theirs.deinit();
+        if (!logged) try theirs.dir.deleteFile(io, ".git/logs/refs/heads/side");
+        var ours = try testgit.Repo.copyOf(gpa, io, &theirs);
+        defer ours.deinit();
+        const side = try oidOf(gpa, io, &ours, "side");
+        var repo = try Repository.open(gpa, io, ours.dir, .{});
+        defer repo.deinit(io);
+        const store = repo.refStore();
+        const before = try ours.readFile(io, if (logged) ".git/logs/refs/heads/side" else ".git/logs/refs/heads/main");
+        defer gpa.free(before);
+        try store.copyRef(gpa, io, .{ .old = "refs/heads/side", .new = "refs/heads/main" }, .{ .log = .{ .who = who, .message = "Branch: copied" }, .hooks = null });
+        for ([_][]const u8{ "refs/heads/main", "HEAD" }) |name| {
+            var log = try store.readLog(gpa, io, name);
+            defer log.deinit();
+            const last = log.entries[log.entries.len - 1];
+            try std.testing.expect(last.old.eql(side) and last.new.eql(side));
+            try std.testing.expectEqualStrings("Branch: copied", last.message);
+            if (!std.mem.eql(u8, name, "HEAD")) try std.testing.expect(std.mem.startsWith(u8, log.bytes, before));
+        }
     }
 }
 

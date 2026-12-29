@@ -1313,10 +1313,15 @@ pub const Store = struct {
 
     /// git's `refs_rename_ref`: the ref `old`, which must point at an
     /// object, moved to `new` with its log, a ref already at `new` replaced.
-    /// The files format moves `logs/<old>` to `logs/<new>`, deletes `old`
-    /// with `log`'s line (and `HEAD`'s, when `HEAD` names it), and writes
-    /// `new` with `log`'s line from the object to itself, putting
-    /// everything back when a step fails or the task is canceled. A reftable writes one table: the
+    /// The files format deletes `old` with `HEAD`'s line of `log`, when
+    /// `HEAD` names it, moves `logs/<old>` to `logs/<new>` with `log`'s line
+    /// from the object to itself, and writes `new`. When a step fails or the
+    /// task is canceled it takes back what it did: `old` is made again,
+    /// unless another writer has made it meanwhile, whose ref stays, and its
+    /// log is put back, before any line logged since. An `old` that moves
+    /// before its lock is held fails the rename with
+    /// `error.ExpectedValueMismatch` and nothing done. What cannot be put
+    /// back is said in a warning. A reftable writes one table: the
     /// old ref and log deleted, the new ref with the old log's entries and
     /// two of its own, its deletion under the old name and its creation.
     /// Both names are ones every worktree shares. `HEAD` is not moved: that
@@ -1327,15 +1332,16 @@ pub const Store = struct {
     /// The `reference-transaction` hook is told what git tells it: in the
     /// files format of `old`'s deletion, then of the deletion of a ref
     /// already at `new`, and not of `new` being written; of a reftable,
-    /// nothing. A hook that refuses either deletion is `HookRejected`, with
-    /// `old` and its log put back.
+    /// nothing. A hook that refuses either deletion is `HookRejected`: at
+    /// the first nothing has moved, and at the second `old` and its log are
+    /// put back.
     pub fn renameRef(store: *Store, gpa: Allocator, io: Io, which: MoveNames, options: MoveOptions) MoveError!void {
         return store.moveRef(gpa, io, .{ .old = which.old, .new = which.new, .how = .rename }, options);
     }
 
     /// git's `refs_copy_existing_ref`: `renameRef`, `old` and its log left
-    /// as they are. git tells `reference-transaction` nothing of a copy in
-    /// either format, so `hooks` starts nothing here.
+    /// as they are, whatever fails. git tells `reference-transaction`
+    /// nothing of a copy in either format, so `hooks` starts nothing here.
     pub fn copyRef(store: *Store, gpa: Allocator, io: Io, which: MoveNames, options: MoveOptions) MoveError!void {
         return store.moveRef(gpa, io, .{ .old = which.old, .new = which.new, .how = .copy }, options);
     }
@@ -1382,66 +1388,135 @@ pub const Store = struct {
     }
 
     /// git's `files_copy_or_rename_ref`.
-    fn moveLoose(store: *Store, gpa: Allocator, io: Io, moving: Moving, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
-        const how = moving.how;
-        const logs = store.commonDir();
-        const old_log = try gpa.print("logs/{s}", .{moving.old});
+    fn moveLoose(store: *Store, gpa: Allocator, io: Io, asked: Moving, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
+        const old_log = try reflog.pathFor(gpa, asked.old);
         defer gpa.free(old_log);
-        const has_log = if (fs.statAt(io, logs, old_log)) |found| has: {
-            const st = found orelse break :has false;
-            if (st.kind == .sym_link) return error.LogIsSymlink;
-            break :has st.kind == .file;
+        var moving = asked;
+        if (fs.statAt(io, store.commonDir(), old_log)) |found| {
+            if (found) |st| switch (st.kind) {
+                .sym_link => return error.LogIsSymlink,
+                .file => moving.old_log = old_log,
+                else => {},
+            };
         } else |err| switch (err) {
             error.Canceled => return error.Canceled,
             // git's `lstat` failing: no log to move.
-            else => false,
-        };
-        if (has_log) switch (how) {
-            .rename => try fs.rename(io, logs, old_log, renamed_log),
-            .copy => {
-                const bytes = (try fs.readFileAlloc(gpa, io, logs, old_log, std.math.maxInt(usize))) orelse return error.NoSuchRef;
-                defer gpa.free(bytes);
-                try fs.atomicWrite(io, logs, renamed_log, bytes, .{ .prefix = ".tmp-copied-log-" });
-                try fs.adjustShared(io, logs, renamed_log, store.sharedPermissions());
-            },
-        };
-        var log_placed = false;
-        store.placeLoose(gpa, io, moving, .{ .has_log = has_log, .placed = &log_placed }, log, runner) catch |err| {
-            const rollback: Rollback = .{ .store = store, .gpa = gpa, .moving = moving, .old_log = if (has_log) old_log else null, .log_placed = log_placed };
-            // git tells no hook of it either.
-            // glint-ignore: Z026 -- the move's own error is the one to report
-            undo.takeBack(io, null, &rollback) catch {};
-            return err;
-        };
+            else => {},
+        }
+        if (moving.how == .copy) return store.placeNew(gpa, io, moving, log, null);
+        var rollback: Rollback = .{ .store = store, .gpa = gpa, .moving = moving };
+        // git tells no hook of it either.
+        errdefer if (rollback.begun) undo.takeBack(io, null, &rollback) catch |err| std.log.warn("could not take back the rename of '{s}': {t}", .{ asked.old, err });
+        try takeOld(&rollback, io, log, runner);
+        try store.placeNew(gpa, io, moving, log, runner);
     }
 
-    /// git's rollback of a move: the old ref written again through its lock
-    /// alone, and its log put back, each as far as it goes ("unable to
-    /// restore logfile").
+    /// The first half of a rename: the old ref deleted, its log set aside
+    /// under its lock. A failure before `begun` has changed nothing.
+    fn takeOld(rollback: *Rollback, io: Io, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
+        const moving = rollback.moving;
+        const store = rollback.store;
+        var tx = store.begin(rollback.gpa, runner);
+        defer tx.deinit(io);
+        try tx.change(moving.old, null, .{ .matches = moving.oid }, .{ .no_deref = true });
+        try tx.prepare(io);
+        if (moving.old_log) |path| try fs.rename(io, store.commonDir(), path, renamed_log);
+        rollback.begun = true;
+        try tx.commit(io, log);
+    }
+
+    /// What a rename that fails puts back: the old ref, made again where
+    /// none is there now, and its log. A ref another writer has made there
+    /// since stays, and so do the lines it logged, after the old ones: only
+    /// what the rename did is taken back.
     const Rollback = struct {
         store: *Store,
         gpa: Allocator,
         moving: Moving,
-        /// The old ref's log, or `null` for a ref that had none.
-        old_log: ?[]const u8,
-        /// Whether that log is at the new name.
-        log_placed: bool,
+        /// Whether the log is set aside and the old ref on its way out.
+        begun: bool = false,
 
         pub fn run(r: *const Rollback, io: Io, pass: undo.Pass) (Allocator.Error || Io.Cancelable)!void {
-            {
-                var tx = r.store.begin(r.gpa, pass.hooks);
-                defer tx.deinit(io);
-                tx.waits = pass.waits;
-                try undo.goOn(tx.update(r.moving.old, .{ .direct = r.moving.oid }, .any));
-                try undo.goOn(tx.commit(io, null));
-            }
-            const old_log = r.old_log orelse return;
+            r.putRef(io, pass) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => |e| return e,
+                error.RefAlreadyExists => try r.putLogOf(io, pass),
+                else => {
+                    var hex: [hash.max_hex_len]u8 = undefined;
+                    std.log.warn("could not put '{s}' back at {s}: {t}", .{ r.moving.old, r.moving.oid.hex(&hex), err });
+                    r.putLogAlone(io);
+                },
+            };
+        }
+
+        /// The old ref made again, its log in place before it is.
+        fn putRef(r: *const Rollback, io: Io, pass: undo.Pass) TransactionError!void {
+            var tx = r.store.begin(r.gpa, pass.hooks);
+            defer tx.deinit(io);
+            tx.waits = pass.waits;
+            try tx.change(r.moving.old, .{ .direct = r.moving.oid }, .must_not_exist, .{ .no_deref = true });
+            try tx.prepare(io);
+            r.putLog(io);
+            try tx.commit(io, null);
+        }
+
+        /// The log put back for a ref that is there, under its lock.
+        fn putLogOf(r: *const Rollback, io: Io, pass: undo.Pass) (Allocator.Error || Io.Cancelable)!void {
+            if (r.moving.old_log == null) return;
+            var buffer: [max_loose_ref]u8 = undefined;
+            var lock = r.store.lockRef(r.gpa, io, r.moving.old, &buffer, pass.waits) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => |e| return e,
+                else => return r.putLogAlone(io),
+            };
+            defer lock.deinit(io);
+            r.putLog(io);
+        }
+
+        /// The log put back by one who holds the ref's lock.
+        fn putLog(r: *const Rollback, io: Io) void {
+            const old_log = r.moving.old_log orelse return;
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            r.joinLog(io, old_log) catch |err| r.warnOfLog(err);
+        }
+
+        fn joinLog(r: *const Rollback, io: Io, old_log: []const u8) MoveError!void {
             const logs = r.store.commonDir();
-            const new_log = try r.gpa.print("logs/{s}", .{r.moving.new});
-            defer r.gpa.free(new_log);
-            // The directories the old log was in went with it.
-            if (std.Io.Dir.path.dirnamePosix(old_log)) |parent| try undo.goOn(fs.makeDirs(io, logs, parent, r.store.sharedPermissions()));
-            try undo.goOn(fs.rename(io, logs, if (r.log_placed) new_log else renamed_log, old_log));
+            const most = std.math.maxInt(usize);
+            const since = (try fs.readFileAlloc(r.gpa, io, logs, old_log, most)) orelse {
+                try r.store.makeLogRoom(io, old_log);
+                return fs.rename(io, logs, renamed_log, old_log) catch |err| switch (err) {
+                    // An earlier pass put it back, and it is gone since.
+                    error.FileNotFound => {},
+                    else => |e| return e,
+                };
+            };
+            defer r.gpa.free(since);
+            // Put back by an earlier pass where it is not there.
+            const kept = (try fs.readFileAlloc(r.gpa, io, logs, renamed_log, most)) orelse return;
+            defer r.gpa.free(kept);
+            const whole = try std.mem.concat(r.gpa, u8, &.{ kept, fs.missingNewline(kept), since });
+            defer r.gpa.free(whole);
+            try r.store.writeLog(io, old_log, whole);
+            fs.removeLeftover(io, logs, renamed_log);
+        }
+
+        /// The log put back without the ref's lock, which another writer
+        /// keeps: only where there is none, so none of its lines is lost.
+        fn putLogAlone(r: *const Rollback, io: Io) void {
+            const old_log = r.moving.old_log orelse return;
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            const logs = r.store.commonDir();
+            r.store.makeLogRoom(io, old_log) catch |err| return r.warnOfLog(err);
+            Io.Dir.renamePreserve(logs, renamed_log, logs, old_log, io) catch |err| switch (err) {
+                // It is back already.
+                error.FileNotFound => {},
+                else => r.warnOfLog(err),
+            };
+        }
+
+        fn warnOfLog(r: *const Rollback, err: anyerror) void {
+            std.log.warn("the log of '{s}' is left at '{s}': {t}", .{ r.moving.old, renamed_log, err });
         }
     };
 
@@ -1449,65 +1524,114 @@ pub const Store = struct {
     /// git's `TMP_RENAMED_LOG`.
     const renamed_log = "logs/refs/.tmp-renamed-log";
 
-    /// A ref on its way: from `old` to `new`, the object it points at.
-    const Moving = struct { old: []const u8, new: []const u8, oid: Oid, how: Move };
+    /// A ref on its way: from `old` to `new`, the object it points at, and
+    /// the path of the log that goes with it, `null` for a ref with none.
+    const Moving = struct { old: []const u8, new: []const u8, oid: Oid, how: Move, old_log: ?[]const u8 = null };
 
-    /// The log of a ref on its way: whether it has one, and whether it is
-    /// in its new place yet.
-    const MovingLog = struct { has_log: bool, placed: *bool };
-
-    /// The steps of `moveLoose` past the log set aside: the old ref gone
-    /// for a rename, the log in its new place, and the new ref written, over
-    /// any ref there, with its line.
-    fn placeLoose(store: *Store, gpa: Allocator, io: Io, p: Moving, moving_log: MovingLog, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
-        const logs = store.commonDir();
-        if (p.how == .rename) {
-            var tx = store.begin(gpa, runner);
-            defer tx.deinit(io);
-            try tx.change(p.old, null, .{ .matches = p.oid }, .{ .no_deref = true });
-            try tx.commit(io, log);
-        }
+    /// The second half of a rename, and all of a copy: the new ref written,
+    /// over any ref there, its log whole before it under the one lock. A
+    /// failure leaves what was at the new name, the ref and the log.
+    fn placeNew(store: *Store, gpa: Allocator, io: Io, p: Moving, log: LogMessage, runner: ?*hooks.Runner) MoveError!void {
         const there = try store.readOid(gpa, io, p.new) != null;
-        if (moving_log.has_log) {
-            const new_log = try gpa.print("logs/{s}", .{p.new});
-            defer gpa.free(new_log);
-            if (std.Io.Dir.path.dirnamePosix(new_log)) |parent| {
-                fs.makeDirs(io, logs, parent, store.sharedPermissions()) catch |err| switch (err) {
-                    error.PathAlreadyExists => {},
-                    else => |e| return e,
-                };
-            }
-            if (!try fs.removeEmptyTree(io, logs, new_log)) return error.RefNameConflict;
-            try fs.rename(io, logs, renamed_log, new_log);
-            moving_log.placed.* = true;
-        }
-        // git locks the new ref with the old one's object as its old
-        // value, so its line goes from the object to itself, and `HEAD`'s
-        // too when `HEAD` names a new ref that was there already (a copy
-        // onto a branch), which it reads before the ref is written.
-        const head_too = p.how == .copy and there and head: {
-            const head_ref = (try store.read(gpa, io, "HEAD")) orelse break :head false;
-            const target = switch (head_ref) {
-                .direct => break :head false,
-                .symbolic => |target| target,
-            };
-            defer gpa.free(target);
-            break :head std.mem.eql(u8, target, p.new);
+        // git's rename deletes a ref at the new name, which its hook is told
+        // where it reads one, and writes the new ref through its lock alone,
+        // of which no hook hears. Here the one stands until the other is in
+        // its place.
+        const replaces = p.how == .rename and there;
+        var tx = store.begin(gpa, if (replaces) runner else null);
+        defer tx.deinit(io);
+        try tx.change(p.new, .{ .direct = p.oid }, .any, .{ .no_deref = true });
+        tx.edits.items[0].replaces = replaces;
+        try tx.prepare(io);
+
+        // A cancel waits from here until the log and the ref are in place.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        const logs = store.commonDir();
+        const new_log = try reflog.pathFor(gpa, p.new);
+        defer gpa.free(new_log);
+        const before = try fs.readFileAlloc(gpa, io, logs, new_log, std.math.maxInt(usize));
+        defer if (before) |bytes| gpa.free(bytes);
+        errdefer store.putLogBefore(io, new_log, before, tx.edits.items[0].ref);
+        try store.placeLog(gpa, io, p, .{ .path = new_log, .before = before }, log);
+        // git locks the new ref with the old one's object as its old value,
+        // so its line goes from the object to itself, and `HEAD`'s too when
+        // `HEAD` names a new ref that was there already, a copy onto a
+        // branch. The transaction holds `HEAD`'s lock then.
+        if (p.how == .copy and there) if (tx.by_name.get("HEAD")) |at| if (!tx.edits.items[at].rejected) try store.logMoved(gpa, io, p.oid, log);
+        tx.commit(io, null) catch |err| {
+            if (!tx.edits.items[0].installed) return err;
+            // A loose ref goes before a packed one.
+            std.log.warn("'{s}' is written, and its old value may be left in packed-refs: {t}", .{ p.new, err });
         };
-        {
-            // git's rename deletes a ref at the new name, which its hook is
-            // told where it reads one, and writes the new ref through its
-            // lock alone, of which no hook hears. Here the one stands until
-            // the other is in its place.
-            const replaces = p.how == .rename and there;
-            var tx = store.begin(gpa, if (replaces) runner else null);
-            defer tx.deinit(io);
-            try tx.change(p.new, .{ .direct = p.oid }, .any, .{ .no_deref = true });
-            tx.edits.items[0].replaces = replaces;
-            try tx.commit(io, null);
+        if (p.how == .rename and p.old_log != null) fs.removeLeftover(io, logs, renamed_log);
+    }
+
+    /// The path of the log at a move's new name, and what stood there,
+    /// `null` for none.
+    const NewLog = struct { path: []const u8, before: ?[]const u8 };
+
+    /// The log of the ref at its new name, in one write: the old ref's, or
+    /// for a copy of a ref that has none the one that is there, and the
+    /// line of the move where the policy asks for one. A rename leaves
+    /// nothing of the log of a ref it replaces.
+    fn placeLog(store: *Store, gpa: Allocator, io: Io, p: Moving, at: NewLog, log: LogMessage) MoveError!void {
+        const logs = store.commonDir();
+        const moved = if (p.old_log) |path| try fs.readFileAlloc(gpa, io, logs, if (p.how == .rename) renamed_log else path, std.math.maxInt(usize)) else null;
+        defer if (moved) |bytes| gpa.free(bytes);
+        const from = moved orelse if (p.how == .copy) at.before else null;
+        if (reflog.shouldLog(log.policy, p.new, from != null)) {
+            const bytes = try reflog.withEntry(gpa, from orelse "", .{ .old = p.oid, .new = p.oid, .who = log.who, .message = log.message });
+            defer gpa.free(bytes);
+            try store.makeLogRoom(io, at.path);
+            return store.writeLog(io, at.path, bytes);
         }
-        try store.appendLog(gpa, io, .{ .name = p.new, .old = p.oid, .new = p.oid }, log);
-        if (head_too) try store.appendLog(gpa, io, .{ .name = "HEAD", .old = p.oid, .new = p.oid }, log);
+        if (moved) |bytes| {
+            try store.makeLogRoom(io, at.path);
+            return store.writeLog(io, at.path, bytes);
+        }
+        if (from == null and at.before != null) try fs.deleteFile(io, logs, at.path);
+    }
+
+    /// `HEAD`'s line of a move of the branch it names, `HEAD`'s lock held.
+    fn logMoved(store: *Store, gpa: Allocator, io: Io, oid: Oid, log: LogMessage) MoveError!void {
+        const dir = store.dirFor("HEAD");
+        if (!reflog.shouldLog(log.policy, "HEAD", try reflog.exists(gpa, io, dir, "HEAD"))) return;
+        const text = try reflog.normalizeMessage(gpa, log.message);
+        defer gpa.free(text);
+        try reflog.append(gpa, io, dir, .{ .ref = "HEAD", .old = oid, .new = oid, .who = log.who, .message = text, .shared = store.sharedPermissions(), .sync = store.referenceSync() });
+    }
+
+    /// The log a move that failed found at the new name put back, or with
+    /// none the move's own taken away.
+    fn putLogBefore(store: *Store, io: Io, path: []const u8, before: ?[]const u8, ref: names.Checked) void {
+        const logs = store.commonDir();
+        if (before) |bytes| {
+            store.writeLog(io, path, bytes) catch |err| std.log.warn("could not put the log of '{s}' back: {t}", .{ ref.bytes, err });
+            return;
+        }
+        fs.deleteFile(io, logs, path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.IsDir => {},
+            else => std.log.warn("could not remove the log of '{s}': {t}", .{ ref.bytes, err }),
+        };
+        removeEmptyLogParents(io, logs, ref);
+    }
+
+    /// The directories the log at `path` goes in, and those the logs of
+    /// refs since gone left empty out of its place.
+    fn makeLogRoom(store: *Store, io: Io, path: []const u8) MoveError!void {
+        const logs = store.commonDir();
+        if (std.Io.Dir.path.dirnamePosix(path)) |parent| fs.makeDirs(io, logs, parent, store.sharedPermissions()) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        if (!try fs.removeEmptyTree(io, logs, path)) return error.RefNameConflict;
+    }
+
+    /// The log at `path` replaced whole, its ref's lock held.
+    fn writeLog(store: *Store, io: Io, path: []const u8, bytes: []const u8) MoveError!void {
+        try fs.atomicWrite(io, store.commonDir(), path, bytes, .{ .prefix = ".tmp-moved-log-", .sync = store.referenceSync() });
+        try fs.adjustShared(io, store.commonDir(), path, store.sharedPermissions());
     }
 
     /// git's `refs_verify_refname_available`, with one name passed over: a

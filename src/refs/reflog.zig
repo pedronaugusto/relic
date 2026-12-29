@@ -148,6 +148,19 @@ fn writeEntry(w: *Io.Writer, entry: Entry) Allocator.Error!void {
     w.writeByte('\n') catch return error.OutOfMemory;
 }
 
+/// The bytes of a whole log, `log`, with a line for `entry` at its end, the
+/// message collapsed as a transaction's is, and the newline between that a
+/// last line cut short lacks. The result is the caller's.
+pub fn withEntry(gpa: Allocator, log: []const u8, entry: Entry) Allocator.Error![]u8 {
+    const message = try normalizeMessage(gpa, entry.message);
+    defer gpa.free(message);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_][]const u8{ log, fs.missingNewline(log) }) |text| out.writer.writeAll(text) catch return error.OutOfMemory;
+    try writeEntry(&out.writer, .{ .old = entry.old, .new = entry.new, .who = entry.who, .message = message });
+    return out.toOwnedSlice();
+}
+
 pub const WholeOptions = struct { ref: []const u8, entries: []const Entry, shared: fs.Shared = .umask, sync: fs.Sync = .none };
 
 /// Write `logs/<ref>`, which is not there yet, whole: a line for each of

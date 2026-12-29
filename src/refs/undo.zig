@@ -64,12 +64,6 @@ pub fn takeBack(io: Io, runner: ?*hooks.Runner, undo: anytype) !void {
     };
 }
 
-/// A step's failure passed over, as git's own undo goes on past one, but
-/// for a cancel, which ends the pass.
-pub fn goOn(result: anytype) Io.Cancelable!void {
-    result catch |err| if (err == error.Canceled) return error.Canceled;
-}
-
 test "a blocked pass waits for the shorter of the configured wait and git's default" {
     const default: fs.OnContention = .{ .wait = .fromMilliseconds(100) };
     const short: fs.OnContention = .{ .wait = .fromMilliseconds(5) };

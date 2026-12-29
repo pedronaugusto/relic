@@ -156,6 +156,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A transaction in a reftable moves every ref of a stack or none, and its result says which: once the list that names its table is in place, a cancel is kept for the task's next cancelation point, a compaction that fails is left to the next one, and `reference-transaction` hears `committed`.
 - A symbolic ref that names a broken ref, or one that comes back to itself, is given another target or an object, or is deleted, in both ref formats, as git does it. So `commit.head.attach` and `commit.head.detach` take `HEAD` off a broken branch, `rev_walk.bisect` does, and `commit.branch.delete` judges the others there by their upstreams.
 - `refs.Store.renameRef`, and `commit.branch.rename` with `force`, keep the branch at the new name until the renamed one takes its place. A rename that fails or is canceled leaves it there.
+- `refs.Store.renameRef` and `refs.Store.copyRef`, and with them `commit.branch.rename` and `commit.branch.copy`, take back only what they did when they fail or are canceled. A commit another writer makes on the old branch meanwhile stays, with its log line after the ones that were there. A copy never writes the branch it copies. git's rename sets the branch back.
+- A loose ref that is renamed or copied has its log whole, the line of the move too, before it is at the new name, all under the one lock. A cancel from then on is kept for the task's next cancelation point.
 
 ## [0.32.1] - 2026-12-27
 
