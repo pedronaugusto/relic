@@ -525,7 +525,7 @@ const Mover = struct {
         if (gitmodules_modified) {
             var spec = try pathspec_mod.parse(m.gpa, &.{".gitmodules"});
             defer spec.deinit();
-            _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = m.options.grants.programs, .paths = &spec, .stage_deletions = false });
+            _ = try checkout.addAll(m.gpa, io, wt, .{ .index = m.index, .db = m.repo.objectDatabase() }, .{ .rules = rules, .programs = m.options.grants.programs, .paths = &spec, .sparse = true, .stage_deletions = false });
         }
 
         // `remove_empty_src_dirs`: a directory everything moved out of goes,

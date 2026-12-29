@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.engine.Rules` gains `behind`, which has no default: the index whose `.gitattributes` and `.gitignore` `writeEntry` and `writeBytes` go by where the working tree has none. Migration: `rules.over(&index, db)`, or `.behind = null` in rules built by hand.
   - `worktree.attributes.Error`, `worktree.ignore.FileError` and `worktree.ignore.Error` gain `worktree.attributes.CopyError`, for a damaged copy in the index. Migration: add an `else` or the names to a switch over them.
   - So do the errors of what reads attributes: `worktree.attributes.Skipped.Reason` and `worktree.attributes.Skipped.reason`, `diff.WhitespaceRule.of`, `diff.driver.Drivers.of`, `diff.driver.Drivers.ofPath`, `diff.driver.Drivers.algorithm`, `diff.driver.Drivers.isBinary`, `diff.numstat`, `diff.NumstatError`, `diff.stat.files` and `diff.stat.Error`. Migration: the same.
+- `worktree.engine.Rules` gains `sparse`, which has no default: the sparse patterns `addAll` goes by. `Repository.loadWorktree` reads them. Migration: `.sparse = null` in rules built by hand, which leaves nothing out.
 - `worktree.ignore.Checker` is relic's own and is made with a `worktree.attributes.From`. Migration: as for `addDirectory`.
 - `worktree.list`, which is `worktree.engine.list`, takes a `worktree.Inputs`. Migration: `.{ .index = &index, .db = db }` for `&index`.
 
@@ -26,9 +27,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.driver.Drivers.behind` and `diff.WhitespaceRule.behind` give a diff of the working tree or the index the `.gitattributes` the index has.
 - `commit.merging.Options.not_put_back`, and `submodule.MergeOptions.not_put_back` for a merge inside a submodule, lists the files a stopped merge could not put back, a `merge.three_way.NotPutBack`.
 - `transport.receive_pack.Options.max_object_bytes` and `relic_net.http_backend.Options.max_object_bytes` say how large an object of a push may be to be held in memory, 2 GiB unless set.
+- `worktree.engine.AddOptions.sparse` is `git add --sparse`: what a sparse checkout leaves out is staged too. `worktree.engine.AddOutcome.outside_sparse` counts the new files and repositories left alone.
 
 ### Changed
 
+- `worktree.addAll` in a sparse checkout stages nothing the patterns leave out, as `git add` does: no new file, change, removal or resolved conflict. `AddOptions.sparse` stages it all the same.
 - A `worktree.snapshot.Store` with `.durability = .none`, the default, syncs nothing: its packs are no longer synced. Set `.durability = .durable` to have them, and everything else a snapshot needs, synced. `OpenOptions.odb.fsync` is not read.
 - For development: `-Dref-formats` is `files` in ReleaseFast and `reftable` in the hardened run where it is not given; the hardened run sweeps the crashes of five operations, and ReleaseFast and the coverage build stop a merge or a rebase at one step in eleven.
 

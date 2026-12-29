@@ -197,6 +197,7 @@ test "patterns that are not a cone, or an unmerged entry, leave the index full" 
 
 const worktree = @import("../checkout/checkout.zig");
 const repo_mod = @import("../repo/repo.zig");
+const sparse_checkout = @import("../worktree/sparse_checkout.zig");
 
 /// `git status --porcelain` as text, from a status: changes first, then
 /// untracked paths, each sorted, which is git's order.
@@ -300,8 +301,8 @@ test "status, write-tree and add on a sparse index say what they say on the full
     var state = try repo.loadWorktree(io, .{ .filters = .none });
     defer state.deinit(io);
     const rules = state.rules();
-    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
-    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &full, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null });
+    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null, .sparse = true });
+    _ = try worktree.addAll(gpa, io, git.dir, .{ .index = &full, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = null, .sparse = true });
     try std.testing.expect(index.sparse);
     try std.testing.expect(index.find("D/E/stray.txt") != null);
     try std.testing.expect(index.find("A/X/") != null);
@@ -322,6 +323,93 @@ test "status, write-tree and add on a sparse index say what they say on the full
     const ours = try relicStatus(gpa, io, &repo, &locked.index);
     defer gpa.free(ours);
     try std.testing.expectEqualStrings(after, ours);
+}
+
+/// What stands in a sparse checkout before an add, by git in both.
+const Outside = enum {
+    new_files,
+    changed,
+    gone,
+    conflicted,
+    repositories,
+    submodules_moved,
+
+    fn make(o: Outside, io: Io, git: *testgit.Repo) !void {
+        switch (o) {
+            .new_files => for ([_][]const u8{ "D/new.txt", "A/B/new.txt", "A/X/new.txt", "new.txt" }) |path| try git.writeFile(io, path, "new\n"),
+            .changed => for ([_][]const u8{ "D/d.txt", "A/B/b.txt", "top.txt" }) |path| try git.writeFile(io, path, "changed\n"),
+            .gone => {
+                try git.exec(io, &.{ "update-index", "--no-skip-worktree", "D/d.txt" });
+                try git.dir.deleteFile(io, "A/B/b.txt");
+            },
+            .conflicted => {
+                const blob = try git.line(io, &.{ "rev-parse", ":top.txt" });
+                defer git.gpa.free(blob);
+                for ([_][]const u8{ "D/d.txt", "A/B/b.txt" }) |path| {
+                    try git.exec(io, &.{ "update-index", "--force-remove", path });
+                    const stages = try git.gpa.print("100644 {0s} 1\t{1s}\n100644 {0s} 2\t{1s}\n100644 {0s} 3\t{1s}\n", .{ blob, path });
+                    defer git.gpa.free(stages);
+                    git.gpa.free(try git.runInput(io, &.{ "update-index", "--index-info" }, stages));
+                    try git.writeFile(io, path, "resolved\n");
+                }
+            },
+            .repositories => for ([_][]const u8{ "D/r", "A/B/r", "r" }) |path| try commitIn(io, git, path),
+            .submodules_moved => for ([_][]const u8{ "D/r", "A/B/r", "r" }) |path| {
+                try commitIn(io, git, path);
+                try git.exec(io, &.{ "add", "--sparse", path });
+                try commitIn(io, git, path);
+            },
+        }
+    }
+
+    fn commitIn(io: Io, git: *testgit.Repo, path: []const u8) !void {
+        try git.exec(io, &.{ "init", "-q", path });
+        try git.exec(io, &.{ "-C", path, "commit", "-q", "--allow-empty", "-m", "one" });
+    }
+};
+
+test "an add in a sparse checkout stages nothing the patterns leave out, and all of it when asked, as git's does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "--cone", "--no-sparse-index", "A/B" },
+        &.{ "--cone", "--sparse-index", "A/B" },
+        &.{ "--no-cone", "/A/B", "/r/*" },
+        &.{ "--no-cone", "/A/B", "/r/" },
+    }) |patterns| for (std.enums.values(Outside)) |outside| for ([_]bool{ false, true }) |asked| {
+        errdefer std.debug.print("{s} {s} {t} --sparse {}\n", .{ patterns[0], patterns[patterns.len - 1], outside, asked });
+        var git = try testgit.Repo.init(gpa, io, &.{});
+        defer git.deinit();
+        try setupTree(io, &git);
+        const set = try std.mem.concat(gpa, []const u8, &.{ &.{ "sparse-checkout", "set" }, patterns });
+        defer gpa.free(set);
+        try git.exec(io, set);
+        try outside.make(io, &git);
+
+        var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+        defer repo.deinit(io);
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        _ = try sparse_checkout.unmarkPresent(io, &repo, &index);
+        var state = try repo.loadWorktree(io, .{ .filters = .none });
+        defer state.deinit(io);
+        const outcome = try worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null, .sparse = asked });
+
+        var said = try git.capture(io, if (asked) &.{ "add", "--sparse", "-A" } else &.{ "add", "-A" });
+        defer said.deinit(gpa);
+        try expect.equal(said.code != 0, outcome.outside_sparse != 0);
+        var theirs = try repo.openIndex(io);
+        defer theirs.deinit();
+        for ([_]*index_mod.Index{ &theirs, &index }) |each| try sparseindex_mod.expand(gpa, io, each, repo.objectDatabase(), null);
+        try expect.equal(theirs.items().len, index.items().len);
+        for (theirs.items(), index.items()) |want, got| {
+            errdefer std.debug.print("at {s}, stage {d}\n", .{ want.path, want.stage });
+            try std.testing.expectEqualStrings(want.path, got.path);
+            try expect.equal(want.stage, got.stage);
+            try expect.equal(want.mode, got.mode);
+            try std.testing.expect(want.oid.eql(got.oid));
+        }
+    };
 }
 
 test "checkout and reset on a sparse index leave what they leave on the full one" {

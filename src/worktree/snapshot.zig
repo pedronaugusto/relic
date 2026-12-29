@@ -179,6 +179,8 @@ pub const Store = struct {
             .rules = rules,
             .new_blobs = .auto,
             .indexed_db = source_db,
+            // A snapshot is of what is there.
+            .sparse = true,
             .programs = options.programs,
             .filter_report = options.filter_report,
             .refusal = options.refusal,

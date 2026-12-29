@@ -188,7 +188,7 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
         if (try removeFiles(gpa, io, repo, work, index, outcome.removed, picked.items)) {
             var gitmodules = try pathspec_mod.parse(gpa, &.{".gitmodules"});
             defer gitmodules.deinit();
-            _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.grants.programs, .paths = &gitmodules, .stage_deletions = false });
+            _ = try checkout.addAll(gpa, io, work, .{ .index = index, .db = repo.objectDatabase() }, .{ .rules = rules, .programs = options.grants.programs, .paths = &gitmodules, .sparse = true, .stage_deletions = false });
         }
     };
     try locked.commit(io);

@@ -163,6 +163,10 @@ pub const Rules = struct {
     /// `writeBytes`, which are given none. `over` sets it; with `null` only
     /// the working tree's own are read.
     behind: ?attributes.Behind,
+    /// A sparse checkout's patterns, for `addAll`, which stages nothing
+    /// they leave out; `null` leaves nothing out. Nothing else goes by it: a
+    /// checkout is told in `CheckoutOptions.left_out`.
+    sparse: ?*const sparse.Patterns,
     /// `--recurse-submodules` and `submodule.recurse`: what moves the
     /// submodules whose gitlinks are written or removed. Without one a
     /// gitlink is written as an empty directory.
@@ -188,6 +192,7 @@ pub const Rules = struct {
             .hide_dot_files = .dot_git_only,
             .ignore_stat = false,
             .behind = null,
+            .sparse = null,
         };
     }
 
@@ -257,6 +262,11 @@ pub const AddOutcome = struct {
     /// Files skipped under `AddOptions.ignore_errors`. `error_report` names
     /// each path and the error that prevented staging it.
     skipped_errors: u32 = 0,
+    /// Files, and repositories inside the working tree, that the index has
+    /// nothing for and that were left alone because the sparse patterns
+    /// (`Rules.sparse`) leave them out. `git add` names them and exits
+    /// with 1, the rest staged.
+    outside_sparse: u32 = 0,
 };
 
 /// Where the blobs a staging pass writes are put.
@@ -326,6 +336,10 @@ pub const AddOptions = struct {
     /// ignored file or an empty directory given by its name is something,
     /// though it is not staged.
     paths: ?*const pathspec.Pathspec = null,
+    /// `--sparse`: what the sparse patterns (`Rules.sparse`) leave out is
+    /// staged like the rest. Without it nothing there is, as in git: not a
+    /// new file, a change, a removal or a conflict's resolution.
+    sparse: bool = false,
     /// Where the objects the index names are, for the `.gitattributes` and
     /// `.gitignore` read from it, where that is not the database new ones go
     /// to.
@@ -458,6 +472,10 @@ pub const SparseInputs = struct { index: *Index, db: *Odb, patterns: *const spar
 /// `error.ObjectFormatMismatch`, a submodule the index has among them.
 /// A conflicted submodule whose directory is there is staged and refused the
 /// same way.
+///
+/// In a sparse checkout what the patterns leave out stays in the index as it
+/// is, whatever the disk has there, unless `AddOptions.sparse` says
+/// otherwise; `AddOutcome.outside_sparse` counts what git would name.
 pub fn addAll(
     gpa: Allocator,
     io: Io,
@@ -855,6 +873,23 @@ const Walker = struct {
         }
     }
 
+    /// Whether the sparse patterns leave `path` out, asked of it as of a
+    /// file, a submodule too, as git's `path_in_sparse_checkout` is.
+    fn outside(w: *const Walker, path: []const u8) bool {
+        if (w.options.sparse) return false;
+        const patterns = w.options.rules.sparse orelse return false;
+        return !patterns.includes(path, .file);
+    }
+
+    /// `outside` for a repository the index has nothing for, which git asks
+    /// of as `sub/`: the patterns answer as for a file in it.
+    fn repositoryOutside(w: *const Walker, path: []const u8) Allocator.Error!bool {
+        if (w.options.sparse or w.options.rules.sparse == null) return false;
+        const inside = try w.gpa.print("{s}/-", .{path});
+        defer w.gpa.free(inside);
+        return w.outside(inside);
+    }
+
     /// Whether the rules leave out `path`, by its own name or a directory
     /// above it: one the index has files under is walked all the same.
     fn excluded(w: *Walker, path: []const u8, kind: ignore.Kind) bool {
@@ -923,7 +958,7 @@ const Walker = struct {
             if (entry.mode == .gitlink) {
                 if (!w.scope.names(path, true)) return;
                 try w.markSeen(path);
-                if (unwatched(entry.*)) return;
+                if (unwatched(entry.*) or w.outside(path)) return;
                 const checked_out = (w.checkedOut(path) catch |err| switch (err) {
                     error.ObjectFormatMismatch => return w.skipFile(path, err),
                     else => |e| return e,
@@ -979,6 +1014,12 @@ const Walker = struct {
             return;
         };
         try w.markSeen(path);
+        if (unmergedEntry(w.index, path) != null) {
+            if (w.outside(path)) return;
+        } else if (try w.repositoryOutside(path)) {
+            w.outcome.outside_sparse += 1;
+            return;
+        }
         const checked_out = (w.checkedOut(path) catch |err| switch (err) {
             error.ObjectFormatMismatch => return w.skipFile(path, err),
             else => |e| return e,
@@ -1021,7 +1062,7 @@ const Walker = struct {
     fn takenOut(node: *const attributes.Behind.Changes, io: Io, path: []const u8) attributes.Error!?attributes.Behind.Change {
         const w: *const Walker = @alignCast(@fieldParentPtr("changes", node)); // takenOut is installed only on a Walker's node
         const entry: *const index_mod.Entry = w.index.find(path) orelse unmergedEntry(w.index, path) orelse return null;
-        if (unwatched(entry.*) or !w.scope.names(path, false)) return null;
+        if (unwatched(entry.*) or !w.scope.names(path, false) or w.outside(path)) return null;
         const found = fs.statAt(io, w.wt.get(), path) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             // There, and closed to this process: it stays as it is.
@@ -1036,7 +1077,7 @@ const Walker = struct {
     fn gone(w: *const Walker, arena: Allocator) Allocator.Error![]const []const u8 {
         var paths: std.ArrayList([]const u8) = .empty;
         for (w.index.items()) |entry| {
-            if (!w.scope.names(entry.path, entry.mode == .gitlink) or unwatched(entry) or entry.isSparseDirectory() or w.seen.contains(entry.path)) continue;
+            if (!w.scope.names(entry.path, entry.mode == .gitlink) or unwatched(entry) or entry.isSparseDirectory() or w.seen.contains(entry.path) or w.outside(entry.path)) continue;
             try paths.append(arena, try arena.dupe(u8, entry.path));
         }
         return paths.items;
@@ -1093,6 +1134,10 @@ const Walker = struct {
             return;
         };
         try w.markSeen(path);
+        if (w.outside(path)) {
+            if (tracked == null and !conflicted) w.outcome.outside_sparse += 1;
+            return;
+        }
 
         const mode = modeOnDisk(found, if (tracked) |entry| entry.mode else null, w.options.rules);
 
@@ -3841,6 +3886,8 @@ pub fn addResolved(
     for (unmerged.items) |path| {
         var each = options;
         each.stage_deletions = true;
+        // git's `--resolved` does not ask the sparse patterns.
+        each.sparse = true;
         _ = try addFrom(gpa, io, wt, inputs, each, .{ .at = path });
     }
     return .{ .staged = unmerged.items, .unresolved = &.{}, .arena = arena_state };

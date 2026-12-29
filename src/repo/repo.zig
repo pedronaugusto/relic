@@ -41,6 +41,7 @@ const commit_cache = @import("cache.zig");
 const shallow = @import("../walk/shallow.zig");
 const ignore = @import("../patterns.zig").ignore;
 const attributes = @import("../patterns.zig").attributes;
+const sparse = @import("../patterns.zig").sparse;
 const worktree = @import("../checkout/checkout.zig");
 const worktrees = @import("../checkout/worktrees.zig");
 const filter = @import("../checkout/filter.zig");
@@ -2116,6 +2117,8 @@ pub const Repository = struct {
         arena: std.heap.ArenaAllocator.State,
         /// Private: the drivers loaded for `Filters.configured`. Owned.
         loaded: ?filter.Drivers,
+        /// Private: a sparse checkout's patterns. Owned.
+        sparse_patterns: ?sparse.Patterns,
         /// Private: the rules, but for what points into this.
         base: worktree.Rules,
 
@@ -2127,12 +2130,14 @@ pub const Repository = struct {
             out.ignore = &state.ignore;
             out.attrs = &state.attributes;
             if (state.loaded) |*drivers| out.filters = .{ .drivers = drivers };
+            out.sparse = if (state.sparse_patterns) |*patterns| patterns else null;
             return out;
         }
 
         /// Release everything.
         pub fn deinit(state: *WorktreeState, io: Io) void {
             if (state.loaded) |*drivers| drivers.deinit(io);
+            if (state.sparse_patterns) |*patterns| patterns.deinit();
             state.attributes.deinit();
             state.ignore.deinit();
             var arena = state.arena.promote(state.gpa);
@@ -2173,18 +2178,35 @@ pub const Repository = struct {
             .working_tree => try repo.timestampResolution(io),
             .global => .nanosecond,
         };
+        var sparse_patterns: ?sparse.Patterns = switch (options.attributes) {
+            .working_tree => try repo.loadSparse(io),
+            .global => null,
+        };
+        errdefer if (sparse_patterns) |*patterns| patterns.deinit();
         return .{
             .ignore = ignored,
             .attributes = attrs,
             .gpa = gpa,
             .arena = arena.state,
             .loaded = loaded,
+            .sparse_patterns = sparse_patterns,
             .base = repo.engineRules(core, selected, resolution),
         };
     }
 
+    /// The patterns of `info/sparse-checkout` where `core.sparseCheckout`
+    /// is on, read as a cone where `core.sparseCheckoutCone` asks for one.
+    fn loadSparse(repo: *Repository, io: Io) LoadWorktreeError!?sparse.Patterns {
+        const config = repo.configuration();
+        if (!try config.getBool("core.sparsecheckout", false)) return null;
+        return sparse.Patterns.load(repo.data().gpa, io, repo.gitDirectory(), .{
+            .case_fold = repo.data().settings.ignore_case,
+            .cone = try config.getBool("core.sparsecheckoutcone", false),
+        });
+    }
+
     /// The engine's rules as the published settings have them, with no
-    /// ignore rules and no attributes.
+    /// ignore rules, no attributes and no sparse patterns.
     fn engineRules(repo: *Repository, core: attributes.CoreSettings, filters: filter.Selected, resolution: fs.Resolution) worktree.Rules {
         return .{
             .ignore = null,
@@ -2203,6 +2225,7 @@ pub const Repository = struct {
             .symlinks = repo.data().settings.symlinks,
             .protect = repo.data().settings.protect,
             .behind = null,
+            .sparse = null,
         };
     }
 
