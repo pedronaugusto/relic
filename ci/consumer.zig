@@ -18,6 +18,14 @@ pub fn main() void {
     // The network's engines, reached only through relic_net.
     const means: relic.transport.Means = .{ .programs = null, .network = &relic_net.network };
     _ = means;
+    // README.md's line, in the options every such operation takes.
+    const programs: @FieldType(relic.transport.Means, "programs") = null;
+    const options: struct { means: relic.transport.Means } = .{
+        // --- README:means ---
+        .means = .{ .programs = programs, .network = &relic_net.network },
+        // --- README:means ---
+    };
+    _ = options;
     if (@hasDecl(relic.transport.smart_http, "connect")) @compileError("relic.transport.smart_http publishes its engine");
     if (@hasDecl(relic.transport, "http_backend")) @compileError("git's http-backend is relic_net's");
     _ = &relic_net.http_backend.Backend;

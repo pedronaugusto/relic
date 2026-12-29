@@ -44,9 +44,11 @@ ls-remote, a submodule's update, a lazy fetch, a bundle URI, Git LFS's
 transfers and locks) takes a `transport.Means`, required, whose two fields
 each program states:
 
+<!-- BEGIN GENERATED zig build docs -- means -->
 ```zig
 .means = .{ .programs = programs, .network = &relic_net.network },
 ```
+<!-- END GENERATED -->
 
 `programs` is the permission to run ssh, remote helpers, credential helpers
 and proxy commands, or `null` for none. `network` is the engines that reach
@@ -256,20 +258,22 @@ cannot make a snapshot unreadable.
 Objects already owned are not copied again; a bounded cache skips subtrees
 whose closure has been completed. Reopening rebuilds that cache as needed.
 
+<!-- BEGIN GENERATED zig build docs -- snapshots -->
 ```zig
 const snapshots = relic.worktree.snapshot;
 var store = try snapshots.Store.open(gpa, io, private_dir, .{
     .kind = repo.objectFormat(),
 });
 defer store.deinit(io);
-const first = (try store.capture(io, .{ .repository = &repo }, .{ .programs = null })).snapshot;
-const second = (try store.capture(io, .{ .repository = &repo }, .{ .programs = null })).snapshot;
+const first = (try store.capture(io, .{ .repository = repo }, .{ .programs = null })).snapshot;
+const second = (try store.capture(io, .{ .repository = repo }, .{ .programs = null })).snapshot;
 var changes = try store.diff(io, first, second, .{});
 defer changes.deinit();
 _ = try store.restore(io, first, destination_dir, .{
     .checkout = .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null },
 });
 ```
+<!-- END GENERATED -->
 
 The source index supplies tracked paths, including ignored ones. Capture
 reads their working files and untracked-not-ignored files under the source's

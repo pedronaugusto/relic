@@ -18,6 +18,16 @@
       "imports": [
         "relic"
       ]
+    },
+    "zig build docs -- means": {
+      "source": "ci/consumer.zig",
+      "region": "means",
+      "imports": []
+    },
+    "zig build docs -- snapshots": {
+      "source": "examples/usage.zig",
+      "region": "snapshots",
+      "imports": []
     }
   },
   "checks": [

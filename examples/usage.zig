@@ -152,6 +152,33 @@ fn cycle(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, scratch_name: []co
     var buf: [64]u8 = undefined;
     std.debug.assert(std.mem.eql(u8, try dir.readFile(io, "src/main.zig", &buf), "pub fn main() void {}\n"));
     std.debug.assert(std.mem.eql(u8, try dir.readFile(io, "build.log", &buf), "not staged\n"));
+
+    // Under `.git`, where no capture looks.
+    const private_dir = try dir.createDirPathOpen(io, ".git/snapshots", .{ .open_options = .{ .iterate = true } });
+    defer private_dir.close(io);
+    const destination_dir = try dir.createDirPathOpen(io, ".git/restored", .{ .open_options = .{ .iterate = true } });
+    defer destination_dir.close(io);
+    try recording(gpa, io, &repo, private_dir, destination_dir);
+    std.debug.assert(std.mem.eql(u8, try destination_dir.readFile(io, "src/main.zig", &buf), "pub fn main() void {}\n"));
+}
+
+/// The working tree recorded twice with nothing changed between, and restored elsewhere.
+fn recording(gpa: std.mem.Allocator, io: std.Io, repo: *relic.repo.Repository, private_dir: std.Io.Dir, destination_dir: std.Io.Dir) !void {
+    // --- README:snapshots ---
+    const snapshots = relic.worktree.snapshot;
+    var store = try snapshots.Store.open(gpa, io, private_dir, .{
+        .kind = repo.objectFormat(),
+    });
+    defer store.deinit(io);
+    const first = (try store.capture(io, .{ .repository = repo }, .{ .programs = null })).snapshot;
+    const second = (try store.capture(io, .{ .repository = repo }, .{ .programs = null })).snapshot;
+    var changes = try store.diff(io, first, second, .{});
+    defer changes.deinit();
+    _ = try store.restore(io, first, destination_dir, .{
+        .checkout = .{ .rules = .folder(null, null, .{ .without = &.{} }), .programs = null },
+    });
+    // --- README:snapshots ---
+    std.debug.assert(changes.items.len == 0);
 }
 
 test "overlapping usage examples own different scratch directories" {
