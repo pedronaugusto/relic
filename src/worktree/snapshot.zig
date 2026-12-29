@@ -242,7 +242,7 @@ pub const Store = struct {
         if (options.from) |before| if (before.tree.kind != store.db.objectFormat()) return error.ObjectFormatMismatch;
         var staged: index.Index = .initEmpty(store.gpa, store.db.objectFormat());
         defer staged.deinit();
-        if (options.from) |before| _ = try worktree.resetIndex(store.gpa, io, &staged, &store.db, before.tree);
+        if (options.from) |before| _ = try worktree.resetIndex(store.gpa, io, .{ .index = &staged, .db = &store.db, .tree = before.tree, .patterns = null });
         var attrs = try attributes_mod.Attrs.init(store.gpa, .{ .case_fold = options.checkout.rules.ignore_case });
         defer attrs.deinit();
         var checkout = options.checkout;

@@ -50,6 +50,7 @@ pub const engine = struct {
     pub const flatten = @import("checkout/checkout.zig").flatten;
     pub const refuseUnsafePaths = @import("checkout/checkout.zig").refuseUnsafePaths;
     pub const ResetOutcome = @import("checkout/checkout.zig").ResetOutcome;
+    pub const ResetInputs = @import("checkout/checkout.zig").ResetInputs;
     pub const resetIndex = @import("checkout/checkout.zig").resetIndex;
     pub const CheckoutOutcome = @import("checkout/checkout.zig").CheckoutOutcome;
     pub const Refusal = @import("checkout/checkout.zig").Refusal;

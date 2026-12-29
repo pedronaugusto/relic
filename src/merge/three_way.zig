@@ -782,8 +782,7 @@ pub const LeftOut = struct {
 
     /// Whether the patterns leave `path` out.
     pub fn names(l: *const LeftOut, path: []const u8) bool {
-        const patterns = if (l.patterns) |*p| p else return false;
-        return !patterns.includes(path, .file);
+        return sparse.leavesOut(if (l.patterns) |*p| p else null, path);
     }
 };
 

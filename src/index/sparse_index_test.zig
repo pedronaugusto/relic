@@ -430,8 +430,7 @@ test "checkout and reset on a sparse index leave what they leave on the full one
     defer full.deinit();
     try sparseindex_mod.expand(gpa, io, &full, repo.objectDatabase(), null);
 
-    _ = try worktree.resetIndex(gpa, io, &sparse_index, repo.objectDatabase(), head);
-    _ = try worktree.resetIndex(gpa, io, &full, repo.objectDatabase(), head);
+    for ([_]*index_mod.Index{ &sparse_index, &full }) |index| _ = try worktree.resetIndex(gpa, io, .{ .index = index, .db = repo.objectDatabase(), .tree = head, .patterns = null });
     try std.testing.expect(!sparse_index.sparse);
     try expectSameEntries(&full, &sparse_index);
 

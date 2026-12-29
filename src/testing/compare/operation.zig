@@ -529,7 +529,11 @@ fn resetTo(gpa: Allocator, io: Io, repo: *Repository, mode: Op.Mode, name: []con
         const tree = try repo.commitTree(io, to);
         if (mode == .hard) {
             try reset.toTree(gpa, io, repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .grants = grants });
-        } else _ = try worktree.resetIndex(gpa, io, &locked.index, repo.objectDatabase(), tree);
+        } else {
+            var left_out: three_way.LeftOut = try .read(gpa, io, repo);
+            defer left_out.deinit();
+            _ = try worktree.resetIndex(gpa, io, .{ .index = &locked.index, .db = repo.objectDatabase(), .tree = tree, .patterns = if (left_out.patterns) |*patterns| patterns else null });
+        }
         try locked.commit(io);
     }
     try repo.refStore().root().replace(repo.allocator(), io, .orig_head, .{ .oid = current, .hooks = null });

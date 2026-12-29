@@ -52,6 +52,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.FilePair.Sources.given`: the bytes of a side that no object database holds.
 - `worktree.engine.WriteEntryOptions.replacing` and `WriteBytesOptions.replacing`: what the caller last saw at the path, a `worktree.engine.Standing`, and nothing else is replaced.
 - `worktree.convert.Session.meansOf`: by what means a file is converted, among them whether LFS keeps its content apart from its blob.
+- `worktree.sparse.leavesOut`: whether a path new to the index is marked `skip-worktree`.
 - `worktree.convert.Session.writesAlike` and `worktree.attributes.writesLfAsCrlf`: whether two texts of one path are written with the same line endings and in the same encoding, and whether a checkout writes a text's lone LFs as CRLF.
 - `config.Config.hasSectionIn`: whether a file has a section that its edits find.
 - `submodule.add`, `submodule.setUrl` and `submodule.setBranch`: `git submodule add`, `set-url` and `set-branch`.
@@ -79,6 +80,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A multi-pack index that names a pack no file can be called is refused as damaged, and a pack with a base name of more than 151 bytes is removed whole.
 - On Windows `transport.http_backend` and relic's Git LFS server answer a request for a repository whose path is longer than 4,096 bytes as one for a repository that is not there.
 - A `.gitattributes` that is gone from the working tree, or cannot be opened, is read from the index, as git reads it by default, and so is a `.gitignore` that `skip-worktree` leaves out. An add, a stash or a checkout of paths stored or wrote other bytes than git, and status, a clean and `worktree.list` named other files.
+- `worktree.engine.resetIndex` marks a path that comes back into the index outside the sparse patterns `skip-worktree`, as `git reset` does, so that status does not call it deleted.
 - A merge stopped before it is in the index puts back the files it had changed, as git's does; they were left as the merge wrote them.
 - A merge canceled right after its commit is made is no longer in progress: concluding it committed it a second time.
 - `commit.notes.mergeAbort` and `commit.notes.mergeCommit` canceled as they remove the merge's files remove all of them; what was left refused the next notes merge.

@@ -1030,7 +1030,7 @@ test "resetIndex puts the index back and leaves the files alone" {
     try h.reload(gpa, io);
     _ = try worktree.addAll(gpa, io, h.repo.dir, .{ .index = &h.index, .db = &h.db }, .{ .rules = h.worktreeRules(), .programs = null });
 
-    const outcome = try worktree.resetIndex(gpa, io, &h.index, &h.db, try Oid.parse(.sha1, head_tree_text));
+    const outcome = try worktree.resetIndex(gpa, io, .{ .index = &h.index, .db = &h.db, .tree = try Oid.parse(.sha1, head_tree_text), .patterns = null });
     try expect.equal(@as(u32, 1), outcome.removed);
     try expect.equal(@as(u32, 1), outcome.updated);
     try h.index.write(io, h.git_dir, "index", .{ .lock = .{ .sync = .per_file } });
@@ -2312,7 +2312,7 @@ test "resetIndex takes a conflict out of the index and remembers its sides, as g
         defer native.deinit(io);
         var locked = try native.lockIndex(io);
         defer locked.deinit(io);
-        _ = try worktree.resetIndex(gpa, io, &locked.index, native.objectDatabase(), try treeNamed(gpa, io, &ours, "HEAD"));
+        _ = try worktree.resetIndex(gpa, io, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = try treeNamed(gpa, io, &ours, "HEAD"), .patterns = null });
         try locked.commit(io);
     }
     const expected = try theirs.run(io, &.{ "ls-files", "--resolve-undo" });
@@ -4039,4 +4039,42 @@ test "a checkout that cannot convert a file of the tree is refused before anythi
         try std.testing.expectEqualStrings("", status);
         try std.testing.expect(index.find("gone.txt") != null);
     };
+}
+
+test "resetIndex marks a path that comes back outside a sparse checkout, as git reset does" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const []const u8{ &.{ "--cone", "in" }, &.{ "--no-cone", "/*", "!/out/" } }) |patterns| {
+        errdefer std.debug.print("{s}\n", .{patterns[0]});
+        var theirs = try testgit.Repo.init(gpa, io, &.{});
+        defer theirs.deinit();
+        for ([_][]const u8{ "in/f", "out/gone", "out/kept" }) |path| try theirs.writeFile(io, path, path);
+        try theirs.exec(io, &.{ "add", "-A" });
+        try theirs.exec(io, &.{ "commit", "-q", "-m", "one" });
+        const set = try std.mem.concat(gpa, []const u8, &.{ &.{ "sparse-checkout", "set" }, patterns });
+        defer gpa.free(set);
+        try theirs.exec(io, set);
+        try theirs.exec(io, &.{ "rm", "-q", "--cached", "--sparse", "in/f", "out/gone" });
+        var ours = try testgit.Repo.copyOf(gpa, io, &theirs);
+        defer ours.deinit();
+        try theirs.exec(io, &.{ "reset", "-q" });
+        {
+            var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
+            defer native.deinit(io);
+            var state = try native.loadWorktree(io, .{ .filters = .none });
+            defer state.deinit(io);
+            var locked = try native.lockIndex(io);
+            defer locked.deinit(io);
+            const outcome = try worktree.resetIndex(gpa, io, .{ .index = &locked.index, .db = native.objectDatabase(), .tree = try treeNamed(gpa, io, &ours, "HEAD"), .patterns = state.rules().sparse });
+            try expect.equal(@as(u32, 2), outcome.updated);
+            try locked.commit(io);
+        }
+        for ([_][]const []const u8{ &.{ "ls-files", "-s", "-t" }, &.{ "status", "--porcelain" } }) |args| {
+            const expected = try theirs.run(io, args);
+            defer gpa.free(expected);
+            const actual = try ours.run(io, args);
+            defer gpa.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }
 }

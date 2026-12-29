@@ -172,7 +172,7 @@ test "an index refuses a tree path git's verify_path refuses, as git's add_index
         defer index.deinit();
         const before = try index.toBytes(.{});
         defer gpa.free(before);
-        expect.failure(error.UnsafePath, worktree.resetIndex(gpa, io, &index, repo.objectDatabase(), tree)) catch |err| {
+        expect.failure(error.UnsafePath, worktree.resetIndex(gpa, io, .{ .index = &index, .db = repo.objectDatabase(), .tree = tree, .patterns = null })) catch |err| {
             std.debug.print("an index reset to a tree holding '{s}'\n", .{name});
             return err;
         };

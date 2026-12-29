@@ -1233,7 +1233,9 @@ fn bringBack(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions, bro
         }
         order.bytes([]const u8, conflicts.items);
     } else if (restored_index) |tree| {
-        _ = try worktree.resetIndex(gpa, io, &ctx.locked.index, db, tree);
+        // `followPatterns` below marks what the patterns leave out, by what is
+        // on the disk.
+        _ = try worktree.resetIndex(gpa, io, .{ .index = &ctx.locked.index, .db = db, .tree = tree, .patterns = null });
         applied_index = true;
     } else {
         try unstageUnlessNew(&ctx, &current_map);

@@ -2608,20 +2608,29 @@ pub const ResetOutcome = struct {
     unchanged: u32 = 0,
 };
 
-/// Make the index describe `tree`, and leave the working tree alone.
+/// What `resetIndex` changes and by what.
+pub const ResetInputs = struct {
+    index: *Index,
+    db: *Odb,
+    tree: Oid,
+    /// The sparse patterns, `Rules.sparse`; `null` where every path belongs
+    /// in the working tree, or `followPatterns` is asked after.
+    patterns: ?*const sparse.Patterns,
+};
+
+/// Make the index describe the tree, and leave the working tree alone.
 ///
 /// This is `git reset` with no paths and no `--hard`: what is staged goes
 /// back to what the commit says, and the files on the disk are not touched.
 /// An entry that keeps its object name and mode keeps its cached stat too,
-/// so the next `addAll` still takes the stat shortcut over it. The sides of
-/// a conflict stay in the index's resolve-undo record, as git keeps them.
-pub fn resetIndex(
-    gpa: Allocator,
-    io: Io,
-    index: *Index,
-    db: *Odb,
-    tree_oid: Oid,
-) Self.Error!ResetOutcome {
+/// so the next `addAll` still takes the stat shortcut over it. A path the
+/// index did not have and the sparse patterns leave out comes back marked
+/// `skip-worktree`, whatever is on the disk. The sides of a conflict stay in
+/// the index's resolve-undo record, as git keeps them.
+pub fn resetIndex(gpa: Allocator, io: Io, inputs: ResetInputs) Self.Error!ResetOutcome {
+    const index = inputs.index;
+    const db = inputs.db;
+    const tree_oid = inputs.tree;
     var outcome: ResetOutcome = .{};
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
@@ -2672,7 +2681,7 @@ pub fn resetIndex(
             outcome.updated += 1;
             continue;
         }
-        const entry: index_mod.Entry = .{ .path = path, .oid = want.oid, .mode = want.mode, .stat = .none };
+        const entry: index_mod.Entry = .{ .path = path, .oid = want.oid, .mode = want.mode, .stat = .none, .skip_worktree = sparse.leavesOut(inputs.patterns, path) };
         try index.verifyPath(entry);
         try fresh.append(gpa, entry);
         outcome.updated += 1;

@@ -771,3 +771,28 @@ test "a file that is meant to be there outside a sparse checkout has no unstaged
     defer p.deinit();
     try std.testing.expect(p.isEmpty());
 }
+
+test "a file unstaged outside a sparse checkout is left out of the working tree, as git reset leaves it" {
+    for ([_]bool{ false, true }) |by_lines| {
+        errdefer std.debug.print("by lines: {}\n", .{by_lines});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, script);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |git| {
+            try git.exec(io, &.{ "sparse-checkout", "set", "--no-cone", "/*", "!/d/" });
+            try git.exec(io, &.{ "rm", "-q", "--cached", "--sparse", "d/g" });
+        }
+        try pair.git.exec(io, &.{ "reset", "-q", "--", "d/g" });
+        var repo = try pair.open(io);
+        defer repo.deinit(io);
+        var p = try read(&repo, "d/g", .staged);
+        defer p.deinit();
+        var all: Chosen = try .all(gpa, p.diff.lines);
+        defer all.deinit(gpa);
+        try partial.unstage(&p, io, &repo, if (by_lines) .{ .part = .{ .lines = &all } } else .whole);
+        try expectSame(&pair);
+        const status = try pair.ours.run(io, &.{ "status", "--porcelain" });
+        defer gpa.free(status);
+        try std.testing.expectEqualStrings("", status);
+    }
+}

@@ -27,6 +27,7 @@ const checkout = @import("../checkout/checkout.zig");
 const convert = @import("../checkout/convert.zig");
 const filter = @import("../checkout/filter.zig");
 const attributes = @import("../patterns.zig").attributes;
+const sparse = @import("../patterns.zig").sparse;
 const Odb = @import("../odb/odb.zig").Odb;
 const diff_mod = @import("../diff/diff.zig");
 const driver_mod = @import("../diff/driver.zig");
@@ -472,7 +473,7 @@ pub fn stage(p: *Partial, io: Io, repo: *Repository, choice: Choice, options: Wr
         .made => |text| try repo.objectDatabase().write(io, .blob, text),
         .other => try storeFile(p, gpa, arena.allocator(), io, repo, &locked.index, .{ .write = options, .whole = choice == .whole }, &stat),
     } else null;
-    try install(p, io, &locked, if (made) |to| .{ .mode = to.mode, .oid = oid.? } else null, stat);
+    try install(p, io, &locked, if (made) |to| .{ .mode = to.mode, .oid = oid.?, .stat = stat } else null);
 }
 
 /// Put the index back to `HEAD` in what `choice` takes of the staged
@@ -481,7 +482,9 @@ pub fn stage(p: *Partial, io: Io, repo: *Repository, choice: Choice, options: Wr
 ///
 /// A file that comes back where the index has a directory by now takes the
 /// place of every entry staged in it, as with `git reset`; none of them is
-/// part of what was read.
+/// part of what was read. One that a sparse checkout leaves out is marked
+/// `skip-worktree`, as `git reset` marks it, so that it is not taken for
+/// deleted.
 pub fn unstage(p: *Partial, io: Io, repo: *Repository, choice: Choice) Self.Error!void {
     aegis.assert.invariant(p.which == .staged, "what is unstaged was read as staged");
     const gpa = p.arena.child_allocator;
@@ -495,12 +498,21 @@ pub fn unstage(p: *Partial, io: Io, repo: *Repository, choice: Choice) Self.Erro
     const head = try headSide(io, repo, p.path);
     const same = if (head) |now| p.old_oid != null and now.mode == p.old_mode.? and now.oid.eql(p.old_oid.?) else p.old_oid == null;
     if (!same) return error.Changed;
-    const to: ?Side = if (made) |to| .{ .mode = to.mode, .oid = switch (to.content) {
+    const to = made orelse return install(p, io, &locked, null);
+    const oid = switch (to.content) {
         .same => p.new_oid.?,
         .other => p.old_oid.?,
         .made => |text| try repo.objectDatabase().write(io, .blob, text),
-    } } else null;
-    try install(p, io, &locked, to, .none);
+    };
+    const left_out = p.entry == null and try leftOut(io, repo, p.path);
+    try install(p, io, &locked, .{ .mode = to.mode, .oid = oid, .skip_worktree = left_out });
+}
+
+/// Whether a sparse checkout leaves `path` out.
+fn leftOut(io: Io, repo: *Repository, path: []const u8) Self.Error!bool {
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    return sparse.leavesOut(state.rules().sparse, path);
 }
 
 /// Put the working tree's file back to the index in what `choice` takes of
@@ -641,14 +653,24 @@ fn requireEntry(p: *const Partial, gpa: Allocator, io: Io, repo: *Repository, in
     if (!was.oid.eql(is.oid) or was.mode != is.mode or was.intent_to_add != is.intent_to_add) return error.Changed;
 }
 
+/// What `install` makes of an entry.
+const Installed = struct {
+    mode: object.Mode,
+    oid: Oid,
+    stat: fs.Stat = .none,
+    /// The mark of an entry the index does not have yet; any other keeps its
+    /// own.
+    skip_worktree: bool = false,
+};
+
 /// Make the path's entry `to`, or take it out, and write the index.
-fn install(p: *Partial, io: Io, locked: *Repository.LockedIndex, to: ?Side, stat: fs.Stat) Self.Error!void {
+fn install(p: *Partial, io: Io, locked: *Repository.LockedIndex, to: ?Installed) Self.Error!void {
     const index = &locked.index;
-    if (to) |side| {
-        var entry: index_mod.Entry = if (index.find(p.path)) |was| was.* else .{ .path = p.path, .oid = side.oid, .mode = side.mode };
-        entry.oid = side.oid;
-        entry.mode = side.mode;
-        entry.stat = stat;
+    if (to) |new| {
+        var entry: index_mod.Entry = if (index.find(p.path)) |was| was.* else .{ .path = p.path, .oid = new.oid, .mode = new.mode, .skip_worktree = new.skip_worktree };
+        entry.oid = new.oid;
+        entry.mode = new.mode;
+        entry.stat = new.stat;
         entry.intent_to_add = false;
         entry.fsmonitor_valid = false;
         try index.takeRoom(p.path);

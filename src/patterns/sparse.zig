@@ -197,6 +197,13 @@ pub const Patterns = struct {
     }
 };
 
+/// Whether `patterns` leave out `path`, a file's or a submodule's, where
+/// there are any: an entry for it that is new to the index is marked
+/// `skip-worktree`, as git marks one by `path_in_sparse_checkout`.
+pub fn leavesOut(patterns: ?*const Patterns, path: []const u8) bool {
+    return !(patterns orelse return false).includes(path, .file);
+}
+
 /// What cone mode says of a path.
 pub const ConeMatch = enum {
     /// Left out of the working tree.

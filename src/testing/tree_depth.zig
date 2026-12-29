@@ -183,7 +183,7 @@ fn run(gpa: Allocator, io: Io, d: *Deep, repo: *Repository, command: Command) !v
             // The index is made sparse within the limit, and expanded at it.
             db.configureReads(.{ .use_commit_graph = true, .max_tree_depth = within });
             defer db.configureReads(.{ .use_commit_graph = true, .max_tree_depth = depth });
-            _ = try worktree.resetIndex(gpa, io, &index, db, d.main_tree);
+            _ = try worktree.resetIndex(gpa, io, .{ .index = &index, .db = db, .tree = d.main_tree, .patterns = null });
             for (index.entries.items) |*entry| entry.skip_worktree = true;
             var top_only = try sparse.Patterns.fromText(gpa, "/*\n!/*/\n", .{ .cone = true });
             defer top_only.deinit();
