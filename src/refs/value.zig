@@ -56,6 +56,11 @@ pub const TransactionError = error{
     /// `main-worktree/<name>` or `worktrees/<id>/<name>`: they are read
     /// from any worktree, and written by a store opened in that one.
     OtherWorktreeRef,
+    /// Every ref has moved and every log has its line; the directory of a
+    /// reftable could not be synced after it, so only whether that outlasts
+    /// a power cut is not known. The operation is done: what follows it is
+    /// still to be done, and nothing is to be taken back or tried again.
+    PublishedNotDurable,
 } || ReadError || fs.CommitError || fs.LockError || reflog.AppendError ||
     Io.Dir.DeleteFileError || Io.Dir.CreateDirPathError || hooks.Error || Io.Dir.WriteFileError;
 

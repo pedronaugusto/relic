@@ -11,6 +11,7 @@ const refs = @import("../refs.zig");
 const reflog = @import("../reflog.zig");
 const reftable = @import("table.zig");
 const testgit = @import("../../testing/git.zig");
+const io_mod = @import("../../testing/io.zig");
 const repo_mod = @import("../../repo/repo.zig");
 const config_mod = @import("../../config/config.zig");
 
@@ -1148,6 +1149,177 @@ test "a table whose list was never put in place is not left behind" {
         try expect.failure(error.InputOutput, tx.commit(h.io(), null));
     }
     try expectWholeStack(gpa, io, tmp.dir, 3, false);
+}
+
+test "a transaction whose list is in place has moved every ref, whatever fails after it, and the hook hears so" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const hooks = @import("../../hooks.zig");
+    var environ = try testgit.programEnviron(gpa);
+    defer environ.deinit();
+    const two = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('2')));
+    // The second sync of the directory is of the list in place, and the
+    // third is the compaction's, of the table it merged.
+    for ([_]u32{ 2, 3 }) |nth| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, nth, seam.io_error)};
+        // The tables opened through it are closed with the repository.
+        const h = try seam.Seam.create(gpa, io, .{ .plan = &failed });
+        defer h.destroy();
+        var repo = try threeTables(gpa, io, tmp.dir);
+        defer repo.deinit(io);
+        var options = repo.refStore().reftableOptions();
+        options.auto_compact = true;
+        repo.refStore().configureReftable(options);
+        try testgit.fixtureHook(gpa, io, tmp.dir, ".git/hooks/reference-transaction", "record_stdin", ".git/rt.log\n");
+        var config = try config_mod.Config.parseText(gpa, "", .local);
+        defer config.deinit();
+        var runner = try hooks.Runner.init(gpa, io, .{
+            .config = &config,
+            .git_dir = .of(repo.gitDirectory()),
+            .common_dir = .of(repo.commonDirectory()),
+            .work_dir = .of(repo.workDirectory().?),
+        }, .{ .environ = &environ }, .{ .output = .ignore });
+        defer runner.deinit();
+        {
+            var tx = repo.beginRefs(&runner);
+            defer tx.deinit(h.io());
+            for ([_][]const u8{ "refs/heads/main", "refs/heads/topic" }) |name| try tx.update(name, .{ .direct = two }, .any);
+            const result = tx.commit(h.io(), null);
+            if (nth == 2) try expect.failure(error.PublishedNotDurable, result) else try result;
+        }
+        try std.testing.expect(h.count(.sync_dir) >= nth);
+        for ([_][]const u8{ "refs/heads/main", "refs/heads/topic" }) |name| {
+            const found = (try repo.refStore().readOid(gpa, io, name)) orelse return error.TestExpectedEqual;
+            try std.testing.expect(found.eql(two));
+        }
+        const told = try tmp.dir.readFileAlloc(io, ".git/rt.log", gpa, .limited(4096));
+        defer gpa.free(told);
+        try std.testing.expect(std.mem.containsAtLeast(u8, told, 1, "committed"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, told, 1, "aborted"));
+        try expect.failure(error.FileNotFound, tmp.dir.access(io, ".git/reftable/tables.list.lock", .{}));
+    }
+}
+
+/// The base, its randomness a count: tables made through it are called the
+/// same each time.
+const Counted = shakedown.Layer(struct { drawn: u8 = 0 }, .{ .random = countDrawn });
+
+fn countDrawn(userdata: ?*anyopaque, buffer: []u8) void {
+    const l = Counted.of(userdata);
+    l.state.drawn += 1;
+    @memset(buffer, l.state.drawn);
+}
+
+test "a transaction canceled at any step has moved every ref, with the cancel kept for the task, or none" {
+    const Move = struct {
+        one: hash_mod.Oid,
+        two: hash_mod.Oid,
+        tmp: std.testing.TmpDir = undefined,
+        /// What the tables are made through; a stack the store keeps is
+        /// closed through what it was read with.
+        counted: Counted = undefined,
+        repo: repo_mod.Repository = undefined,
+        const names = [_][]const u8{ "refs/heads/main", "refs/heads/topic" };
+
+        pub fn setUp(m: *@This(), _: *shakedown.FaultIo) !void {
+            m.tmp = std.testing.tmpDir(.{ .iterate = true });
+            errdefer m.tmp.cleanup();
+            // Every run is held to the first one's calls, names included.
+            m.counted = .init(std.testing.io, .{});
+            m.repo = try threeTables(std.testing.allocator, m.counted.io(), m.tmp.dir);
+            // The tables are of a size, so the transaction's compaction
+            // merges them.
+            var options = m.repo.refStore().reftableOptions();
+            options.auto_compact = true;
+            m.repo.refStore().configureReftable(options);
+        }
+        pub fn run(m: *@This(), task_io: Io) !void {
+            var tx = m.repo.beginRefs(null);
+            defer tx.deinit(task_io);
+            for (names) |name| try tx.update(name, .{ .direct = m.two }, .{ .matches = m.one });
+            try tx.commit(task_io, null);
+        }
+        pub fn check(m: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            try io_mod.cancelKept(task_io, result, injected);
+            const expected = if (result) |_| m.two else |_| m.one;
+            for (names) |name| {
+                const found = (try m.repo.refStore().readOid(std.testing.allocator, std.testing.io, name)) orelse return error.TestExpectedEqual;
+                try std.testing.expect(found.eql(expected));
+            }
+        }
+        pub fn tearDown(m: *@This()) void {
+            m.repo.deinit(std.testing.io);
+            m.tmp.cleanup();
+        }
+    };
+    var move: Move = .{ .one = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1'))), .two = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('2'))) };
+    try io_mod.everyCancel(std.testing.allocator, std.testing.io, &move);
+}
+
+test "a linked worktree's transaction canceled at any step has moved the branch and written its own HEAD's log, or neither" {
+    const worktrees = @import("../../checkout/worktrees.zig");
+    const Move = struct {
+        one: hash_mod.Oid,
+        two: hash_mod.Oid,
+        tmp: std.testing.TmpDir = undefined,
+        counted: Counted = undefined,
+        repo: repo_mod.Repository = undefined,
+        dest: Io.Dir = undefined,
+        added: worktrees.Added = undefined,
+        linked: repo_mod.Repository = undefined,
+
+        pub fn setUp(m: *@This(), _: *shakedown.FaultIo) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            m.tmp = std.testing.tmpDir(.{ .iterate = true });
+            errdefer m.tmp.cleanup();
+            m.counted = .init(io, .{});
+            const named = m.counted.io();
+            m.repo = try threeTables(gpa, named, m.tmp.dir);
+            errdefer m.repo.deinit(io);
+            try m.tmp.dir.createDirPath(io, "linked");
+            m.dest = try m.tmp.dir.openDir(io, "linked", .{ .iterate = true });
+            errdefer m.dest.close(io);
+            m.added = try worktrees.add(gpa, named, m.repo.refStore(), .{ .name = "linked", .dest_dir = .of(m.dest) }, .{ .branch = "topic" });
+            errdefer m.release();
+            m.linked = try repo_mod.Repository.open(gpa, named, m.added.work_dir.borrow().*, .{ .discover = false });
+            var options = m.linked.refStore().reftableOptions();
+            options.auto_compact = false;
+            m.linked.refStore().configureReftable(options);
+        }
+        fn release(m: *@This()) void {
+            m.added.admin_dir.deinit(std.testing.io);
+            m.added.work_dir.deinit(std.testing.io);
+            std.testing.allocator.free(m.added.name);
+        }
+        pub fn run(m: *@This(), task_io: Io) !void {
+            var tx = m.linked.beginRefs(null);
+            defer tx.deinit(task_io);
+            try tx.update("HEAD", .{ .direct = m.two }, .{ .matches = m.one });
+            try tx.commit(task_io, .{ .who = fixtureWho(1_700_000_000), .message = "moved" });
+        }
+        pub fn check(m: *@This(), task_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            try io_mod.cancelKept(task_io, result, injected);
+            const store = m.linked.refStore();
+            const found = (try store.readOid(gpa, io, "refs/heads/topic")) orelse return error.TestExpectedEqual;
+            const moved = if (result) |_| true else |_| false;
+            try std.testing.expect(found.eql(if (moved) m.two else m.one));
+            try expect.equal(moved, try store.logExists(gpa, io, "HEAD"));
+        }
+        pub fn tearDown(m: *@This()) void {
+            m.linked.deinit(std.testing.io);
+            m.release();
+            m.dest.close(std.testing.io);
+            m.repo.deinit(std.testing.io);
+            m.tmp.cleanup();
+        }
+    };
+    var move: Move = .{ .one = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('1'))), .two = try hash_mod.Oid.parse(.sha1, &@as([40]u8, @splat('2'))) };
+    try io_mod.everyCancel(std.testing.allocator, std.testing.io, &move);
 }
 
 /// The base, where another process runs `git pack-refs --auto` twice while a

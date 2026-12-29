@@ -2651,7 +2651,13 @@ pub const Transaction = struct {
     /// its name is not, as git leaves it.
     ///
     /// An error after installation begins may leave a committed prefix;
-    /// callers must reread every affected ref.
+    /// callers must reread every affected ref. `PublishedNotDurable` is
+    /// none of those: every ref has moved, the hook has heard `committed`,
+    /// and only whether the move outlasts a power cut is not known. In a
+    /// reftable every ref of a stack moves at once, when its list is
+    /// replaced; a cancel from then on is kept for the task's next
+    /// cancelation point, and a compaction after it that fails is no error
+    /// of the transaction's.
     ///
     /// A deletion also removes the ref from `packed-refs`, because a packed
     /// entry left behind is a ref that comes back, and removes the ref's
@@ -2667,11 +2673,14 @@ pub const Transaction = struct {
         tx.announced = false;
 
         if (tx.store.refFormat() == .reftable) {
-            try stack_engine.commit(io, tx, log);
+            const durable = if (stack_engine.commit(io, tx, log)) |_| true else |err| switch (err) {
+                error.PublishedNotDurable => false,
+                else => |e| return e,
+            };
             tx.finished = true;
             tx.releaseLocks(io);
             if (tx.hooks != null) tx.announceSettled(io, .committed, false);
-            return;
+            return if (durable) {} else error.PublishedNotDurable;
         }
 
         // git's `files_transaction_finish`: updates first, so what they

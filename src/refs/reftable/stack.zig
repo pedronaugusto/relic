@@ -95,7 +95,8 @@ pub fn prepare(io: Io, tx: *refs.Transaction) refs.TransactionError!void {
 }
 /// `Transaction.commit` over reftable: one table per stack the edits touch,
 /// installed by rewriting `tables.list` under the lock `prepare` took, then
-/// the stack compacted if the geometric rule asks for it.
+/// the stack compacted if the geometric rule asks for it. After
+/// `PublishedNotDurable` every table is in its list, as after no error.
 pub fn commit(io: Io, tx: *refs.Transaction, log: ?refs.LogMessage) refs.TransactionError!void {
     return engine.commit(io, tx, log);
 }

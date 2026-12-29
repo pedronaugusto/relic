@@ -514,31 +514,29 @@ fn deletedHere(tx: anytype, name: []const u8) bool {
 
 /// `Transaction.commit` over reftable: one table per stack the edits touch,
 /// installed by rewriting `tables.list` under the lock `prepare` took, then
-/// the stack compacted if the geometric rule asks for it.
+/// the stack compacted if the geometric rule asks for it. After
+/// `PublishedNotDurable` every table is in its list, as after no error.
 pub fn commit(io: Io, tx: anytype, log: ?refs.LogMessage) refs.TransactionError!void {
     const pending = tx.reftable.?;
     const store = tx.store;
-    try addTable(io, tx, pending, &pending.main, &pending.stacks.main, false, log);
-    if (pending.worktree) |*w| try addTable(io, tx, pending, w, &pending.stacks.worktree.?, true, log);
+    var installed = try addTable(io, tx, pending, &pending.main, &pending.stacks.main, false, log);
+    if (pending.worktree) |*w| {
+        // The shared stack's refs have moved: a cancel waits until this
+        // worktree's have too.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        if (try addTable(io, tx, pending, w, &pending.stacks.worktree.?, true, log) == .unsynced) installed = .unsynced;
+    }
 
-    const options = store.reftableOptions();
     const compact_worktree = pending.worktree != null;
     releasePending(io, tx);
     // Compaction takes the list's lock again, as configured, and a bounded
     // transaction leaves it to the next one.
-    if (!options.auto_compact or tx.waits == .bounded) return;
-    compactIn(tx.gpa, io, store.commonDir(), .{ .kind = store.objectFormat(), .which = .auto }, options) catch |err| switch (err) {
-        // Compaction is housekeeping: someone else holding a lock, or
-        // compacting already, is not a failure of this transaction.
-        error.LockHeld => {},
-        else => |e| return e,
-    };
-    if (compact_worktree) {
-        compactIn(tx.gpa, io, store.gitDir(), .{ .kind = store.objectFormat(), .which = .auto }, options) catch |err| switch (err) {
-            error.LockHeld => {},
-            else => |e| return e,
-        };
+    if (tx.waits != .bounded) {
+        compactAfter(tx.gpa, io, store.commonDir(), store);
+        if (compact_worktree) compactAfter(tx.gpa, io, store.gitDir(), store);
     }
+    return installed.result();
 }
 
 /// `Store.appendLog` over reftable: one entry, written as a table of its
@@ -563,8 +561,9 @@ pub fn appendLog(
     const record = try recordOf(arena_instance.allocator(), store, name, update_index, .{ .old = inputs.old, .new = inputs.new, .who = log.who, .message = log.message });
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = &.{}, .logs = &.{record} }, store.reftableOptions().write);
     defer gpa.free(bytes);
-    try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
-    try compactAfter(gpa, io, parent, store);
+    const installed = try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
+    compactAfter(gpa, io, parent, store);
+    return installed.result();
 }
 
 /// `entry` of `name`'s log as a table records it, its message kept as a
@@ -586,6 +585,7 @@ fn recordOf(arena: Allocator, store: anytype, name: []const u8, update_index: u6
 /// after another. A log with no entry has the marker alone.
 pub fn writeInitialLogs(gpa: Allocator, io: Io, store: anytype, logs: anytype) refs.TransactionError!void {
     const linked = isLinked(store);
+    var durable = true;
     for ([_]bool{ false, true }) |own| {
         if (own and !linked) continue;
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -615,9 +615,11 @@ pub fn writeInitialLogs(gpa: Allocator, io: Io, store: anytype, logs: anytype) r
         if (records.items.len == 0) continue;
         const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .{ .min = first, .max = last }, .refs = &.{}, .logs = records.items }, store.reftableOptions().write);
         defer gpa.free(bytes);
-        try install(gpa, io, &locked, &stack, bytes, first, last);
-        try compactAfter(gpa, io, parent, store);
+        const installed = try install(gpa, io, &locked, &stack, bytes, first, last);
+        compactAfter(gpa, io, parent, store);
+        if (installed == .unsynced) durable = false;
     }
+    if (!durable) return error.PublishedNotDurable;
 }
 
 /// What `copyRef` moves: `old` to `new`, deleting `old` for a rename.
@@ -695,8 +697,9 @@ pub fn copyRef(gpa: Allocator, io: Io, store: anytype, inputs: CopyInputs, log: 
 
     const bytes = try reftable.write(gpa, kind, .{ .updates = .{ .min = deletion_index, .max = creation_index }, .refs = records.items, .logs = logs.items }, store.reftableOptions().write);
     defer gpa.free(bytes);
-    try install(gpa, io, &locked, &stack, bytes, deletion_index, creation_index);
-    try compactAfter(gpa, io, parent, store);
+    const installed = try install(gpa, io, &locked, &stack, bytes, deletion_index, creation_index);
+    compactAfter(gpa, io, parent, store);
+    return installed.result();
 }
 
 /// `Store.expireLog` over reftable, as git's `reftable_be_reflog_expire`:
@@ -771,8 +774,9 @@ pub fn expireLog(
 
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = ref_records[0..ref_count], .logs = logs.items }, store.reftableOptions().write);
     defer gpa.free(bytes);
-    try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
-    try compactAfter(gpa, io, parent, store);
+    const installed = try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
+    compactAfter(gpa, io, parent, store);
+    return installed.result();
 }
 
 /// `Store.createLog` over reftable: the marker git writes to say a log
@@ -788,8 +792,9 @@ pub fn createLog(gpa: Allocator, io: Io, store: anytype, name: []const u8) refs.
     const logs = [_]reftable.LogRecord{marker(store.objectFormat(), name, update_index)};
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = &.{}, .logs = &logs }, store.reftableOptions().write);
     defer gpa.free(bytes);
-    try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
-    try compactAfter(gpa, io, parent, store);
+    const installed = try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
+    compactAfter(gpa, io, parent, store);
+    return installed.result();
 }
 
 /// `Store.deleteLog` over reftable, as git's `reftable_be_delete_reflog`:
@@ -812,8 +817,9 @@ pub fn deleteLog(gpa: Allocator, io: Io, store: anytype, name: []const u8) refs.
     try sorting.stable(reftable.LogRecord, gpa, logs, {}, logOrder);
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = &.{}, .logs = logs }, store.reftableOptions().write);
     defer gpa.free(bytes);
-    try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
-    try compactAfter(gpa, io, parent, store);
+    const installed = try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
+    compactAfter(gpa, io, parent, store);
+    return installed.result();
 }
 
 /// The entry git writes to say a log exists with nothing in it: both
@@ -861,21 +867,40 @@ fn releaseLocked(gpa: Allocator, io: Io, locked: *Pending.Locked) void {
     locked.dir.deinit(io);
 }
 
-/// The compaction git's geometric rule asks for after a table is added;
-/// another process compacting already is not a failure of the addition.
-fn compactAfter(gpa: Allocator, io: Io, parent: Io.Dir, store: anytype) refs.TransactionError!void {
+/// The compaction git's geometric rule asks for after a table is added:
+/// housekeeping, since the table is in its place whatever comes of it. One
+/// that stops, because another process compacts already or for any other
+/// reason, is left to the next, and a cancel that stops it is put back for
+/// the task's next cancelation point.
+fn compactAfter(gpa: Allocator, io: Io, parent: Io.Dir, store: anytype) void {
     const options = store.reftableOptions();
     if (!options.auto_compact) return;
     compactIn(gpa, io, parent, .{ .kind = store.objectFormat(), .which = .auto }, options) catch |err| switch (err) {
+        error.Canceled => io.recancel(),
         error.LockHeld => {},
-        else => |e| return e,
+        else => std.log.warn("the refs are written, and compacting their tables failed: {t}", .{err}),
     };
 }
 
+/// What became of a table its list now names.
+const Installed = enum {
+    /// It is as durable as `core.fsync` asks.
+    durable,
+    /// The directory could not be synced: a power cut may bring back the
+    /// list without it.
+    unsynced,
+
+    fn result(installed: Installed) error{PublishedNotDurable}!void {
+        if (installed == .unsynced) return error.PublishedNotDurable;
+    }
+};
+
 /// Put a new table, of the update indexes `min` to `max`, beside the
 /// others and name it last in `tables.list`, through the lock the caller
-/// holds.
-fn install(gpa: Allocator, io: Io, locked: *Pending.Locked, stack: *const Stack, bytes: []const u8, min: u64, max: u64) refs.TransactionError!void {
+/// holds. A failure and a cancel leave the list as it was; from its rename
+/// on the refs have moved, so a cancel waits for the task's next
+/// cancelation point and a sync that fails is told apart, not returned.
+fn install(gpa: Allocator, io: Io, locked: *Pending.Locked, stack: *const Stack, bytes: []const u8, min: u64, max: u64) refs.TransactionError!Installed {
     var name_buf: [64]u8 = undefined;
     const name = tableName(io, &name_buf, min, max).bytes;
     // A table no list names goes with the failure; one the list names stays,
@@ -887,9 +912,13 @@ fn install(gpa: Allocator, io: Io, locked: *Pending.Locked, stack: *const Stack,
     try locked.lock.writeAll(stack.list);
     if (stack.list.len != 0 and stack.list[stack.list.len - 1] != '\n') try locked.lock.writeByte('\n');
     try locked.lock.print("{s}\n", .{name});
-    try locked.lock.commit(io);
+    try locked.lock.settle(io);
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    const installed: Installed = if (locked.lock.commit(io)) |_| .durable else |err| if (locked.lock.finished) .unsynced else return err;
     locked.lock.deinit(io);
     locked.written = true;
+    return installed;
 }
 
 /// Give up whatever `prepare` took.
@@ -908,7 +937,7 @@ fn addTable(
     stack: *const Stack,
     worktree_stack: bool,
     log: ?refs.LogMessage,
-) refs.TransactionError!void {
+) refs.TransactionError!Installed {
     const store = tx.store;
     const gpa = tx.gpa;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -980,13 +1009,13 @@ fn addTable(
             },
         });
     }
-    if (records.items.len == 0 and logs.items.len == 0) return;
+    if (records.items.len == 0 and logs.items.len == 0) return .durable;
     try sorting.stable(reftable.RefRecord, gpa, records.items, {}, lessThanRef);
     try sorting.stable(reftable.LogRecord, gpa, logs.items, {}, logOrder);
 
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = records.items, .logs = logs.items }, store.reftableOptions().write);
     defer gpa.free(bytes);
-    try install(gpa, io, locked, stack, bytes, update_index, update_index);
+    return install(gpa, io, locked, stack, bytes, update_index, update_index);
 }
 
 /// A reflog message as git's reftable writer keeps it: on one line, no
@@ -1371,12 +1400,9 @@ pub fn writeInitial(gpa: Allocator, io: Io, store: anytype, refs_in: anytype) re
     if (records.len == 0) return;
     const bytes = try reftable.write(gpa, store.objectFormat(), .{ .updates = .one(update_index), .refs = records, .logs = &.{} }, store.reftableOptions().write);
     defer gpa.free(bytes);
-    try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
-    if (!store.reftableOptions().auto_compact) return;
-    compactIn(gpa, io, store.commonDir(), .{ .kind = store.objectFormat(), .which = .auto }, store.reftableOptions()) catch |err| switch (err) {
-        error.LockHeld => {},
-        else => |e| return e,
-    };
+    const installed = try install(gpa, io, &locked, &stack, bytes, update_index, update_index);
+    compactAfter(gpa, io, store.commonDir(), store);
+    return installed.result();
 }
 
 //=========================================================================
