@@ -308,6 +308,11 @@ pub const Endpoint = struct {
     /// The URL the endpoint was found from, before `.git/info/lfs` was
     /// added: what `lfs.<url>.sshtransfer` is matched against.
     original: []const u8,
+    /// The path a repository on this machine is opened by, as the disk spells
+    /// it: a plain path as it was given, or what a `file://` URL names, read
+    /// as the transport reads one (`transport.url.Identity`), its escapes
+    /// decoded and its host left out. `null` for every other endpoint.
+    local_path: ?[]const u8 = null,
 
     /// An ssh remote's host and path.
     pub const Ssh = struct {
@@ -320,18 +325,7 @@ pub const Endpoint = struct {
 
     /// Whether the endpoint is a repository on this machine.
     pub fn isLocal(e: Endpoint) bool {
-        return std.mem.startsWith(u8, e.url, "file://");
-    }
-
-    /// The path of a repository on this machine, from its `file://` URL.
-    pub fn localPath(e: Endpoint) ?[]const u8 {
-        if (!e.isLocal()) return null;
-        const path = e.url["file://".len..];
-        // A Windows file URL is file:///C:/path. The slash introduces the
-        // URL path; it is not part of the native drive-absolute path.
-        if (builtin.target.os.tag == .windows and path.len >= 3 and path[0] == '/' and
-            std.ascii.isAlphabetic(path[1]) and path[2] == ':') return path[1..];
-        return path;
+        return e.local_path != null;
     }
 };
 
@@ -484,10 +478,18 @@ fn newEndpoint(arena: Allocator, settings: *const Settings, operation: Operation
     if (raw.len == 0) return error.LfsEndpointUnknown;
     if (UrlParts.parse(raw)) |parts| {
         const scheme = parts.scheme;
-        if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or
-            std.ascii.eqlIgnoreCase(scheme, "file"))
-        {
+        if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https")) {
             return .{ .url = raw, .original = raw };
+        }
+        if (std.ascii.eqlIgnoreCase(scheme, "file")) {
+            // The transport knows a scheme by its exact name, as git does;
+            // git-lfs takes one in any case.
+            const u = try arena.print("file{s}", .{raw[scheme.len..]});
+            const named = url_mod.Identity.parse(arena, u) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.LfsEndpointUnknown,
+            };
+            return .{ .url = u, .original = raw, .local_path = named.url.path };
         }
         if (std.ascii.eqlIgnoreCase(scheme, "ssh") or std.ascii.eqlIgnoreCase(scheme, "git+ssh") or
             std.ascii.eqlIgnoreCase(scheme, "ssh+git"))
@@ -509,7 +511,7 @@ fn newEndpoint(arena: Allocator, settings: *const Settings, operation: Operation
         else
             try std.Io.Dir.path.resolveAlloc(arena, &.{ base.?, raw });
         const u = try localFileUrl(arena, absolute);
-        return .{ .url = u, .original = u };
+        return .{ .url = u, .original = u, .local_path = absolute };
     }
     // `[user@]host:path`, or `[host:port]:path`.
     const parsed = url_mod.Url.parse(raw) catch return error.LfsEndpointUnknown;
@@ -3031,6 +3033,37 @@ test "the endpoint is found where git-lfs looks for it, in git-lfs's order" {
         defer freeSettings(&t);
         try testing.expectError(error.LfsEndpointUnknown, findEndpoint(a, &t.settings, "origin", .download, .{}));
     }
+}
+
+test "a repository on this machine is opened by the path its URL names, and by a plain path as it is given" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const windows = builtin.target.os.tag == .windows;
+    const Case = struct { url: []const u8, path: ?[]const u8 };
+    for ([_]Case{
+        .{ .url = "file:///srv/repo.git", .path = "/srv/repo.git" },
+        .{ .url = "file:///srv/my%20repo.git", .path = "/srv/my repo.git" },
+        .{ .url = "FILE:///srv/my%20repo.git", .path = "/srv/my repo.git" },
+        // git leaves a malformed escape as it is.
+        .{ .url = "file:///srv/50%/repo.git", .path = "/srv/50%/repo.git" },
+        .{ .url = "file://localhost/srv/repo.git", .path = if (windows) "//localhost/srv/repo.git" else "/srv/repo.git" },
+        .{ .url = "file:///C:/srv/my%20repo.git", .path = if (windows) "C:/srv/my repo.git" else "/C:/srv/my repo.git" },
+        // No URL, so nothing in it is an escape.
+        .{ .url = if (windows) "C:/srv/a%20b.git" else "/srv/a%20b.git", .path = if (windows) "C:/srv/a%20b.git" else "/srv/a%20b.git" },
+        .{ .url = "https://host.example/srv/repo.git", .path = null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.url});
+        const config = try a.print("[lfs]\nurl = {s}\n", .{case.url});
+        var t = try testSettings(config, null);
+        defer freeSettings(&t);
+        const e = try findEndpoint(a, &t.settings, "origin", .download, .{});
+        try testing.expectEqual(case.path != null, e.isLocal());
+        if (case.path) |path| try testing.expectEqualStrings(path, e.local_path.?);
+    }
+    var t = try testSettings("[lfs]\nurl = file://nowhere\n", null);
+    defer freeSettings(&t);
+    try testing.expectError(error.LfsEndpointUnknown, findEndpoint(a, &t.settings, "origin", .download, .{}));
 }
 
 test "a redirect's Location is taken against the URL asked for" {

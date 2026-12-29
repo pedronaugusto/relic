@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- `relic_lfs.api.Endpoint.localPath` is gone: `relic_lfs.api.Endpoint.local_path` is the path itself, and `relic_lfs.api.Endpoint.isLocal` goes by it. Migration: read the field; set it beside `url` in an endpoint made by hand.
 - `commit.in_progress.read`, `commit.in_progress.lastSequenced`, `commit.sequencer.inProgress`, `commit.sequencer.lastCommand`, `commit.sequencer.ResolverContext.resolve` and `refs.RootRefs.exists` may return `error.OutOfMemory`, where they said that there is nothing. Migration: add the name to a switch without an `else`.
 - `refs.Peeler.peel`, `refs.Peeler.exists`, `refs.Peeler.VTable.peel` and `refs.Peeler.VTable.exists` may return `error.OutOfMemory`. Migration: return it from yours rather than `null` or `false`; add the name to a switch without an `else` where you call them.
 - `index.WriteOptions.Racy.changed` may return `error.OutOfMemory`. Migration: none where you set it; add the name to a switch without an `else` where you call it.
@@ -78,6 +79,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A Git LFS endpoint that is a `file://` URL names the repository the transport opens for it: its escapes are decoded (`my%20repo.git`), and a host before the path is left out, `localhost` among them. `FILE://` is read as `file://`, as git-lfs reads it, and a plain path is opened as it is given, a `%` in it too.
 - Under `core.ignoreCase` a `.git` in any case is the repository's own to `worktree.engine.status`, `worktree.engine.list`, `worktree.engine.addAll` and a checkout, as it is to `clean.clean` and to git.
 - `worktree.engine.status`, `worktree.engine.list` and `worktree.engine.differsFromIndex` never open a FIFO, a socket or a device: in a tracked file's place it is a change, and one the index has nothing for is not listed, as in git.
 - `worktree.engine.status`, `worktree.engine.differsFromIndex` and `worktree.engine.Tracked` tell a file of another length than the index records by its length, without reading it, as git does: one whose line endings alone changed is modified. With `changed_content` it is listed only where it would be stored as something else, as `git diff` lists it.

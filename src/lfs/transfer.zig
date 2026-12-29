@@ -2209,7 +2209,7 @@ fn copyLocal(
     options: Options,
 ) Error!void {
     const gpa = server.gpa;
-    const path = endpoint.localPath().?;
+    const path = endpoint.local_path.?;
     var dir = core.fs.disk_names.openDir(io, .cwd(), path, .{}) catch |err| return localUnreadable(err);
     defer dir.close(io);
     var remote = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| return localUnreadable(err);

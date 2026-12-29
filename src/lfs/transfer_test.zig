@@ -524,6 +524,45 @@ test "a remote on this machine has its objects copied store to store, and git-lf
     try expectFile(fx, ours, "more.bin", more);
 }
 
+test "a remote on this machine is reached by a URL with escapes, a host or a scheme in capitals, and by a path with a percent sign" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const windows = builtin.target.os.tag == .windows;
+    const fx = try Fixture.init(gpa, io, .{});
+    defer fx.deinit();
+    const nobody = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+    defer gpa.free(nobody);
+    var ours = try committed(fx, "ours", nobody, &.{.{ "a.bin", "copied\n" }});
+    defer ours.close(io);
+    const served = try fx.path("served");
+    defer gpa.free(served);
+    const slashed = try gpa.dupe(u8, served);
+    defer gpa.free(slashed);
+    std.mem.replaceScalar(u8, slashed, '\\', '/');
+    const root = if (windows) "/" else "";
+    const oid = testlfs.sha256Hex("copied\n");
+    for ([_]struct { before: []const u8, name: []const u8, disk: []const u8 }{
+        .{ .before = "file://" ++ root, .name = "my%20repo.git", .disk = "my repo.git" },
+        .{ .before = "FILE://" ++ root, .name = "in%20capitals.git", .disk = "in capitals.git" },
+        // Windows reads a host as a share's.
+        .{ .before = if (windows) "file://" ++ root else "file://localhost", .name = "of%20a%20host.git", .disk = "of a host.git" },
+        .{ .before = "", .name = "a%20b.git", .disk = "a%20b.git" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.disk});
+        try fx.gitIn(fx.served, &.{ "init", "-q", "--bare", "-b", "main", case.disk });
+        const url = try gpa.print("{s}{s}/{s}", .{ case.before, slashed, case.name });
+        defer gpa.free(url);
+        try fx.config(ours, "lfs.url", url);
+        var outcome = try relicUploadHead(fx, ours, .{});
+        defer outcome.deinit();
+        try expectNoFailures(&outcome);
+        try expect.equal(lfstransfer.Result.Status.transferred, outcome.results[0].status);
+        var path_buf: [256]u8 = undefined;
+        const stored = try std.mem.print(&path_buf, "{s}/lfs/objects/{s}/{s}/{s}", .{ case.disk, oid[0..2], oid[2..4], &oid });
+        try expectFile(fx, fx.served, stored, "copied\n");
+    }
+}
+
 test "a cancel that lands as a remote on this machine is opened is Canceled, not a remote that cannot be read" {
     const gpa = testing.allocator;
     const io = testing.io;
