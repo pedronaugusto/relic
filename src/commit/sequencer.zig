@@ -1054,9 +1054,15 @@ fn commitStaged(r: *Replay) Error!Oid {
         try arena.print("commit (cherry-pick): {s}", .{firstLine(cleaned)})
     else
         try arena.print("commit: {s}", .{firstLine(cleaned)});
-    try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
-    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
-    try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, r.options.grants.hooks);
+    {
+        // Once `HEAD` has moved a cancel waits until nothing says the pick
+        // is still to be committed.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try head_mod.advance(io, repo, head, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+        try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
+        try repo.refStore().root().deleteExisting(repo.allocator(), io, .revert_head, r.options.grants.hooks);
+    }
     // The commit is `git commit`'s, which records resolutions as it ends.
     try rerere.afterCommit(gpa, io, repo, r.options.grants.hooks);
     try commit_hooks.postCommit(arena, io, author);

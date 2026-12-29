@@ -742,14 +742,19 @@ pub fn clear(gpa: Allocator, io: Io, repo: *Repository) Self.Error!void {
 /// `AUTO_MERGE` go, and rerere records how each conflict it took down was
 /// resolved. It only reads the index, and takes no lock on it. `runner`'s
 /// `reference-transaction` hook is told of `AUTO_MERGE` whether or not it
-/// was there, as git tells it.
+/// was there, as git tells it. A cancel waits until the files are gone:
+/// `HEAD` has moved, and one left would have the next commit made a merge.
 pub fn afterCommit(gpa: Allocator, io: Io, repo: *Repository, runner: ?*hooks.Runner) Self.Error!void {
-    try repo.refStore().special().delete(io, .merge_head);
-    for ([_][]const u8{ "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG" }) |name| {
-        try state_file.remove(io, repo.gitDirectory(), name);
+    {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try repo.refStore().special().delete(io, .merge_head);
+        for ([_][]const u8{ "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG" }) |name| {
+            try state_file.remove(io, repo.gitDirectory(), name);
+        }
+        const root = repo.refStore().root();
+        if (runner != null or try root.exists(repo.allocator(), io, .auto_merge)) try root.delete(repo.allocator(), io, .auto_merge, runner);
     }
-    const root = repo.refStore().root();
-    if (runner != null or try root.exists(repo.allocator(), io, .auto_merge)) try root.delete(repo.allocator(), io, .auto_merge, runner);
     if (!try enabled(io, repo)) return;
     var index = try repo.openIndex(io);
     defer index.deinit();

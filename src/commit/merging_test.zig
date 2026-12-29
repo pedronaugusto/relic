@@ -3,13 +3,16 @@
 //! way in both, and what each leaves for whoever finishes it.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const history = @import("../testing/history.zig");
 const suite = @import("../testing/helpers.zig");
 const testgit = @import("../testing/git.zig");
+const testing_io = @import("../testing/io.zig");
+const settle = @import("../testing/every_cancel.zig").settle;
 const program = @import("../process.zig").program;
 const three_way = @import("../merge/three_way.zig");
 const put_back = @import("../merge/put_back.zig");
@@ -164,6 +167,92 @@ fn conflictScript(io: Io, repo: *testgit.Repo) anyerror!void {
     try repo.writeFile(io, "f", "main\n");
     try repo.exec(io, &.{ "add", "f" });
     try repo.exec(io, &.{ "commit", "-q", "-m", "main f" });
+}
+
+/// A stop whose conflict is resolved and staged, gone on with in a copy for
+/// each run.
+const CanceledCommit = struct {
+    const Op = enum { merge, pick, rebase };
+
+    stopped: *testgit.Repo,
+    op: Op,
+    before: hash.Oid,
+    copy: ?testgit.Repo = null,
+
+    pub fn setUp(c: *CanceledCommit, _: *shakedown.FaultIo) !void {
+        c.copy = try testgit.Repo.copyOfUnrefreshed(std.testing.allocator, std.testing.io, c.stopped);
+        try settle(std.testing.io, &c.copy.?);
+    }
+
+    pub fn tearDown(c: *CanceledCommit) void {
+        if (c.copy) |*copy| copy.deinit();
+        c.copy = null;
+    }
+
+    pub fn run(c: *CanceledCommit, io: Io) !void {
+        const gpa = std.testing.allocator;
+        var repo = try Repository.open(gpa, io, c.copy.?.dir, .{});
+        defer repo.deinit(io);
+        var unwritable: testing_io.Unwritable = .init(std.testing.io, .{});
+        _ = try repo.timestampResolution(unwritable.io());
+        switch (c.op) {
+            .merge => _ = try merging.conclude(gpa, io, &repo, .{ .who = who, .grants = .none }),
+            .pick => {
+                var out = try sequencer.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
+                out.deinit();
+            },
+            .rebase => {
+                var out = try rebase.proceed(gpa, io, &repo, .{ .who = who, .grants = .none });
+                out.deinit();
+            },
+        }
+    }
+
+    pub fn check(c: *CanceledCommit, run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        try testing_io.cancelKept(run_io, result, injected);
+        var repo = try Repository.open(gpa, io, c.copy.?.dir, .{});
+        defer repo.deinit(io);
+        const head = (try repo.head(io)) orelse return error.TestExpectedEqual;
+        defer gpa.free(head.name);
+        if (head.oid.eql(c.before)) {
+            if (result) |_| return error.TestExpectedEqual else |_| return;
+        }
+        const store = repo.refStore();
+        try std.testing.expect(!try store.special().exists(io, .merge_head));
+        try std.testing.expect(!try store.root().exists(gpa, io, .cherry_pick_head));
+        try expect.failure(error.FileNotFound, c.copy.?.dir.access(io, ".git/MERGE_MSG", .{}));
+    }
+};
+
+test "a commit that ends a merge, a pick or a rebase's stop, canceled at any step, leaves nothing to commit once HEAD has moved" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            for ([_]CanceledCommit.Op{ .merge, .pick, .rebase }) |op| {
+                // The longest, and the same commit in either format.
+                if (op == .rebase and format == .reftable) continue;
+                var stopped = try testgit.Repo.init(gpa, io, format.initArgs());
+                defer stopped.deinit();
+                try conflictScript(io, &stopped);
+                if (op == .rebase) try stopped.exec(io, &.{ "checkout", "-q", "topic" });
+                try history.gitMayFail(io, &stopped, switch (op) {
+                    .merge => &.{ "merge", "topic" },
+                    .pick => &.{ "cherry-pick", "topic" },
+                    .rebase => &.{ "rebase", "main" },
+                });
+                try stopped.writeFile(io, "f", "both\n");
+                try stopped.exec(io, &.{ "add", "f" });
+                var canceled: CanceledCommit = .{ .stopped = &stopped, .op = op, .before = try history.oidOf(gpa, io, &stopped, "HEAD") };
+                testing_io.everyCancel(gpa, io, &canceled) catch |err| {
+                    std.debug.print("in a {t}\n", .{op});
+                    return err;
+                };
+            }
+        }
+    }.f);
 }
 
 /// What a stash finds under way.

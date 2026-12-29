@@ -159,6 +159,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.Store.renameRef` and `refs.Store.copyRef`, and with them `commit.branch.rename` and `commit.branch.copy`, take back only what they did when they fail or are canceled. A commit another writer makes on the old branch meanwhile stays, with its log line after the ones that were there. A copy never writes the branch it copies. git's rename sets the branch back.
 - A loose ref that is renamed or copied has its log whole, the line of the move too, before it is at the new name, all under the one lock. A cancel from then on is kept for the task's next cancelation point.
 - `commit.branch.rename` and `commit.branch.copy` leave the branch, every worktree's `HEAD` that names it and its section of the configuration on one name when they are canceled: the cancel stops them before the branch has moved, or waits for the task's next cancelation point. `error.PublishedNotDurable` comes back once all three are written.
+- A commit that ends a merge, a cherry-pick, a revert or a rebase's stop takes `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` and `MERGE_MSG` with it though the task is canceled once `HEAD` has moved: the cancel waits until they are gone.
 
 ## [0.32.1] - 2026-12-27
 

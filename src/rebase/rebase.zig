@@ -3663,11 +3663,17 @@ fn commitStagedChanges(r: *Run) Error!void {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(text));
-    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
-    try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
-    try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
-    try state_file.remove(io, repo.gitDirectory(), "SQUASH_MSG");
-    try r.removeState("amend");
+    {
+        // Once `HEAD` has moved a cancel waits until nothing says there is
+        // something to commit still.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+        try repo.refStore().root().deleteExisting(repo.allocator(), io, .cherry_pick_head, r.options.grants.hooks);
+        try state_file.remove(io, repo.gitDirectory(), "MERGE_MSG");
+        try state_file.remove(io, repo.gitDirectory(), "SQUASH_MSG");
+        try r.removeState("amend");
+    }
     // The commit is `git commit`'s, which records resolutions as it ends.
     try rerere.afterCommit(r.gpa, io, repo, r.options.grants.hooks);
     if (hook_env) |e| _ = try commit_hooks.runner.?.postCommit(io, e);
@@ -3759,9 +3765,14 @@ fn amendFinalFixup(r: *Run, h: head_mod.Head, final: FinalFixup) Error!void {
         .signing = r.options.signing,
     }, .{ .diagnostics = r.options.diagnostics });
     const log = try r.reflogMessage("continue", firstLine(cleaned));
-    try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
-    try r.removeState("amend");
-    try repo.refStore().special().delete(io, .merge_head);
+    {
+        // A cancel waits here too, once `HEAD` has moved.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        try head_mod.advance(io, repo, h, made, .{ .who = r.options.who, .message = log, .hooks = r.options.grants.hooks });
+        try r.removeState("amend");
+        try repo.refStore().special().delete(io, .merge_head);
+    }
     try rerere.afterCommit(r.gpa, io, repo, r.options.grants.hooks);
     if (hook_env) |e| _ = try commit_hooks.runner.?.postCommit(io, e);
     try postRewriteAmend(r, commit_hooks.runner, .{ .old = head_oid, .new = made }, author);
