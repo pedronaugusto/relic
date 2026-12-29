@@ -4376,7 +4376,8 @@ pub const WriteEntryOptions = struct {
     /// What the caller last saw at the path. Anything else there once the
     /// entry is ready to take its place is left, and the write is
     /// `error.LocalChangesWouldBeOverwritten`. A write by another program
-    /// between that look and the rename right after it is lost.
+    /// between that look and the rename right after it is lost. A gitlink
+    /// takes a directory that stood there as it is, with all it holds.
     replacing: ?Standing = null,
 };
 
@@ -4460,11 +4461,13 @@ pub fn writeEntry(gpa: Allocator, io: Io, wt: Io.Dir, options: WriteEntryOptions
     const rules = options.rules;
     try makeLeadingDirs(io, wt, checked, rules.hide_dot_files);
     defer fs.hideIfAsked(io, wt, path, rules.hide_dot_files);
-    const replacing = if (options.replacing) |was| try was.cleared(io, wt, checked) else null;
+    // A gitlink goes where a directory stands, so none is cleared for one.
+    const replacing: ?Standing = if (options.replacing) |was| (if (mode == .gitlink) was else try was.cleared(io, wt, checked)) else null;
     var written: Written = .{ .stat = .none };
     switch (mode) {
         .gitlink => {
             var leading: LeadingDirs = .{ .hide = rules.hide_dot_files };
+            if (replacing) |was| try was.require(io, wt, checked);
             try writeGitlink(gpa, io, wt, &leading, .{ .path = checked, .oid = oid, .rules = rules });
         },
         .symlink => {

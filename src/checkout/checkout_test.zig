@@ -3027,6 +3027,39 @@ test "an index entry no checkout would write is refused, not removed, when the t
     try h.repo.dir.access(io, ".git/config", .{});
 }
 
+test "a gitlink replaces what the caller last saw at its path and nothing else" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, io, &.{});
+    defer h.deinit(io);
+    const wt = h.repo.dir;
+    const rules = h.worktreeRules();
+    var conv: convert.Session = .open(gpa, io, .{ .wt = .of(wt), .kind = .sha1, .filters = rules.filters, .programs = null });
+    defer conv.deinit(io);
+    const path = try path_mod.checked("sub", .{ .use = .worktree, .protect = rules.protect });
+    var options: worktree.WriteEntryOptions = .{ .db = &h.db, .conv = &conv, .path = "sub", .mode = .gitlink, .oid = .zero(.sha1), .rules = rules };
+
+    try h.repo.writeFile(io, "sub", "seen\n");
+    options.replacing = try worktree.Standing.at(io, wt, .sha1, path);
+    try h.repo.writeFile(io, "sub", "changed\n");
+    try expect.failure(error.LocalChangesWouldBeOverwritten, worktree.writeEntry(gpa, io, wt, options));
+    const kept = try h.repo.readFile(io, "sub");
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("changed\n", kept);
+
+    options.replacing = try worktree.Standing.at(io, wt, .sha1, path);
+    _ = try worktree.writeEntry(gpa, io, wt, options);
+    try expect.equal(Io.File.Kind.directory, (try fs.statAt(io, wt, "sub")).?.kind);
+
+    // A directory stays as it is, and one that has come since is not taken.
+    try h.repo.writeFile(io, "sub/mine", "mine\n");
+    options.replacing = .absent;
+    try expect.failure(error.LocalChangesWouldBeOverwritten, worktree.writeEntry(gpa, io, wt, options));
+    options.replacing = .directory;
+    _ = try worktree.writeEntry(gpa, io, wt, options);
+    try wt.access(io, "sub/mine", .{});
+}
+
 test "nothing is written or removed past a symbolic link in the working tree, and a forced checkout replaces the link as git's does" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
