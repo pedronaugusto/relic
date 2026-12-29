@@ -275,14 +275,24 @@ pub const Lazy = struct {
 
     /// One request to the promisor remote `name`. A promisor remote with no
     /// `partialclonefilter` is given `blob:none` first, in the repository's
-    /// configuration, as git's lazy fetch registers it.
+    /// configuration, as git's lazy fetch registers it; a filter that another
+    /// process gave it by then stays.
     fn fetchFrom(l: *Lazy, io: Io, name: []const u8, oids: []const Oid) ErrorNamespace.Error!void {
         const repo = l.repo;
         {
             var buf: [256]u8 = undefined;
             const key = try std.mem.print(&buf, "remote.{s}.partialclonefilter", .{name});
-            if (repo.configuration().get(key) == null) {
-                _ = try repo.writeConfig(io, .local, &.{.{ .set = .{ .name = key, .value = "blob:none" } }}, .{});
+            while (repo.configuration().get(key) == null) {
+                var write = repo.prepareConfig(io, .local, &.{.{ .set = .{ .name = key, .value = "blob:none" } }}, .{}) catch |err| switch (err) {
+                    // Looked for again in what the other process wrote.
+                    error.ConfigChanged => {
+                        _ = try repo.refreshConfig(io, .{});
+                        continue;
+                    },
+                    else => |e| return e,
+                };
+                defer write.deinit(io);
+                _ = try write.commit(io);
             }
         }
         var remote = try remote_mod.Remote.get(l.gpa, repo.configuration(), repo.objectFormat(), name);

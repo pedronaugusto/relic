@@ -475,6 +475,36 @@ test "a promised object is fetched from the next promisor remote when one fails,
     try expect.failure(error.PromisorFetchFailed, repo.objectDatabase().read(io, missing));
 }
 
+test "a lazy fetch registers no filter over the one another process gave the remote" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    try served(gpa, io, root.dir);
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    const origin = try gpa.print("file://{s}/repo.git", .{root_path});
+    defer gpa.free(origin);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    gpa.free(try testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "clone", "-q", "--no-checkout", "--filter=blob:none", origin, "clone" }, "", true));
+    var dir = try root.dir.openDir(io, "clone", .{});
+    defer dir.close(io);
+    gpa.free(try git(gpa, io, dir, &.{ "config", "--unset", "remote.origin.partialclonefilter" }));
+
+    var repo = try repo_mod.Repository.open(gpa, io, dir, .{});
+    defer repo.deinit(io);
+    gpa.free(try git(gpa, io, dir, &.{ "config", "remote.origin.partialclonefilter", "tree:0" }));
+    var lazy: partial.Lazy = .init(gpa, &repo, .{ .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+    defer lazy.deinit();
+    lazy.install();
+    try lazy.prefetchTree(io, (try repo.headTree(io)).?);
+    try testing.expectEqualStrings("tree:0", repo.configuration().get("remote.origin.partialclonefilter").?);
+    const written = try dir.readFileAlloc(io, ".git/config", gpa, .limited(1 << 16));
+    defer gpa.free(written);
+    try testing.expect(std.mem.find(u8, written, "blob:none") == null);
+}
+
 test "a lazy fetch writes the filter it registers, and leaves another process's settings and none of memory's" {
     const gpa = testing.allocator;
     const io = testing.io;
