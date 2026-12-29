@@ -154,7 +154,9 @@ pub const Error = error{
     TransportFailed,
     /// Under `UpdateOptions.init`, the submodule's path holds something
     /// before it is cloned: git's "directory not empty", which keeps a
-    /// clone from landing beside files already there. In an add, a clone
+    /// clone from landing beside files already there. So is something put
+    /// there while the clone ran, a `.git` in any update; the refusal's
+    /// setting is its name. In an add, a clone
     /// with no index has files beside its `.git`, which a checkout could
     /// replace; the refusal's setting is one of them.
     DirectoryNotEmpty,
@@ -2230,7 +2232,11 @@ pub const UpdateOutcome = struct {
 /// `modules/<name>` when that is on the disk, and cloned through the
 /// transport when it is not; all of those first, `jobs` at once, each
 /// failed clone tried once more, and when one fails again nothing is
-/// checked out, as git's `update_clone` does. The `checkout` strategy
+/// checked out, as git's `update_clone` does. What came to a submodule's
+/// path while it was cloned is left as it is: a `.git`, or under `init`
+/// anything, is `error.DirectoryNotEmpty`, a link in the path
+/// `error.SymlinkInPath`, and the clone stays in `modules/<name>` for the
+/// next update. The `checkout` strategy
 /// detaches `HEAD` at the commit and checks its tree out; without `force` a
 /// submodule with modified tracked content is refused rather than having it
 /// carried over, which is stricter than git, which carries over what it
@@ -2319,6 +2325,7 @@ fn updateIn(
             .display = display,
             .update_key = update_key,
             .configured = configured,
+            .alone = options.init,
             .just_cloned = try fs.statAt(io, wt, try arena.print("{s}/.git", .{entry.path})) == null,
         });
     }
@@ -2502,6 +2509,8 @@ const Pending = struct {
     configured: ?gitmodules.Update,
     /// No working tree yet: `populate` gives it one.
     just_cloned: bool,
+    /// Whether nothing but a `.git` may stand at the path once it is cloned.
+    alone: bool,
     /// What `populate` did beside the others.
     beside: Beside = .{},
 
@@ -2537,6 +2546,12 @@ fn populateAll(gpa: Allocator, io: Io, repo: *Repository, pending: []Pending, co
         switch (err) {
             // Not the clone failing: the update was stopped.
             error.Canceled, error.OutOfMemory => return err,
+            // Nor these: what stands at the path stands there still, and a
+            // second round finds the clone made and does not look for files.
+            error.DirectoryNotEmpty, error.SymlinkInPath => {
+                if (options.refusal) |r| r.* = item.beside.refusal;
+                return err;
+            },
             else => {},
         }
         try warning.note(options.warnings, .{ .submodule_clone_retried = item.path });
@@ -2621,13 +2636,18 @@ fn populateKept(gpa: Allocator, io: Io, repo: *Repository, item: *Pending, optio
 /// Give a submodule with no working tree its repository: the one already
 /// in `modules/<name>`, with its stale index removed as git removes it, or
 /// one the transport clones there, `beside` others when it is. A clone that
-/// fails leaves nothing there for the next to take for a repository.
+/// fails leaves nothing there for the next to take for a repository. Nobody
+/// holds the path while the clone runs, so it is looked at once more before
+/// anything is written there.
 fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *const Pending, options: UpdateOptions, beside: bool) Error!Populated {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const display = item.display;
     const url = item.url;
     const where = try moduleDir(arena, io, repo, item.module.name, display, options.refusal);
     const target = where.path;
+    // An add that is finished has the `.git` of the one that stopped; for
+    // any other there is none.
+    const pointed = try gitfile.read(arena, io, wt, try arena.print("{s}/.git", .{item.path}));
     var populated: Populated = .reconnected;
     var module_dir: Io.Dir = blk: {
         if (disk_names.openDir(io, where.base.get(), target, .{})) |dir| {
@@ -2668,9 +2688,16 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
     defer module_dir.close(io);
 
     if (disk_names.tooLong(item.path)) return error.NameTooLong;
+    try validatePath(io, wt, item.path, display, options.refusal, repo.settings().protect);
     try wt.createDirPath(io, item.path);
     var work = try disk_names.openDir(io, wt, item.path, .{});
     defer work.close(io);
+    if (try fs.statAt(io, work, ".git") != null) {
+        const now = try gitfile.read(arena, io, work, ".git");
+        const same = pointed != null and now != null and std.mem.eql(u8, pointed.?, now.?);
+        if (!same) return refuse(options.refusal, display, ".git", error.DirectoryNotEmpty);
+    }
+    if (item.alone and populated == .cloned) if (try besideGit(arena, io, work, ".")) |name| return refuse(options.refusal, display, name, error.DirectoryNotEmpty);
     try connect(arena, io, repo, work, try fs.realPathAlloc(arena, io, work, "."), module_dir, try fs.realPathAlloc(arena, io, module_dir, "."));
     return populated;
 }
@@ -2757,9 +2784,11 @@ pub const Placing = struct {
     /// there. Of `options` this reads what an update of one submodule does;
     /// which and how is `placing`'s to say. Nothing is written in the
     /// superproject but the repository and the working tree, which stay
-    /// where a later step fails, as git leaves them. A file somebody put at
-    /// the path while the clone ran is `error.DirectoryNotEmpty`; git writes
-    /// over it.
+    /// where a later step fails, as git leaves them. A file or a `.git`
+    /// somebody put at the path while the clone ran is
+    /// `error.DirectoryNotEmpty`, and a link put above it
+    /// `error.SymlinkInPath`, with nothing written there; git writes over
+    /// the file.
     pub fn place(placing: Placing, gpa: Allocator, io: Io, repo: *Repository, options: UpdateOptions) Self.Error!Placed {
         var arena_instance: std.heap.ArenaAllocator = .init(gpa);
         defer arena_instance.deinit();
@@ -2777,6 +2806,7 @@ pub const Placing = struct {
             .update_key = "",
             .configured = null,
             .just_cloned = true,
+            .alone = true,
         };
         const populated = try populate(arena, gpa, io, repo, &item, options, false);
 

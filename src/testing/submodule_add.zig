@@ -211,24 +211,34 @@ const Case = struct {
     borrow: enum { no, reference, dissociate } = .no,
     how: add_submodule.How = .cloned,
     refused: ?anyerror = null,
-    /// A file somebody writes while the clone runs.
-    meanwhile: ?[]const u8 = null,
+    /// What somebody does while the clone runs.
+    meanwhile: ?Deed = null,
     /// What the refusal says decided.
     setting: []const u8 = "",
 };
 
-/// A clone, and then what somebody writes while it runs: the file `at`.
+const Deed = union(enum) {
+    /// A file is written.
+    file: []const u8,
+    /// A link to the directory `outside` is made.
+    link: []const u8,
+};
+
+/// A clone, and then what somebody does while it runs.
 const Meanwhile = struct {
     interface: submodule.Transport = .{ .vtable = &.{ .clone = cloneFn, .fetch = fetchFn } },
     /// What clones.
     inner: *submodule.Transport,
     repo: *testgit.Repo,
-    at: []const u8,
+    deed: ?Deed,
 
     fn cloneFn(seam: *submodule.Transport, allocator: std.mem.Allocator, task_io: Io, request: submodule.CloneRequest) submodule.TransportError!void {
         const m: *Meanwhile = @fieldParentPtr("interface", seam);
         try m.inner.clone(allocator, task_io, request);
-        m.repo.writeFile(task_io, m.at, "mine\n") catch return error.TransportFailed;
+        switch (m.deed orelse return) {
+            .file => |path| m.repo.writeFile(task_io, path, "mine\n") catch return error.TransportFailed,
+            .link => |path| m.repo.dir.symLink(task_io, "outside", path, .{ .is_directory = true }) catch return error.TransportFailed,
+        }
     }
 
     fn fetchFn(seam: *submodule.Transport, allocator: std.mem.Allocator, task_io: Io, request: submodule.FetchRequest) submodule.TransportError!void {
@@ -236,6 +246,19 @@ const Meanwhile = struct {
         return m.inner.fetch(allocator, task_io, request);
     }
 };
+
+/// `submodule.update` with relic's own clone, and `deed` done while it runs.
+fn relicUpdate(pair: *Pair, init: bool, deed: ?Deed, refusal: *submodule.Refusal) !submodule.UpdateOutcome {
+    var env = try testgit.programEnviron(gpa);
+    defer env.deinit();
+    try env.put("GIT_ALLOW_PROTOCOL", "file");
+    var t: clone.SubmoduleTransport = .init(.{ .who = who, .means = .{ .programs = .{ .environ = &env }, .network = &testnet.network } });
+    defer t.deinit();
+    var meanwhile: Meanwhile = .{ .inner = t.transport(), .repo = &pair.ours, .deed = deed };
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    return submodule.update(gpa, io, &repo, .{ .init = init, .hooks = null, .programs = null, .transport = &meanwhile.interface, .refusal = refusal });
+}
 
 /// Every submodule's path a case leaves.
 const places = [_][]const u8{ "lib", "here", "vendor/lib", "ignored/lib", "second" };
@@ -275,7 +298,7 @@ fn relicAdd(pair: *Pair, case: Case, refusal: *submodule.Refusal) !void {
         .dissociate = case.borrow == .dissociate,
     });
     defer t.deinit();
-    var meanwhile: Meanwhile = .{ .inner = t.transport(), .repo = &pair.ours, .at = case.meanwhile orelse "" };
+    var meanwhile: Meanwhile = .{ .inner = t.transport(), .repo = &pair.ours, .deed = case.meanwhile };
     var repo = try pair.open(io);
     defer repo.deinit(io);
     var added = add_submodule.add(gpa, io, &repo, case.url, .{
@@ -286,7 +309,7 @@ fn relicAdd(pair: *Pair, case: Case, refusal: *submodule.Refusal) !void {
         .who = who,
         .grants = .none,
         .submodule_hooks = null,
-        .transport = if (case.meanwhile == null) t.transport() else &meanwhile.interface,
+        .transport = &meanwhile.interface,
         .refusal = refusal,
     }) catch |err| {
         if (case.refused == null) std.debug.print("refused {s}: {s}; the clone: {?}\n", .{ refusal.path(), refusal.setting(), t.take(io).failure });
@@ -530,7 +553,7 @@ test "a file put at the path while the submodule is cloned is not written over" 
         defer pair.deinit();
         var refusal: submodule.Refusal = .{};
         // `l` is a file of the commit's.
-        try expect.failure(error.DirectoryNotEmpty, relicAdd(&pair, .{ .path = "lib", .force = force, .meanwhile = "lib/l", .refused = error.DirectoryNotEmpty }, &refusal));
+        try expect.failure(error.DirectoryNotEmpty, relicAdd(&pair, .{ .path = "lib", .force = force, .meanwhile = .{ .file = "lib/l" }, .refused = error.DirectoryNotEmpty }, &refusal));
         try std.testing.expectEqualStrings("l", refusal.setting());
         const kept = try pair.ours.readFile(io, "lib/l");
         defer gpa.free(kept);
@@ -539,6 +562,67 @@ test "a file put at the path while the submodule is cloned is not written over" 
         // With the file moved away, an add with force ends it.
         try pair.ours.dir.rename("lib", pair.ours.dir, "moved", io);
         try relicAdd(&pair, .{ .path = "lib", .force = true, .how = .reactivated }, &refusal);
+        const made = try pair.ours.readFile(io, "lib/l");
+        defer gpa.free(made);
+        try std.testing.expectEqualStrings("up/lib", made);
+    }
+}
+
+test "a .git put at the path while the submodule is cloned stays as it is, and nothing is added" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    var refusal: submodule.Refusal = .{};
+    try expect.failure(error.DirectoryNotEmpty, relicAdd(&pair, .{ .path = "lib", .meanwhile = .{ .file = "lib/.git" }, .refused = error.DirectoryNotEmpty }, &refusal));
+    try std.testing.expectEqualStrings(".git", refusal.setting());
+    const kept = try pair.ours.readFile(io, "lib/.git");
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("mine\n", kept);
+    try std.testing.expect(try pair.ours.readOptional(io, ".gitmodules") == null);
+    // With it moved away, an add with force ends it.
+    try pair.ours.dir.rename("lib", pair.ours.dir, "moved", io);
+    try relicAdd(&pair, .{ .path = "lib", .force = true, .how = .reactivated }, &refusal);
+}
+
+test "a link put above the path while the submodule is cloned is not followed" {
+    // A link needs a privilege Windows may not grant.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    try pair.ours.dir.createDirPath(io, "outside");
+    var refusal: submodule.Refusal = .{};
+    try expect.failure(error.SymlinkInPath, relicAdd(&pair, .{ .path = "vendor/lib", .meanwhile = .{ .link = "vendor" }, .refused = error.SymlinkInPath }, &refusal));
+    try std.testing.expectEqualStrings("vendor", refusal.setting());
+    try expect.failure(error.FileNotFound, pair.ours.dir.access(io, "outside/lib", .{}));
+    try std.testing.expect(try pair.ours.readOptional(io, ".gitmodules") == null);
+}
+
+test "an update leaves what came to a submodule's path while it was cloned, and the next one ends it" {
+    // Without `--init` files at the path are checked out over, as git's
+    // update does it, so there only a `.git` is refused.
+    for ([_]struct { init: bool, path: []const u8, name: []const u8 }{
+        .{ .init = false, .path = "lib/.git", .name = ".git" },
+        .{ .init = true, .path = "lib/.git", .name = ".git" },
+        .{ .init = true, .path = "lib/l", .name = "l" },
+    }) |case| {
+        errdefer std.debug.print("the case: {s}, init {}\n", .{ case.path, case.init });
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, script);
+        defer pair.deinit();
+        try prepare(&pair.ours, .added);
+        for ([_][]const u8{ "lib", ".git/modules/lib" }) |path| try pair.ours.dir.deleteTree(io, path);
+        var refusal: submodule.Refusal = .{};
+        try expect.failure(error.DirectoryNotEmpty, relicUpdate(&pair, case.init, .{ .file = case.path }, &refusal));
+        try std.testing.expectEqualStrings("lib", refusal.path());
+        try std.testing.expectEqualStrings(case.name, refusal.setting());
+        const kept = try pair.ours.readFile(io, case.path);
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("mine\n", kept);
+
+        try pair.ours.dir.deleteTree(io, "lib");
+        const outcome = try relicUpdate(&pair, case.init, null, &refusal);
+        try expect.equal(@as(u32, 1), outcome.reconnected);
         const made = try pair.ours.readFile(io, "lib/l");
         defer gpa.free(made);
         try std.testing.expectEqualStrings("up/lib", made);
