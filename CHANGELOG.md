@@ -82,6 +82,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- relic's own Git LFS filter keeps a pointer as it is only below 1024 bytes, as git-lfs does: a longer file that begins with one is content, stored as an object and replaced by its pointer.
 - An LFS transfer ends within `relic_lfs.api.Options.agent_end_limit` of its last object whatever its custom transfer agents do: all are told `terminate` at once, and one still running when the time is up is stopped.
 - An LFS download that goes on from a `<oid>.part` keeps what it holds however the attempt ends: a cancel, a lost connection or a full disk leaves it for the next one, and only bytes found not to be the object's are thrown away. One that already holds the whole object has its name checked and asks the server for nothing.
 - A custom transfer agent of Git LFS may answer a download with the object's own path in the store: the object is checked and stays. Any other file it names is checked, then renamed into the store, as git-lfs renames it, and copied only from another file system or through a link.

@@ -137,10 +137,11 @@ const Session = struct {
         gpa.destroy(s);
     }
     /// A file already a pointer is stored as it is, which is git-lfs's rule:
-    /// cleaning twice changes nothing.
+    /// cleaning twice changes nothing. One of `lfs.pointer_size_cutoff`
+    /// bytes or more is content however it begins.
     fn lfsClean(s: *Session, a: Allocator, io: Io, bytes: []const u8, storing: native.Storing) native.Error![]const u8 {
         // Bytes that are no pointer are content, cleaned below.
-        if (lfs.Pointer.recognize(bytes) != null) return bytes;
+        if (bytes.len < lfs.pointer_size_cutoff and lfs.Pointer.recognize(bytes) != null) return bytes;
         const l = &s.backend.lfs;
         if (l.extensions) return error.NativeFilterExtensionUnsupported;
         var source: Io.Reader = .fixed(bytes);
@@ -161,11 +162,8 @@ const Session = struct {
         defer file.close(io);
         var head: [lfs.pointer_size_cutoff]u8 = undefined;
         const n = try lfs_input.at(io, file, &head, 0);
-        // A head that is no pointer is content, cleaned below.
-        if (lfs.Pointer.recognize(head[0..n]) != null) {
-            if (n < head.len) return a.dupe(u8, head[0..n]);
-            return lfs_input.file(io, s.options.wt.get(), path, a, .pointer_file);
-        }
+        // As `lfsClean`: a file that fills the head is content.
+        if (n < head.len and lfs.Pointer.recognize(head[0..n]) != null) return a.dupe(u8, head[0..n]);
 
         var buf: [64 * 1024]u8 = undefined;
         var reader = lfs_input.stream(io, file, &buf);
@@ -383,6 +381,49 @@ test "native LFS selection owns settings, preserves custom commands and hash-onl
     var buffer: [64]u8 = undefined;
     const n = try content.file.borrow().*.readPositionalAll(io, &buffer, 0);
     try testing.expectEqualStrings("large content", buffer[0..n]);
+}
+
+test "a clean keeps a pointer below 1024 bytes as it is, and stores a file of that length or more however it begins" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try config.Config.parseText(gpa, "[filter \"lfs\"]\nprocess = git-lfs filter-process\n", .local);
+    defer cfg.deinit();
+    var options: Options = .{};
+    var drivers = try filter.Drivers.load(gpa, io, &cfg, .{ .common = .of(tmp.dir), .work = .of(tmp.dir), .shared = .umask }, .{ .native_provider = provider(&options) });
+    defer drivers.deinit(io);
+    try testing.expect(drivers.resolve("lfs") == .native);
+    const session = try drivers.native_driver.?.open(gpa, io, .{ .wt = .of(tmp.dir) });
+    defer session.deinit(io);
+    const store: lfs.Store = .{ .base = .of(tmp.dir), .root = "lfs" };
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var object: Io.Reader = .fixed("the object the pointer names");
+    var encoded: [lfs.Pointer.max_encoded_len]u8 = undefined;
+    const named = try (try lfs.hashOnly(&object)).encodeBuf(&encoded);
+    for ([_]usize{ named.len, lfs.pointer_size_cutoff - 1, lfs.pointer_size_cutoff, 3 * lfs.pointer_size_cutoff }) |len| {
+        errdefer std.debug.print("a file of {d} bytes\n", .{len});
+        const bytes = try arena.alloc(u8, len);
+        @memset(bytes, '\n');
+        @memcpy(bytes[0..named.len], named);
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.bin", .data = bytes });
+        const from_bytes = try session.clean(arena, io, .{ .bytes = bytes });
+        const from_file = try session.cleanFile(arena, io, .{ .path = "a.bin" });
+        try testing.expectEqualStrings(from_bytes, from_file);
+        if (len < lfs.pointer_size_cutoff) {
+            try testing.expectEqualStrings(bytes, from_bytes);
+            continue;
+        }
+        var whole: Io.Reader = .fixed(bytes);
+        const expected = try lfs.hashOnly(&whole);
+        const got = lfs.Pointer.recognize(from_bytes) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(&expected.oid, &got.oid);
+        try testing.expectEqual(@as(u64, len), got.size);
+        try testing.expect(try store.contains(io, &expected));
+    }
 }
 
 test "native LFS batches delayed files once and isolates session state" {
