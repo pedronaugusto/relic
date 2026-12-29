@@ -274,7 +274,7 @@ const Command = enum {
                 var index = try repo.openIndex(io);
                 defer index.deinit();
                 if (c != .list) {
-                    var status = try worktree.status(gpa, io, wt, .{ .index = &index, .db = db }, .{ .rules = state.rules(), .head_tree = try repo.headTree(io), .untracked = if (c == .status) .all else .no, .programs = null });
+                    var status = try worktree.status(gpa, io, wt, .{ .index = &index, .db = db }, .{ .rules = state.rules(), .head_tree = try repo.headTree(io), .untracked = if (c == .status) .all else .no, .changed_content = c == .changes, .programs = null });
                     defer status.deinit();
                     for (status.entries) |entry| try w.print("{s}\n", .{entry.path});
                 } else {

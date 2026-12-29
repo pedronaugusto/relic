@@ -5,7 +5,9 @@
 //! it, every other file going loose.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const builtin = @import("builtin");
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -579,6 +581,114 @@ test "status and a working-tree comparison name a tracked file past core.bigFile
         defer gpa.free(theirs);
         try std.testing.expectEqualStrings(if (changed) " M big.txt\n" else "", theirs);
     }
+}
+
+/// Counts the opens of the file `big`.
+const OpensBig = shakedown.Layer(struct { opened: usize = 0 }, .{ .dirOpenFile = openCounted });
+
+fn openCounted(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+    const l = OpensBig.of(userdata);
+    if (std.mem.eql(u8, path, "big")) l.state.opened += 1;
+    return l.base.vtable.dirOpenFile(l.base.userdata, dir, path, options);
+}
+
+/// `big` and `other` of `git`, tracked with line endings to convert, and
+/// `other` changed since.
+fn convertedFiles(io: Io, git: *testgit.Repo) !void {
+    try git.writeFile(io, ".gitattributes", "* text=auto\n");
+    try git.writeFile(io, "big", "a\n");
+    try git.writeFile(io, "other", "one\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "small" });
+    try git.writeFile(io, "other", "two\n");
+}
+
+/// Longer than the 2 GiB a conversion reads. The file holds a hole.
+const past_conversion = 3 << 30;
+
+fn grow(io: Io, git: *testgit.Repo) !void {
+    const file = try git.dir.createFile(io, "big", .{ .truncate = false });
+    defer file.close(io);
+    try file.setLength(io, past_conversion);
+}
+
+test "a file that is converted and is of another length is modified without being read, and the other files are reported" {
+    // Windows writes a hole out.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const plain = std.testing.io;
+    var git = try testgit.Repo.init(gpa, plain, &.{});
+    defer git.deinit();
+    try convertedFiles(plain, &git);
+    try grow(plain, &git);
+    const theirs = try git.run(plain, &.{ "status", "--porcelain" });
+    defer gpa.free(theirs);
+    try std.testing.expectEqualStrings(" M big\n M other\n", theirs);
+
+    var layer: OpensBig = .init(plain, .{});
+    const io = layer.io();
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    try std.testing.expect(try worktree.differsFromIndex(gpa, io, git.dir, .{ .index = &index, .entry = index.find("big").?.*, .programs = null }, state.rules()));
+    for ([_]bool{ false, true }) |changed_content| {
+        var status = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
+            .rules = state.rules(),
+            .head_tree = try repo.headTree(io),
+            .changed_content = changed_content,
+            .programs = null,
+        });
+        defer status.deinit();
+        try expect.equal(@as(usize, 2), status.entries.len);
+        try expect.equal(worktree.Change.modified, status.find("big").?.unstaged);
+        try std.testing.expect(status.find("big").?.changed == null);
+        try expect.equal(worktree.Change.modified, status.find("other").?.unstaged);
+        try expect.equal(changed_content, status.find("other").?.changed != null);
+    }
+    try expect.equal(@as(usize, 0), layer.state.opened);
+}
+
+test "a converted file longer than a conversion reads is modified where its stat does not vouch for it, and stops no other file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try convertedFiles(io, &git);
+    try grow(io, &git);
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    // Recorded at the length it has, and touched since.
+    const entry = index.find("big").?;
+    entry.stat = (try fs.statAt(io, git.dir, "big")).?.stat;
+    entry.stat.mtime_sec -= 10;
+    try std.testing.expect(try worktree.differsFromIndex(gpa, io, git.dir, .{ .index = &index, .entry = entry.*, .programs = null }, state.rules()));
+    for ([_]bool{ false, true }) |changed_content| {
+        var status = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
+            .rules = state.rules(),
+            .head_tree = try repo.headTree(io),
+            .changed_content = changed_content,
+            .programs = null,
+        });
+        defer status.deinit();
+        try expect.equal(@as(usize, 2), status.entries.len);
+        try expect.equal(worktree.Change.modified, status.find("big").?.unstaged);
+        try std.testing.expect(status.find("big").?.changed == null);
+        try expect.equal(worktree.Change.modified, status.find("other").?.unstaged);
+    }
+    // It is not staged, and passed over where files may be.
+    try expect.failure(error.StreamTooLong, worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .programs = null }));
+    const added = try worktree.addAll(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{ .rules = state.rules(), .ignore_errors = true, .programs = null });
+    try expect.equal(@as(u32, 1), added.skipped_errors);
+    try expect.equal(@as(u32, 1), added.modified);
 }
 
 test "a sparse checkout compares a racy file past core.bigFileThreshold as it reads it before it removes it, as git's verify_uptodate" {

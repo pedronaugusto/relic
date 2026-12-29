@@ -485,6 +485,12 @@ pub const SparseInputs = struct { index: *Index, db: *Odb, patterns: *const spar
 /// In a sparse checkout what the patterns leave out stays in the index as it
 /// is, whatever the disk has there, unless `AddOptions.sparse` says
 /// otherwise; `AddOutcome.outside_sparse` counts what git would name.
+///
+/// A file that a filter, its line endings, its encoding or `ident` converts
+/// is read whole, 2 GiB of it at most, but for one relic's own LFS keeps. A
+/// longer one is not staged: `error.StreamTooLong`, or under
+/// `AddOptions.ignore_errors` a file passed over like any other that cannot
+/// be read, the rest staged.
 pub fn addAll(
     gpa: Allocator,
     io: Io,
@@ -1380,13 +1386,19 @@ pub const Tracked = struct {
     }
 
     /// Whether a file of the entry's mode holds what the entry records: its
-    /// stat, or where that cannot vouch for it, its content.
+    /// stat, or where that cannot vouch for it, its content. One of another
+    /// length does not (`resized`), and neither does one that is converted
+    /// on its way in and is longer than the 2 GiB a conversion reads.
     pub fn sameContent(t: Tracked, a: Allocator, entry: index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Self.Error!bool {
         if (!t.index.isRacy(entry) and entry.matchesStat(found.stat, t.rules.statCompare())) return true;
+        if (resized(entry, found)) return false;
         // The stat says it may have changed; the content says whether it
         // did. This is the racy rule doing its work.
         if (try namedInPieces(found, try t.conversion(a, path))) return (try hashFile(t.io, t.wt.get(), t.db.objectFormat(), path)).eql(entry.oid);
-        const content = try t.storedBytes(a, path, found);
+        const content = t.storedBytes(a, path, found) catch |err| switch (err) {
+            error.StreamTooLong => return false,
+            else => |e| return e,
+        };
         return hash.Hasher.object(t.db.objectFormat(), "blob", content).eql(entry.oid);
     }
 
@@ -1418,6 +1430,15 @@ pub const Tracked = struct {
         return input.file(t.io, t.wt.get(), path.bytes, a, .blob);
     }
 };
+
+/// Whether the length of the file `found` says by itself that it is not the
+/// one `entry` records, as git's `ie_modified` takes it: whatever its line
+/// endings or a filter make of it, the file was written since. A recorded
+/// length of zero says nothing: a write of the index leaves it for a racy
+/// entry whose content is to be looked at.
+fn resized(entry: index_mod.Entry, found: fs.Entry) bool {
+    return entry.stat.size != 0 and entry.stat.size != found.stat.size;
+}
 
 /// One entry of a directory, kept while the rest of it is read.
 const Found = struct {
@@ -1491,12 +1512,13 @@ pub const StatusEntry = struct {
     submodule: ?SubmoduleState = null,
     /// For a file the index holds as an intent to add, when
     /// `StatusOptions.added_content` asks: what the working tree holds
-    /// there.
+    /// there. `null` for a file longer than a conversion reads (`status`).
     added: ?Added = null,
     /// For a tracked path whose file in the working tree is not the index's,
     /// when `StatusOptions.changed_content` asks: what that file holds. Read
     /// once, so the name is that of the content beside it. `null` where there
-    /// is no file, and for a submodule.
+    /// is no file, for a submodule, and for a file longer than a conversion
+    /// reads (`status`).
     changed: ?Changed = null,
 
     /// A working-tree file as it would be stored: its mode, its bytes
@@ -1757,6 +1779,15 @@ pub const StatusOptions = struct {
 ///
 /// Never as text: `XY path` is presentation, and a caller that wants it can
 /// write two characters from these two enums.
+///
+/// A tracked file of another length than the index records is modified, and
+/// is not read, as git has it: one whose line endings alone changed is among
+/// them. (Under `StatusOptions.changed_content` such a file is read, and is
+/// listed only where it would be stored as something else, as `git diff`
+/// lists it.) A file that is converted on its way in, by a filter, its line
+/// endings, its encoding or `ident`, is read whole, 2 GiB of it at most: a
+/// longer one whose stat does not vouch for it is modified, and the other
+/// files are reported as ever.
 pub fn status(
     gpa: Allocator,
     io: Io,
@@ -2427,10 +2458,16 @@ const StatusScan = struct {
         defer scratch.deinit();
         var read: ?StatusEntry.Changed = null;
         const change = try s.compare(scratch.allocator(), entry, path, found, &read);
-        if (change == .unmodified) return s.vouch(entry);
+        if (change == .unmodified) {
+            // Not a file whose length says it was written since: the next
+            // status has it as modified.
+            if (!resized(entry.*, found)) s.vouch(entry);
+            return;
+        }
         try s.recordFound(entry, path, found, change);
         if (!s.options.changed_content) return;
-        var changed = read orelse try s.readChanged(scratch.allocator(), entry, path, found);
+        if (read == null) read = try s.readChanged(scratch.allocator(), entry, path, found);
+        var changed = read orelse return;
         switch (changed.content) {
             .bytes => |bytes| changed.content = .{ .bytes = try s.arena.dupe(u8, bytes) },
             .large => {},
@@ -2438,8 +2475,9 @@ const StatusScan = struct {
         s.entries.getPtr(path.bytes).?.changed = changed;
     }
 
-    /// The file `found` at `path` as it would be stored, in `a`.
-    fn readChanged(s: *StatusScan, a: Allocator, entry: *const index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Error!StatusEntry.Changed {
+    /// The file `found` at `path` as it would be stored, in `a`; `null` for
+    /// one longer than a conversion reads.
+    fn readChanged(s: *StatusScan, a: Allocator, entry: *const index_mod.Entry, path: safe_path.Checked, found: fs.Entry) Error!?StatusEntry.Changed {
         const mode = s.options.rules.modeOnDisk(found, entry.mode);
         const files = s.trackedFiles();
         if (try files.streams(a, path, found)) return .{
@@ -2447,7 +2485,10 @@ const StatusScan = struct {
             .oid = try hashFile(s.io, s.wt.get(), s.db.objectFormat(), path),
             .content = .{ .large = found.size },
         };
-        const bytes = try files.storedBytes(a, path, found);
+        const bytes = files.storedBytes(a, path, found) catch |err| switch (err) {
+            error.StreamTooLong => return null,
+            else => |e| return e,
+        };
         return .{ .mode = mode, .oid = hash.Hasher.object(s.db.objectFormat(), "blob", bytes), .content = .{ .bytes = bytes } };
     }
 
@@ -2470,7 +2511,12 @@ const StatusScan = struct {
         if (!stat_matches and s.options.stat_only == .report) return .modified;
         if (s.options.changed_content and !(stat_matches and !s.index.isRacy(entry.*))) {
             read.* = try s.readChanged(a, entry, path, found);
-            if (!read.*.?.oid.eql(entry.oid)) return .modified;
+            const now = read.* orelse return .modified;
+            if (!now.oid.eql(entry.oid)) return .modified;
+            // git's diff passes over a file whose length alone changed and
+            // whose content would be stored as it is, and leaves its stat:
+            // its status has the file as modified.
+            if (resized(entry.*, found)) return .unmodified;
         } else if (!try s.trackedFiles().sameContent(a, entry.*, path, found)) return .modified;
         // git's refresh: the content is the index's, so its stat is too
         if (!stat_matches) {
@@ -2489,7 +2535,10 @@ const StatusScan = struct {
     fn recordFound(s: *StatusScan, entry: *const index_mod.Entry, path: safe_path.Checked, found: fs.Entry, change: Change) Error!void {
         try s.record(path.bytes, change);
         if (change != .added or !s.options.added_content) return;
-        const bytes = try s.trackedFiles().storedBytes(s.arena, path, found);
+        const bytes = s.trackedFiles().storedBytes(s.arena, path, found) catch |err| switch (err) {
+            error.StreamTooLong => return,
+            else => |e| return e,
+        };
         s.entries.getPtr(path.bytes).?.added = .{
             .mode = s.options.rules.modeOnDisk(found, entry.mode),
             .oid = hash.Hasher.object(s.db.objectFormat(), "blob", bytes),
@@ -5131,7 +5180,8 @@ fn refusedMoves(
 /// `wt` read by `rules`: a racily clean entry is smudged only when its file
 /// holds something else. A file that cannot be read counts as changed. No
 /// filter's program runs: a filtered file mostly counts as changed too, which
-/// costs a later look at it.
+/// costs a later look at it. A file of another length than the entry records
+/// is not one a stat can miss, so its entry is left as it is.
 pub const RacyCheck = struct {
     gpa: Allocator,
     io: Io,
@@ -5147,10 +5197,19 @@ pub const RacyCheck = struct {
 
     fn changed(node: *const index_mod.WriteOptions.Racy, index: *const Index, entry: index_mod.Entry) (Allocator.Error || Io.Cancelable)!bool {
         const c: *const RacyCheck = @alignCast(@fieldParentPtr("node", node)); // changed is installed only on a RacyCheck's node
-        return differsFromIndex(c.gpa, c.io, c.wt.get(), .{ .index = index, .entry = entry, .db = c.db, .programs = null }, c.rules) catch |err| switch (err) {
+        return c.unseen(index, entry) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => |e| e,
             else => true,
         };
+    }
+
+    /// Whether the file holds something else that its length does not tell.
+    fn unseen(c: *const RacyCheck, index: *const Index, entry: index_mod.Entry) Error!bool {
+        if (entry.mode == .gitlink) return false;
+        const path = try readable(entry.path, c.rules.protect);
+        const found = (try fs.statAt(c.io, c.wt.get(), path.bytes)) orelse return false;
+        if (resized(entry, found)) return false;
+        return foundDiffers(c.gpa, c.io, c.wt.get(), path, found, .{ .index = index, .entry = entry, .db = c.db, .programs = null }, c.rules);
     }
 };
 
@@ -5205,6 +5264,7 @@ fn foundDiffers(
     if (!index.isRacy(entry) and entry.matchesStat(found.stat, rules.statCompare())) {
         return false;
     }
+    if (resized(entry, found)) return true;
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -5682,11 +5742,12 @@ const SparseUpdate = struct {
         } else null;
         const conversion: ?Conversion = if (applied) |each| .{ .session = conv, .path = entry.path, .applied = each } else null;
         if (try namedInPieces(found, conversion)) return !(try hashFile(io, wt, kind, path)).eql(entry.oid);
-        const content = if (applied) |each|
-            (try conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = each }, .{ .storing = .hash_only })).bytes
-        else
-            try fs.readFileSized(a, io, wt, path.bytes, .{ .size = found.size, .max_bytes = 1 << 31 });
-        return !hash.Hasher.object(kind, "blob", content).eql(entry.oid);
+        // What nothing converts was named above, so there are attributes.
+        const converted = conv.toGitFile(a, .{ .path = entry.path, .size = found.size, .applied = conversion.?.applied }, .{ .storing = .hash_only }) catch |err| switch (err) {
+            error.StreamTooLong => return true,
+            else => |e| return e,
+        };
+        return !hash.Hasher.object(kind, "blob", converted.bytes).eql(entry.oid);
     }
 
     /// Write the files that return, once none of them is refused, and take

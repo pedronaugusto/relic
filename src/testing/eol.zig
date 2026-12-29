@@ -8,6 +8,8 @@ const Io = std.Io;
 
 const testgit = @import("git.zig");
 const ft = @import("filters.zig");
+const repo_mod = @import("../repo/repo.zig");
+const worktree = @import("../checkout/checkout.zig");
 
 const testing = std.testing;
 
@@ -36,6 +38,42 @@ fn expectSameAsGit(gpa: std.mem.Allocator, io: Io, autocrlf: []const u8, files: 
     try ft.emptyWorktree(io, twin.ours.dir);
     _ = try ft.relicCheckout(gpa, io, twin.ours.dir, ours_tree, .{});
     for (files) |file| try ft.expectSameFile(gpa, io, &twin.ours, &twin.theirs, file[0]);
+}
+
+test "a file whose line endings alone changed is modified to status and passed over by a diff, its stat left, as in git" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    git.defaults = &testgit.settings_without_autocrlf;
+    try git.setConfig(io, "core.autocrlf", "true");
+    try git.writeFile(io, "a", "a\r\nb\r\n");
+    try git.exec(io, &.{ "add", "a" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "crlf" });
+    try git.writeFile(io, "a", "a\nb\n");
+
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var state = try repo.loadWorktree(io, .{ .filters = .none });
+    defer state.deinit(io);
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    // The diff first: it must leave the entry as it is for the status.
+    for ([_]bool{ true, false }) |diff| {
+        var found = try worktree.status(gpa, io, git.dir, .{ .index = &index, .db = repo.objectDatabase() }, .{
+            .rules = state.rules(),
+            .head_tree = try repo.headTree(io),
+            .changed_content = diff,
+            .programs = null,
+        });
+        defer found.deinit();
+        const theirs = try git.run(io, if (diff) &.{ "diff", "--name-only" } else &.{ "status", "--porcelain" });
+        defer gpa.free(theirs);
+        try testing.expectEqualStrings(if (diff) "" else " M a\n", theirs);
+        try expect.equal(!diff, found.find("a") != null);
+        if (found.find("a")) |entry| try expect.equal(worktree.Change.modified, entry.unstaged);
+    }
+    try testing.expect(!index.stat_refreshed);
 }
 
 test "the crlf attribute and every text value are read as git reads them" {

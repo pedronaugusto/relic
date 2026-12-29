@@ -78,6 +78,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `worktree.engine.status`, `worktree.engine.differsFromIndex` and `worktree.engine.Tracked` tell a file of another length than the index records by its length, without reading it, as git does: one whose line endings alone changed is modified. With `changed_content` it is listed only where it would be stored as something else, as `git diff` lists it.
+- A file that a filter, its line endings, its encoding or `ident` converts, and that is longer than the 2 GiB a conversion reads, is modified for `worktree.engine.status` where its stat does not vouch for it, and the other files are reported. `worktree.engine.StatusEntry.changed` and `worktree.engine.StatusEntry.added` are null for it.
 - On Windows a path of more than 4,096 bytes, or with a component of more than 255 UTF-16 units, is an unsafe one to write in the working tree, a ref's or a submodule's name of more than 4,096 bytes is an invalid one, and a link's target of more than 3,800 bytes is written as a file that holds it.
 - On Windows a path of more than 4,096 bytes that a setting or a file of the repository names (`include.path`, `commondir`, a `.git` file, a worktree's `gitdir`, `core.hooksPath`) is refused as one too long. A `gpg.ssh.revocationFile` with such a name fails the check of a signature.
   - So are `submodule.<name>.gitdir`, a bundle's path, a Git LFS `file://` endpoint's, `http.sslCAInfo` and `http.sslCAPath`; a `core.excludesFile` with such a name is passed over and listed in `worktree.ignore.Stack.skipped`.
