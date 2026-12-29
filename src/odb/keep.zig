@@ -9,6 +9,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const warning = @import("../report.zig").warning;
 const store_input = @import("store_input.zig");
 
@@ -132,7 +133,7 @@ pub const Token = struct {
 pub fn underWay(gpa: Allocator, io: Io, pack_dir: Io.Dir, base: []const u8) (Allocator.Error || aegis.own.ReadFileError)!bool {
     var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
     // A name past the longest a file can have names none.
-    const name = std.mem.print(&name_buf, "{s}.keep", .{base}) catch return false;
+    const name = disk_names.beside(&name_buf, base, ".keep") orelse return false;
     const marker = store_input.file(io, pack_dir, name, gpa, .keep_marker) catch |err| switch (err) {
         // No marker of relic's is that long.
         error.FileNotFound, error.StreamTooLong => return false,

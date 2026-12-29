@@ -37,6 +37,7 @@ const Environ = std.process.Environ;
 const program = @import("../process.zig").program;
 const config_mod = @import("config.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 
 /// Errors from finding the configuration.
 pub const Error = error{
@@ -233,7 +234,7 @@ pub fn parseParameters(arena: Allocator, text: []const u8) Self.Error![]const co
 /// Whether a configuration file is at `path`; a cancel is returned, never
 /// taken for no file.
 fn exists(io: Io, path: []const u8) Io.Cancelable!bool {
-    Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+    disk_names.access(io, .cwd(), path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };

@@ -240,7 +240,7 @@ fn absorbIfNeeded(gpa: Allocator, io: Io, repo: *Repository, work: Io.Dir, picke
     defer paths.deinit(gpa);
     for (picked) |p| {
         if (!p.gitlink) continue;
-        var dir = work.openDir(io, p.path, .{}) catch |err| switch (err) {
+        var dir = disk_names.openDir(io, work, p.path, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
@@ -380,7 +380,7 @@ const Head = struct {
 
 /// git's `is_empty_dir`.
 fn isEmptyDirectory(io: Io, work: Io.Dir, path: []const u8) Self.Error!bool {
-    var dir = try work.openDir(io, path, .{ .iterate = true });
+    var dir = try disk_names.openDir(io, work, path, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
     return try it.next(io) == null;

@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
 const order = @import("../text.zig").order;
@@ -104,12 +105,13 @@ fn infoPacks(arena: Allocator, io: Io, db: *odb_mod.Odb, out: *Io.Writer) Self.E
         // Every local pack, as `repo_for_each_pack` gives them, whatever it is
         // named: `maintenance`'s loose-objects task writes `loose-<name>`.
         if (!std.mem.endsWith(u8, entry.name, ".idx")) continue;
-        const pack_name = try arena.print("{s}.pack", .{entry.name[0 .. entry.name.len - 4]});
-        pack_dir.access(io, pack_name, .{}) catch |err| switch (err) {
+        var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+        const pack_name = disk_names.beside(&name_buf, entry.name[0 .. entry.name.len - 4], ".pack") orelse continue;
+        disk_names.access(io, pack_dir, pack_name) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
-        try present.append(arena, pack_name);
+        try present.append(arena, try arena.dupe(u8, pack_name));
     }
     order.bytes([]const u8, present.items);
 

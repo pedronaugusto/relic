@@ -8,6 +8,7 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const disk_names = @import("../fs.zig").disk_names;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -32,6 +33,7 @@ pub const Limit = union(enum) {
 /// The file at `sub_path` under `dir`, at most `limit`'s bytes, owned by
 /// the caller; one longer is `error.StreamTooLong`.
 pub fn file(io: Io, dir: Io.Dir, sub_path: []const u8, gpa: Allocator, limit: Limit) aegis.own.ReadFileError![]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, sub_path, gpa, limit.bytes());
 }
 

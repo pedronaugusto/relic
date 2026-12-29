@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const cloak = @import("cloak");
+const disk_names = @import("../fs.zig").disk_names;
 
 /// Errors from reading the authorities.
 pub const Error = error{
@@ -34,11 +35,15 @@ pub fn load(gpa: Allocator, io: Io, sources: Sources, failed: *Failed) Error!clo
     var trust: cloak.Trust = .init(gpa);
     defer trust.deinit();
     if (sources.ca_info) |file| {
+        if (disk_names.tooLong(file)) return refused(error.NameTooLong, failed, .ca_info);
         trust.addFile(io, file, .{}) catch |err| return refused(err, failed, .ca_info);
     } else {
         trust.addSystem(io, .{}) catch |err| return refused(err, failed, .system);
     }
-    if (sources.ca_path) |dir| trust.addDir(io, dir, .{}) catch |err| return refused(err, failed, .ca_path);
+    if (sources.ca_path) |dir| {
+        if (disk_names.tooLong(dir)) return refused(error.NameTooLong, failed, .ca_path);
+        trust.addDir(io, dir, .{}) catch |err| return refused(err, failed, .ca_path);
+    }
     // Nothing to freeze is a file or directory that named no authority.
     return trust.freeze() catch |err| refused(err, failed, if (sources.ca_info != null) .ca_info else .ca_path);
 }

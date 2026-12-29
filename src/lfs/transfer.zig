@@ -2202,7 +2202,7 @@ fn copyLocal(
 ) Error!void {
     const gpa = server.gpa;
     const path = endpoint.localPath().?;
-    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| return localUnreadable(err);
+    var dir = core.fs.disk_names.openDir(io, .cwd(), path, .{}) catch |err| return localUnreadable(err);
     defer dir.close(io);
     var remote = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| return localUnreadable(err);
     defer remote.deinit(io);

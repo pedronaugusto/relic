@@ -140,7 +140,7 @@ fn isDirectory(io: Io, path: []const u8) Io.Cancelable!bool {
 
 /// Whether `path` is there; a cancel is returned, not taken for absent.
 fn exists(io: Io, path: []const u8) Io.Cancelable!bool {
-    Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+    disk_names.access(io, .cwd(), path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };

@@ -6,6 +6,7 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const disk_names = @import("../fs.zig").disk_names;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -31,12 +32,14 @@ pub const max_table_read: usize = std.math.maxInt(u24) + std.math.maxInt(u24) / 
 /// which git reads no more than its first object name or `ref:` line. A longer file fills
 /// the buffer and the rest is not read.
 pub fn into(io: Io, dir: Io.Dir, path: []const u8, buffer: []u8) Io.Dir.ReadFileError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return dir.readFile(io, path, buffer);
 }
 
 /// The target of the symbolic link at `path` under `dir` into `buffer`, which is the read's
 /// limit; its length.
 pub fn link(io: Io, dir: Io.Dir, path: []const u8, buffer: []u8) Io.Dir.ReadLinkError!usize {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return dir.readLink(io, path, buffer);
 }
 
@@ -57,6 +60,7 @@ pub fn opened(io: Io, open: Io.File, size: u64, gpa: Allocator, limit: Limit) Op
 
 /// The file at `path` under `dir`, whole, at most `limit`'s bytes, the caller's.
 pub fn whole(io: Io, dir: Io.Dir, path: []const u8, gpa: Allocator, limit: Limit) aegis.own.ReadFileError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, path, gpa, .fromRaw(limit.bytes()));
 }
 

@@ -38,6 +38,7 @@ pub fn link(io: Io, dir: Io.Dir, sub_path: []const u8, comptime limit: Limit, bu
 /// The file at `sub_path` under `dir`, at most `limit`'s bytes, read into
 /// `buffer`.
 pub fn file(io: Io, dir: Io.Dir, sub_path: []const u8, comptime limit: Limit, buffer: *[limit.bytes()]u8) Io.Dir.ReadFileError![]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     return dir.readFile(io, sub_path, buffer);
 }
 

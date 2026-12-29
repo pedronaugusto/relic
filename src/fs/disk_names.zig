@@ -41,6 +41,17 @@ pub fn componentTooLong(component: []const u8) bool {
     return false;
 }
 
+/// The name of the file beside others that `base` and `extension` make,
+/// written into `buf`, or `null` where it is longer than the name of a file,
+/// so that no file has it.
+pub fn beside(buf: *[Io.Dir.max_name_bytes]u8, base: []const u8, extension: []const u8) ?[]const u8 {
+    if (base.len > buf.len or extension.len > buf.len - base.len) return null;
+    @memcpy(buf[0..base.len], base);
+    @memcpy(buf[base.len..][0..extension.len], extension);
+    const name = buf[0 .. base.len + extension.len];
+    return if (componentTooLong(name)) null else name;
+}
+
 /// Whether this system is Windows and no file there has the name `path`:
 /// one too long, or with a character no name holds.
 pub fn noFile(path: []const u8) bool {
@@ -127,6 +138,16 @@ test "a component is counted in UTF-16 units" {
     try std.testing.expect(componentTooLong(over("\u{e9}", 256)));
     try std.testing.expect(!componentTooLong(over("\u{1f600}", 127)));
     try std.testing.expect(componentTooLong(over("\u{1f600}", 128)));
+}
+
+test "a name beside another is made up to the longest a file has, and none past it" {
+    var buf: [Io.Dir.max_name_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("pack-1.keep", beside(&buf, "pack-1", ".keep").?);
+    const base = over("a", max_component);
+    try expect.equal(@as(usize, max_component), beside(&buf, base[0 .. max_component - ".keep".len], ".keep").?.len);
+    try std.testing.expect(beside(&buf, base[0 .. max_component - ".keep".len + 1], ".keep") == null);
+    try std.testing.expect(beside(&buf, over("a", 40_000), ".keep") == null);
+    try std.testing.expect(beside(&buf, "a", over("b", 40_000)) == null);
 }
 
 test "a name no file on Windows has is told from one a file can have" {

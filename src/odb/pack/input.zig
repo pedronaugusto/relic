@@ -7,12 +7,14 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const disk_names = @import("../../fs.zig").disk_names;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 /// A pack index read whole: at most `max_bytes` (`Index.OpenOptions`'s),
 /// a longer one `error.StreamTooLong`, the bytes the caller's.
 pub fn indexFile(io: Io, dir: Io.Dir, sub_path: []const u8, gpa: Allocator, max_bytes: usize) aegis.own.ReadFileError![]u8 {
+    if (disk_names.tooLong(sub_path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, sub_path, gpa, aegis.units.Bytes(u64).fromRaw(max_bytes));
 }
 

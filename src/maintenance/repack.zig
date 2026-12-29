@@ -12,6 +12,8 @@ const Self = @This();
 const std = @import("std");
 const aegis = @import("aegis");
 const date = @import("../text.zig").date;
+const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const hash = @import("../hash/hash.zig");
@@ -698,9 +700,8 @@ const Run = struct {
         for (include.items) |name| {
             var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
             // A pack named too long for its bitmap's name to be a file's has none.
-            if (name.len + ".bitmap".len > name_buf.len) continue;
-            const file = std.mem.print(&name_buf, "{s}.bitmap", .{name}) catch aegis.assert.never("the name and its extension fit, as checked above");
-            run.pack_dir.get().deleteFile(run.io, file) catch |err| switch (err) {
+            const file = disk_names.beside(&name_buf, name, ".bitmap") orelse continue;
+            fs.deleteFile(run.io, run.pack_dir.get(), file) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => |e| return e,
             };
@@ -839,8 +840,8 @@ fn isListed(names: []const []const u8, name: []const u8) bool {
 
 fn hasKeepFile(io: Io, pack_dir: Io.Dir, base: []const u8) Io.Dir.AccessError!bool {
     var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
-    const name = std.mem.print(&name_buf, "{s}.keep", .{base}) catch return false;
-    pack_dir.access(io, name, .{}) catch |err| switch (err) {
+    const name = disk_names.beside(&name_buf, base, ".keep") orelse return false;
+    disk_names.access(io, pack_dir, name) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => |e| return e,
     };

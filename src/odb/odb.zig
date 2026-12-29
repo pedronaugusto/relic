@@ -6,6 +6,7 @@
 
 const ErrorNamespace = @This();
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const opening = @import("open.zig");
 const reachability = @import("bitmap/reachability.zig");
 const midx = @import("midx.zig");
@@ -2047,7 +2048,7 @@ pub const Odb = struct {
                 if ((try named.find(oid)) == null) continue;
                 if (!try odb.counts(io, source, named, counted)) continue;
                 var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
-                const name = companionName(&name_buf, named.name, ".pack") orelse continue;
+                const name = disk_names.beside(&name_buf, named.name, ".pack") orelse continue;
                 if (try touch(io, source.packDirectory().?, name)) return true;
             }
         }
@@ -2917,7 +2918,10 @@ pub const Odb = struct {
             const rev_path = try gpa.print("pack/{s}.rev", .{named.name});
             defer gpa.free(rev_path);
             try found.take(source, .{ .file = .reverse_index, .path = rev_path }, odb.checkReverseIndex(io, dir, rev_path, &named.pack));
-            const bitmap_path = try gpa.print("pack/{s}.bitmap", .{named.name});
+            // A name past the longest a file can have names none.
+            var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+            const bitmap_name = disk_names.beside(&name_buf, named.name, ".bitmap") orelse continue;
+            const bitmap_path = try gpa.print("pack/{s}", .{bitmap_name});
             defer gpa.free(bitmap_path);
             const owner: reachability.Owner = .{ .checksum = named.pack.index.pack_checksum, .count = named.pack.index.count };
             try found.take(source, .{ .file = .bitmap, .path = bitmap_path }, reachability.check(gpa, io, dir, bitmap_path, kind, owner));
@@ -3495,14 +3499,13 @@ pub const Odb = struct {
             const index = &named.pack.index;
             // A pack with an `.mtimes` beside it is a cruft pack, as git
             // reads it, and each of its objects has its own time.
-            const mtimes_name = companionName(&name_buf, named.name, ".mtimes") orelse continue;
-            const times: ?[]u32 = mtimes.read(gpa, io, lent_pack, mtimes_name, index.count) catch |err| switch (err) {
+            const times: ?[]u32 = if (disk_names.beside(&name_buf, named.name, ".mtimes")) |name| mtimes.read(gpa, io, lent_pack, name, index.count) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => |e| return e,
-            };
+            } else null;
             defer if (times) |t| gpa.free(t);
             const pack_time = if (times != null) 0 else blk: {
-                const file = companionName(&name_buf, named.name, ".pack") orelse continue;
+                const file = disk_names.beside(&name_buf, named.name, ".pack") orelse continue;
                 const stat = lent_pack.statFile(io, file, .{}) catch |err| switch (err) {
                     error.FileNotFound => continue,
                     else => |e| return e,
@@ -4717,7 +4720,7 @@ pub const Odb = struct {
             const pack_dir = source.packDirectory() orelse continue;
             for (source.packs.items, 0..) |named, position| {
                 var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
-                const file = companionName(&name_buf, named.name, ".pack") orelse continue;
+                const file = disk_names.beside(&name_buf, named.name, ".pack") orelse continue;
                 const stat = pack_dir.statFile(io, file, .{}) catch |err| switch (err) {
                     error.FileNotFound => continue,
                     else => |e| return e,
@@ -4990,8 +4993,8 @@ pub const Odb = struct {
     fn hasCompanion(io: Io, pack_dir: Io.Dir, base: []const u8, extension: []const u8) ErrorNamespace.Error!bool {
         // A name past the longest a file can have names none.
         var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
-        const name = companionName(&name_buf, base, extension) orelse return false;
-        pack_dir.access(io, name, .{}) catch |err| switch (err) {
+        const name = disk_names.beside(&name_buf, base, extension) orelse return false;
+        disk_names.access(io, pack_dir, name) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => |e| return e,
         };
@@ -5074,11 +5077,11 @@ pub const Odb = struct {
     /// a `.keep` is beside it; whether its `.pack` went.
     pub fn removePackFiles(io: Io, pack_dir: Io.Dir, base: []const u8) ErrorNamespace.Error!bool {
         if (try hasCompanion(io, pack_dir, base, ".keep")) return false;
-        var name_buf: [160]u8 = undefined;
+        var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
         var removed = false;
         for ([_][]const u8{ ".idx", ".pack", ".rev", ".keep", ".bitmap", ".promisor", ".mtimes" }) |extension| {
-            const name = std.mem.print(&name_buf, "{s}{s}", .{ base, extension }) catch return error.NameTooLong;
-            pack_dir.deleteFile(io, name) catch |err| switch (err) {
+            const name = disk_names.beside(&name_buf, base, extension) orelse continue;
+            fs.deleteFile(io, pack_dir, name) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => |e| return e,
             };
@@ -8000,15 +8003,6 @@ test "a batch of loose objects is made durable by one flush of each directory th
     seam.reset();
     try odb.syncBatch(io);
     try expect.equal(@as(u32, 0), seam.count(.sync_dir));
-}
-
-/// The file name `base` and `extension` make, written into `buf`, or `null`
-/// where it is longer than a directory entry holds, so that no file has it.
-fn companionName(buf: *[Io.Dir.max_name_bytes]u8, base: []const u8, extension: []const u8) ?[]const u8 {
-    if (base.len > buf.len or extension.len > buf.len - base.len) return null;
-    @memcpy(buf[0..base.len], base);
-    @memcpy(buf[base.len..][0..extension.len], extension);
-    return buf[0 .. base.len + extension.len];
 }
 
 /// Which fan-out directories the objects directory `dir` holds, by the byte

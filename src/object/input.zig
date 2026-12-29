@@ -7,6 +7,7 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const disk_names = @import("../fs.zig").disk_names;
 
 /// How much of a file a read takes: each read names the kind of file it is.
 pub const Limit = enum {
@@ -31,6 +32,7 @@ pub const FileError = aegis.own.ReadFileError;
 /// The file at `path` under `dir`, at most `limit`'s bytes, owned by the
 /// caller.
 pub fn file(io: std.Io, dir: std.Io.Dir, path: []const u8, gpa: std.mem.Allocator, limit: Limit) FileError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, path, gpa, limit.bytes());
 }
 

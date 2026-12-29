@@ -339,6 +339,25 @@ test "a repack removes no pack for the sake of one a fetch or a push under way h
     try expectBlobs(&repo, contents[0..2]);
 }
 
+test "a pack goes with each file beside it that has room for its name" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // With `.pack` 250 bytes are 255, the longest name of a file, and with
+    // `.bitmap` two more.
+    const long: [250]u8 = @splat('p');
+    for ([_]usize{ 200, 250 }) |len| {
+        for ([_][]const u8{ ".idx", ".pack", ".rev" }) |extension| {
+            const name = try gpa.print("{s}{s}", .{ long[0..len], extension });
+            defer gpa.free(name);
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        }
+        try testing.expect(try Odb.removePackFiles(io, tmp.dir, long[0..len]));
+        try testing.expect(!try Odb.removePackFiles(io, tmp.dir, long[0..len]));
+        var left = tmp.dir.iterate();
+        try testing.expect(try left.next(io) == null);
+    }
+}
+
 test "a pack whose .keep may not be read is kept, and stops nothing, as git only looks for the file" {
     // Windows has no mode that keeps a file's own user from reading it.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;

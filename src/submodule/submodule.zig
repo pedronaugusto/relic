@@ -647,7 +647,7 @@ pub fn openRepository(gpa: Allocator, io: Io, repo: *Repository, module: PathNam
         error.NoSubmoduleGitDir, error.GitDirInsideGitDir => return null,
         else => |e| return e,
     };
-    var dir = where.base.get().openDir(io, where.path, .{}) catch |err| switch (err) {
+    var dir = disk_names.openDir(io, where.base.get(), where.path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => |e| return e,
     };
@@ -1288,7 +1288,7 @@ pub fn deinit(gpa: Allocator, io: Io, repo: *Repository, options: DeinitOptions)
             const where = try moduleDir(arena, io, repo, module.name, entry.path, options.refusal);
             try disk_names.deleteTree(io, wt, entry.path);
             outcome.cleared += 1;
-            var module_dir = where.base.get().openDir(io, where.path, .{}) catch |err| switch (err) {
+            var module_dir = disk_names.openDir(io, where.base.get(), where.path, .{}) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => null,
             };
@@ -1381,7 +1381,7 @@ fn encodedGitDirOk(arena: Allocator, io: Io, repo: *Repository, dir: ModuleDir, 
     const at = std.mem.findLast(u8, dir.path, marker) orelse return false;
     const last = dir.path[at + marker.len ..];
     if (std.mem.findScalar(u8, last, '/') != null) return false;
-    const is_git_dir = if (dir.base.get().openDir(io, dir.path, .{})) |d_const| blk: {
+    const is_git_dir = if (disk_names.openDir(io, dir.base.get(), dir.path, .{})) |d_const| blk: {
         var d = d_const;
         defer d.close(io);
         break :blk try discover.directory.isGitDirectory(io, d);
@@ -1403,7 +1403,7 @@ fn encodedGitDirOk(arena: Allocator, io: Io, repo: *Repository, dir: ModuleDir, 
     if (repo.settings().ignore_case) {
         // `check_casefolding_conflict`.
         const parent = std.Io.Dir.path.dirnamePosix(dir.path) orelse return true;
-        var modules = dir.base.get().openDir(io, parent, .{ .iterate = true }) catch |err| switch (err) {
+        var modules = disk_names.openDir(io, dir.base.get(), parent, .{ .iterate = true }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return true,
         };
@@ -1579,7 +1579,7 @@ fn absorbIn(
             // with the submodule this one lives in.
             const module = entry.module orelse return refuse(options.refusal, display, "", error.NoSubmoduleMapping);
             const where = try moduleDir(arena, io, repo, module.name, display, options.refusal);
-            var module_dir = where.base.get().openDir(io, where.path, .{}) catch |err| switch (err) {
+            var module_dir = disk_names.openDir(io, where.base.get(), where.path, .{}) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => continue,
             };
@@ -1624,7 +1624,7 @@ fn relocate(
 ) Error!void {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     const dot_git = try arena.print("{s}/.git", .{path});
-    if (wt.openDir(io, try arena.print("{s}/worktrees", .{dot_git}), .{ .iterate = true })) |dir_const| {
+    if (disk_names.openDir(io, wt, try arena.print("{s}/worktrees", .{dot_git}), .{ .iterate = true })) |dir_const| {
         var dir = dir_const;
         defer dir.close(io);
         var it = dir.iterate();
@@ -1638,7 +1638,7 @@ fn relocate(
 
     var work = try disk_names.openDir(io, wt, path, .{});
     defer work.close(io);
-    var module_dir = try where.base.get().openDir(io, target, .{});
+    var module_dir = try disk_names.openDir(io, where.base.get(), target, .{});
     defer module_dir.close(io);
     try connect(arena, io, repo, work, try fs.realPathAlloc(arena, io, work, "."), module_dir, try fs.realPathAlloc(arena, io, module_dir, "."));
 }
@@ -2506,7 +2506,7 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
     const target = where.path;
     var populated: Populated = .reconnected;
     var module_dir: Io.Dir = blk: {
-        if (where.base.get().openDir(io, target, .{})) |dir| {
+        if (disk_names.openDir(io, where.base.get(), target, .{})) |dir| {
             const is_git = discover.directory.isGitDirectory(io, dir) catch |err| {
                 dir.close(io);
                 return err;
@@ -2531,7 +2531,7 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
         const was_empty = try emptyOrAbsent(io, where.base.get(), target);
         try fs.makeDirs(io, where.base.get(), target, repo.sharedPermissions());
         errdefer if (was_empty) fs.removeLeftoverTree(io, where.base.get(), target);
-        const dir = try where.base.get().openDir(io, target, .{ .iterate = true });
+        const dir = try disk_names.openDir(io, where.base.get(), target, .{ .iterate = true });
         errdefer dir.close(io);
         transport.clone(gpa, io, .{ .url = url, .git_dir = .of(dir), .within = .{ .name = item.module.name, .superproject = repo }, .beside = beside, .hooks = options.hooks }) catch |err| switch (err) {
             error.TransportFailed => return refuse(options.refusal, display, url, error.TransportFailed),
@@ -2543,6 +2543,7 @@ fn populate(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, item: *
     };
     defer module_dir.close(io);
 
+    if (disk_names.tooLong(item.path)) return error.NameTooLong;
     try wt.createDirPath(io, item.path);
     var work = try disk_names.openDir(io, wt, item.path, .{});
     defer work.close(io);
@@ -2967,7 +2968,7 @@ pub const Mover = struct {
     fn populate(m: *Mover, arena: Allocator, io: Io, target: Target) MoveError!void {
         const request = target.request;
         const wt = m.repo.workDirectory().?;
-        var module_dir = target.where.base.get().openDir(io, target.where.path, .{}) catch |err| switch (err) {
+        var module_dir = disk_names.openDir(io, target.where.base.get(), target.where.path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return refuse(m.options.refusal, target.display, target.where.path, error.NotCloned),
             else => |e| return e,
         };
@@ -3091,7 +3092,7 @@ pub const Mover = struct {
             error.DirNotEmpty, error.FileNotFound => {},
             else => |e| return e,
         };
-        var module_dir = try target.where.base.get().openDir(io, target.where.path, .{});
+        var module_dir = try disk_names.openDir(io, target.where.base.get(), target.where.path, .{});
         defer module_dir.close(io);
         try setCoreWorktree(io, m.repo, module_dir, null);
     }

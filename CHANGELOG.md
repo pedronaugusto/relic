@@ -36,6 +36,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - On Windows a path of more than 4,096 bytes, or with a component of more than 255 UTF-16 units, is an unsafe one to write in the working tree, a ref's or a submodule's name of more than 4,096 bytes is an invalid one, and a link's target of more than 3,800 bytes is written as a file that holds it.
 - On Windows a path of more than 4,096 bytes that a setting or a file of the repository names (`include.path`, `commondir`, a `.git` file, a worktree's `gitdir`, `core.hooksPath`) is refused as one too long. A `gpg.ssh.revocationFile` with such a name fails the check of a signature.
+  - So are `submodule.<name>.gitdir`, a bundle's path, a Git LFS `file://` endpoint's, `http.sslCAInfo` and `http.sslCAPath`; a `core.excludesFile` with such a name is passed over and listed in `worktree.ignore.Stack.skipped`.
+- A multi-pack index that names a pack no file can be called is refused as damaged, and a pack with a base name of more than 151 bytes is removed whole.
 - On Windows `transport.http_backend` and relic's Git LFS server answer a request for a repository whose path is longer than 4,096 bytes as one for a repository that is not there.
 - A `.gitattributes` that is gone from the working tree, or cannot be opened, is read from the index, as git reads it by default, and so is a `.gitignore` that `skip-worktree` leaves out. An add, a stash or a checkout of paths stored or wrote other bytes than git, and status, a clean and `worktree.list` named other files.
 - A merge stopped before it is in the index puts back the files it had changed, as git's does; they were left as the merge wrote them.

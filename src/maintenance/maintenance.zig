@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const hash = @import("../hash/hash.zig");
 const date = @import("../text.zig").date;
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const object = @import("../object/object.zig");
 const odb = @import("../odb/odb.zig");
 const graph_mod = @import("../odb/commit_graph.zig");
@@ -506,7 +507,7 @@ fn readPackInputs(gpa: Allocator, io: Io, dir: Io.Dir, kind: hash.Kind, only: ?[
         const base = entry.name[0 .. entry.name.len - 4];
         // An index whose pack is not there, which a removal cut short
         // leaves, names nothing that can be read: git's too leaves it out.
-        const stat = (try statPack(arena, io, dir, base)) orelse continue;
+        const stat = (try statPack(io, dir, base)) orelse continue;
         // One a fetch or a push under way holds may be taken away: assigned
         // to it, an object would leave no reason to keep the pack that has
         // the other copy.
@@ -524,10 +525,11 @@ fn readPackInputs(gpa: Allocator, io: Io, dir: Io.Dir, kind: hash.Kind, only: ?[
 /// The `.pack` file of the pack `base` in `dir`, or `null` where it is not
 /// there, which a name too long to be one is not: an index's longest name
 /// has no room for a pack's.
-fn statPack(arena: Allocator, io: Io, dir: Io.Dir, base: []const u8) (Allocator.Error || fs.StatError)!?fs.Followed {
-    const path = try arena.print("{s}.pack", .{base});
-    return fs.statFollowing(io, dir, path) catch |err| switch (err) {
-        error.FileNotFound, error.NameTooLong => null,
+fn statPack(io: Io, dir: Io.Dir, base: []const u8) fs.StatError!?fs.Followed {
+    var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+    const name = disk_names.beside(&name_buf, base, ".pack") orelse return null;
+    return fs.statFollowing(io, dir, name) catch |err| switch (err) {
+        error.FileNotFound => null,
         else => |e| return e,
     };
 }
@@ -645,9 +647,6 @@ pub fn expireMidx(gpa: Allocator, io: Io, db: *odb.Odb, sync: ?fs.Sync) Self.Mid
     defer gpa.free(counts);
     @memset(counts, 0);
     for (0..index.count) |i| counts[(try index.locate(@intCast(i))).pack] += 1;
-    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_instance.deinit();
-    const arena = arena_instance.allocator();
     var removed: u32 = 0;
     for (counts, 0..) |count, i| {
         if (count != 0) continue;
@@ -656,8 +655,7 @@ pub fn expireMidx(gpa: Allocator, io: Io, db: *odb.Odb, sync: ?fs.Sync) Self.Mid
         // it loaded: the index's word for a name is not enough to remove
         // files by.
         if (!ownsPack(db, name)) continue;
-        const cruft = try arena.print("{s}.mtimes", .{name});
-        if (try existsFile(io, dir, cruft)) continue;
+        if (try isBeside(io, dir, name, ".mtimes")) continue;
         if (try odb.Odb.removePackFiles(io, dir, name)) removed += 1;
     }
     if (removed > 0) _ = try writeMidx(gpa, io, db, .{ .sync = sync });
@@ -674,8 +672,11 @@ fn ownsPack(db: *const odb.Odb, name: []const u8) bool {
     return false;
 }
 
-fn existsFile(io: Io, dir: Io.Dir, path: []const u8) Io.Dir.AccessError!bool {
-    dir.access(io, path, .{}) catch |err| switch (err) {
+/// Whether `<base><extension>` is in the pack directory `dir`.
+fn isBeside(io: Io, dir: Io.Dir, base: []const u8, extension: []const u8) Io.Dir.AccessError!bool {
+    var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+    const name = disk_names.beside(&name_buf, base, extension) orelse return false;
+    disk_names.access(io, dir, name) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
@@ -1082,10 +1083,8 @@ pub fn repackMidx(gpa: Allocator, io: Io, db: *odb.Odb, options: MidxRepackOptio
     @memset(mtimes, 0);
     for (0..index.pack_count) |i| {
         const base = index.packName(@intCast(i)) orelse return error.CorruptMultiPackIndex;
-        const keep = try arena.print("{s}.keep", .{base});
-        const cruft = try arena.print("{s}.mtimes", .{base});
-        if ((!options.pack_kept_objects and try existsFile(io, dir, keep)) or try existsFile(io, dir, cruft)) continue;
-        const stat = (try statPack(arena, io, dir, base)) orelse continue;
+        if ((!options.pack_kept_objects and try isBeside(io, dir, base, ".keep")) or try isBeside(io, dir, base, ".mtimes")) continue;
+        const stat = (try statPack(io, dir, base)) orelse continue;
         for (inputs.packs) |p| if (std.mem.eql(u8, p.name[0 .. p.name.len - 4], base) and p.entries.len != 0) {
             eligible[i] = true;
             mtimes[i] = p.mtime;
@@ -1283,11 +1282,10 @@ test "an earlier MIDX is asked where each object is as often however many packs 
 
 test "an index whose name leaves no room for its pack's is one whose pack is not there" {
     const io = std.testing.io;
-    const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
     // `<base>.idx` is 255 bytes, the longest name there is, and `<base>.pack` one more.
-    try std.testing.expect(try statPack(arena.allocator(), io, tmp.dir, &@as([251]u8, @splat('p'))) == null);
+    const base: [251]u8 = @splat('p');
+    try std.testing.expect(try statPack(io, tmp.dir, &base) == null);
+    try std.testing.expect(!try isBeside(io, tmp.dir, &base, ".keep"));
 }

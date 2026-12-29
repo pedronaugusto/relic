@@ -403,7 +403,7 @@ pub const DeleteError = Allocator.Error || Io.Dir.DeleteFileError;
 pub fn delete(gpa: Allocator, io: Io, git_dir: Io.Dir, ref: []const u8) DeleteError!void {
     const path = try pathFor(gpa, ref);
     defer gpa.free(path);
-    git_dir.deleteFile(io, path) catch |err| switch (err) {
+    fs.deleteFile(io, git_dir, path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => {},
         else => |e| return e,
     };
@@ -485,6 +485,14 @@ test "an appended entry reads back" {
     try std.testing.expect(log.at(1).?.eql(one));
     try std.testing.expect(log.at(2).?.eql(zero));
     try std.testing.expect(log.at(3) == null);
+}
+
+test "a log that is not there is deleted, whatever the ref is called" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "refs/heads/gone", "refs/heads/a|b", "refs/heads/\"quoted\"" }) |ref| {
+        try delete(std.testing.allocator, std.testing.io, tmp.dir, ref);
+    }
 }
 
 test "a malformed line leaves the other entries readable, as git skips it" {

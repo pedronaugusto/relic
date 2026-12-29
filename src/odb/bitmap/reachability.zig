@@ -8,6 +8,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const hash = @import("../../hash/hash.zig");
 const fs = @import("../../fs/fs.zig");
+const disk_names = @import("../../fs.zig").disk_names;
 const pack = @import("../pack.zig");
 const midx = @import("../midx.zig");
 const bitmap = @import("../bitmap.zig");
@@ -76,7 +77,7 @@ pub const Store = struct {
                 errdefer store.deinit();
                 var packs = index.packNames();
                 while (packs.next()) |base| {
-                    if (!try standing(gpa, io, dir, base)) return error.CorruptMultiPackIndex;
+                    if (!try standing(io, dir, base)) return error.CorruptMultiPackIndex;
                 }
                 return store;
             }
@@ -93,7 +94,7 @@ pub const Store = struct {
                 else => return err,
             };
             defer index.deinit();
-            if (!try standing(gpa, io, dir, base)) return error.CorruptReachabilityBitmap;
+            if (!try standing(io, dir, base)) return error.CorruptReachabilityBitmap;
             if (try ofPack(gpa, io, dir, base, index)) |store| return store;
         }
         return null;
@@ -106,10 +107,10 @@ pub const Store = struct {
         return name[0 .. name.len - ".bitmap".len];
     }
 
-    fn standing(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8) Self.Error!bool {
-        const path = try gpa.print("{s}.pack", .{base});
-        defer gpa.free(path);
-        dir.access(io, path, .{}) catch |err| switch (err) {
+    fn standing(io: Io, dir: Io.Dir, base: []const u8) Self.Error!bool {
+        var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+        const name = disk_names.beside(&name_buf, base, ".pack") orelse return false;
+        disk_names.access(io, dir, name) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -139,8 +140,8 @@ pub const Store = struct {
     /// The bitmap beside the pack `base` in the pack directory `dir`, whose
     /// index is `index`, or `null` when there is none.
     pub fn ofPack(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, index: pack.Index) Self.Error!?Store {
-        const path = try gpa.print("{s}.bitmap", .{base});
-        defer gpa.free(path);
+        var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+        const path = disk_names.beside(&name_buf, base, ".bitmap") orelse return null;
         const bytes = (try fs.readFileAlloc(gpa, io, dir, path, std.math.maxInt(usize))) orelse return null;
         var parsed = try bitmap.Index.parse(gpa, index.kind, bytes, index.pack_checksum, index.count);
         errdefer parsed.deinit();

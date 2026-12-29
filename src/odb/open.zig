@@ -75,7 +75,7 @@ pub fn openDirectory(io: Io, dir: Io.Dir, path: []const u8) Io.Dir.OpenError!?fs
 }
 
 pub fn exists(io: Io, dir: Io.Dir, path: []const u8) Io.Dir.AccessError!bool {
-    dir.access(io, path, .{}) catch |err| switch (err) {
+    disk_names.access(io, dir, path) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };

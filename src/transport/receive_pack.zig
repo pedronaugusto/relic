@@ -80,6 +80,7 @@ const alternate_refs = @import("alternate_refs.zig");
 const connected = @import("connected.zig");
 const promisors = @import("../wire.zig").promisors;
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const head_mod = @import("../repo/head.zig");
 
 const Oid = hash.Oid;
@@ -1786,7 +1787,7 @@ pub const Server = struct {
     fn openedAt(s: *Server, arena: Allocator, wt: CheckedOut, opened: *?repo_mod.Repository) Self.Error!?*repo_mod.Repository {
         const own = &s.remote.repo;
         if (own.workDirectory() != null and std.mem.eql(u8, wt.git_dir, try realPath(arena, s.io, own.gitDirectory()))) return own;
-        var dir = Io.Dir.cwd().openDir(s.io, wt.path, .{}) catch |err| switch (err) {
+        var dir = disk_names.openDir(s.io, .cwd(), wt.path, .{}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return null,
         };

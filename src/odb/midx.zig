@@ -17,6 +17,7 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const Rows = @import("../codec.zig").Rows;
 
 const Oid = hash.Oid;
@@ -246,6 +247,10 @@ pub const Index = struct {
             const name = PackNames.withoutExtension(stored);
             if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.CorruptMultiPackIndex;
             if (std.mem.findAny(u8, name, "/\\:") != null) return error.CorruptMultiPackIndex;
+            // A pack no file can hold is not one an index was written over.
+            var name_buf: [Io.Dir.max_name_bytes]u8 = undefined;
+            const file = disk_names.beside(&name_buf, name, ".pack") orelse return error.CorruptMultiPackIndex;
+            if (disk_names.noFile(file)) return error.CorruptMultiPackIndex;
             if (version == 1) if (previous) |before| {
                 if (std.mem.order(u8, before, stored) != .lt) return error.CorruptMultiPackIndex;
             };
@@ -359,6 +364,26 @@ test "packs are in order by their file names, one the beginning of another's amo
     try std.testing.expectEqualStrings("big-2", names.next().?);
     try std.testing.expectEqualStrings("big", names.next().?);
     try expect.equal(@as(?[]const u8, null), names.next());
+}
+
+test "a pack's name that no file can have is refused, and the longest that one can have is read" {
+    const gpa = std.testing.allocator;
+    const entries = [_]WriteEntry{.{ .oid = try Oid.fromRaw(.sha1, &@as([20]u8, @splat(0x11))), .offset = 12 }};
+    const base: [40_000]u8 = @splat('p');
+    for ([_]usize{ 250, 251, 252, base.len }) |len| {
+        const name = try gpa.print("{s}.idx", .{base[0..len]});
+        defer gpa.free(name);
+        const packs = [_]WritePack{.{ .name = name, .mtime = 0, .entries = &entries }};
+        const parsed = Index.parse(gpa, .sha1, try encode(gpa, .sha1, &packs, .{}));
+        // With `.pack` 250 bytes are 255, the longest name of a file.
+        if (len > 250) {
+            try expect.failure(error.CorruptMultiPackIndex, parsed);
+            continue;
+        }
+        var index = try parsed;
+        defer index.deinit();
+        try std.testing.expectEqualStrings(base[0..len], index.packName(0).?);
+    }
 }
 
 test "a position past a multi-pack index's tables is refused, not read past" {

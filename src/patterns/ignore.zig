@@ -53,7 +53,9 @@ pub fn init(gpa: Allocator, options: Options) Stack {
 /// through a link, as git reads them.
 pub fn loadGlobal(stack: *Stack, io: Io, common_dir: Io.Dir, excludes_file: ?[]const u8, excludes_dir: ?Io.Dir) sweep.ignore.FileError!void {
     if (excludes_file) |path| if (excludes_dir) |dir| {
-        if (try isFile(io, dir, path)) try stack.addFile(io, dir, path, .{ .group = .file, .source = path }, .follow);
+        if (disk_names.tooLong(path))
+            try skip(stack, path, error.NameTooLong)
+        else if (try isFile(io, dir, path)) try stack.addFile(io, dir, path, .{ .group = .file, .source = path }, .follow);
     };
     if (try isFile(io, common_dir, "info/exclude")) try stack.addFile(io, common_dir, "info/exclude", .{ .group = .file, .source = "info/exclude" }, .follow);
 }
@@ -120,13 +122,16 @@ fn addBehind(stack: *Stack, io: Io, dir: ?Io.Dir, base: []const u8, behind: ?Beh
     if (bytes.len > attributes.Attrs.max_file_size) return true;
     stack.addText(bytes, .{ .group = .directory, .base = base, .source = path }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.PatternTooLong => {
-            const source = try stack.gpa.dupe(u8, path);
-            errdefer stack.gpa.free(source);
-            try stack.skips.append(stack.gpa, .{ .source = source, .reason = error.PatternTooLong });
-        },
+        error.PatternTooLong => try skip(stack, path, error.PatternTooLong),
     };
     return true;
+}
+
+/// List `path` among the files the rules go on without (`Stack.skipped`).
+fn skip(stack: *Stack, path: []const u8, reason: sweep.ignore.FileError) Allocator.Error!void {
+    const source = try stack.gpa.dupe(u8, path);
+    errdefer stack.gpa.free(source);
+    try stack.skips.append(stack.gpa, .{ .source = source, .reason = reason });
 }
 
 /// Paths asked one at a time outside a walk, which reads the `.gitignore` of
@@ -191,6 +196,19 @@ pub const Checker = struct {
         return c.stack.matchPath(path, kind);
     }
 };
+
+test "an excludes file named longer than a path is is passed over and listed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rules = init(std.testing.allocator, .{});
+    defer rules.deinit();
+    const name: [40_000]u8 = @splat('a');
+    try loadGlobal(&rules, io, tmp.dir, &name, tmp.dir);
+    try expect.equal(@as(usize, 1), rules.skipped().len);
+    try std.testing.expectEqualStrings(&name, rules.skipped()[0].source);
+    try expect.equal(@as(sweep.ignore.FileError, error.NameTooLong), rules.skipped()[0].reason);
+}
 
 test "the global levels rank below every directory's, info/exclude above core.excludesFile" {
     const gpa = std.testing.allocator;

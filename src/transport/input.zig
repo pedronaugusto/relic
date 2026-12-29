@@ -7,6 +7,7 @@
 //! transport makes a reader over a file or a pipe, or reads a file whole.
 const std = @import("std");
 const aegis = @import("aegis");
+const disk_names = @import("../fs.zig").disk_names;
 const Io = std.Io;
 
 /// How much of a file a whole read takes: each read names the kind of
@@ -30,6 +31,7 @@ pub const Limit = enum {
 /// The file at `path` under `dir`, at most `limit`'s bytes, owned by the
 /// caller.
 pub fn file(io: Io, dir: Io.Dir, path: []const u8, gpa: std.mem.Allocator, limit: Limit) aegis.own.ReadFileError![]u8 {
+    if (disk_names.tooLong(path)) return error.NameTooLong;
     return aegis.own.readFile(io, dir, path, gpa, limit.bytes());
 }
 

@@ -47,6 +47,7 @@ const filter_spec = @import("../wire.zig").filter_spec;
 const message = @import("../object/message.zig");
 const pretty = @import("../pretty/pretty.zig");
 const fs = @import("../fs/fs.zig");
+const disk_names = @import("../fs.zig").disk_names;
 const ignore = @import("../patterns.zig").ignore;
 const progress_mod = @import("../report.zig").progress;
 const rev_index = @import("../odb/rev_index.zig");
@@ -273,7 +274,7 @@ pub const File = struct {
         const f = try gpa.create(File);
         errdefer gpa.destroy(f);
         f.gpa = gpa;
-        f.file = .init(try dir.openFile(io, path, .{}));
+        f.file = .init(try disk_names.openFile(io, dir, path, .{}));
         errdefer f.file.deinit(io);
         f.reader = input.stored(f.file.borrow().*, io, &f.buffer);
         f.header = Header.read(gpa, &f.reader.interface) catch |err| {
