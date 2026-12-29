@@ -581,6 +581,28 @@ test "delete-merged deletes the branches git 2.56's does, with what it says, and
     });
 }
 
+test "delete-merged goes by what another process has configured since the repository was opened" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, mergedScript);
+    defer pair.deinit();
+    for ([_][]const []const u8{
+        &.{ "branch", "-q", "--track", "goes", "origin/next" },
+        &.{ "branch", "-q", "--track", "stays", "origin/next" },
+        &.{ "checkout", "-q", "--detach" },
+    }) |args| try pair.ours.exec(io, args);
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    try pair.ours.exec(io, &.{ "config", "branch.stays.deleteMerged", "false" });
+    var outcome = try branch.deleteMerged(gpa, io, &repo, .{ .upstreams = &.{"origin/next"} }, .{ .hooks = null });
+    defer outcome.deinit();
+    try expect.equal(@as(usize, 1), outcome.deleted.len);
+    try std.testing.expectEqualStrings("goes", outcome.deleted[0].name);
+    try expect.equal(@as(usize, 1), outcome.kept.len);
+    try std.testing.expectEqualStrings("stays", outcome.kept[0]);
+}
+
 test "delete-merged refuses a pattern that names no branch, as git 2.56's does" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

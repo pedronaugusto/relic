@@ -519,11 +519,14 @@ pub const MergedOutcome = struct {
 /// branch looks merged right after a pull), another branch that stays
 /// tracks it, or `branch.<name>.deleteMerged` is false. A branch kept as
 /// another's upstream has its own upstream configuration cleared when
-/// that upstream goes, as git's does.
+/// that upstream goes, as git's does. What the configuration's files say as
+/// the call begins is what counts, read again where another process changed
+/// one, and an upstream another process gives a kept branch after that stays.
 pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInputs, options: MergedOptions) Self.Error!MergedOutcome {
     var outcome: MergedOutcome = .{ .arena = .init(gpa), .deleted = &.{}, .kept = &.{} };
     errdefer outcome.arena.deinit();
     const a = outcome.arena.allocator();
+    _ = try repo.refreshConfig(io, .{});
     const config = repo.configuration();
 
     const forked = try a.alloc([]const u8, inputs.upstreams.len);
@@ -586,8 +589,13 @@ pub fn deleteMerged(gpa: Allocator, io: Io, repo: *Repository, inputs: MergedInp
     for (protected.items) |name| {
         const base = localUpstream(try listing.upstreamOf(name)) orelse continue;
         if (!deletable.contains(base)) continue;
-        try edits.append(a, .{ .unset = .{ .name = try a.print("branch.{s}.merge", .{name}) } });
-        try edits.append(a, .{ .unset = .{ .name = try a.print("branch.{s}.remote", .{name}) } });
+        const settings: remote_mod.Branch = try .get(a, config, name);
+        for (settings.merge) |merge| {
+            try edits.append(a, .{ .unset = .{ .name = try a.print("branch.{s}.merge", .{name}), .value = merge } });
+        }
+        if (settings.remote) |remote| {
+            try edits.append(a, .{ .unset = .{ .name = try a.print("branch.{s}.remote", .{name}), .value = remote } });
+        }
     }
     const doomed = try a.alloc([]const u8, deletable.count());
     for (deletable.keys(), doomed) |name, *ref| ref.* = try a.print("refs/heads/{s}", .{name});
