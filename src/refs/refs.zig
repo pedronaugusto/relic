@@ -2511,8 +2511,10 @@ pub const Transaction = struct {
             while (true) {
                 if (chain.items.len > max_symbolic_depth + 1) return error.SymbolicRefLoop;
                 const at = chain.items[chain.items.len - 1];
-                // A target read from a file, checked before it is followed.
-                const at_ref = names.checked(at, .ref) catch return error.InvalidRefName;
+                // The edit's own name was checked for its use as it was
+                // added: a deletion's need only be safe. A target read from
+                // a file is checked before it is followed.
+                const at_ref = if (chain.items.len == 1) e.ref else names.checked(at, .ref) catch return error.InvalidRefName;
                 const found = (try tx.store.readOwnValue(tx.gpa, io, at_ref)) orelse break;
                 switch (found) {
                     .direct => break,

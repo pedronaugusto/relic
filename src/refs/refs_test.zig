@@ -212,6 +212,33 @@ test "a ref with a bad name is deleted by that name, as git deletes it, and an u
     try std.testing.expectEqualStrings("", captured.stderr);
 }
 
+test "a transaction deletes a ref with a bad name through Transaction.delete, as git's update-ref -d does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try twoCommits(gpa, io, .files);
+    defer r.deinit();
+    const tip = try oidOf(gpa, io, &r, "main");
+    var hex: [hash.max_hex_len]u8 = undefined;
+    const line = try std.mem.concat(gpa, u8, &.{ tip.hex(&hex), "\n" });
+    defer gpa.free(line);
+    const bad = [_][]const u8{ "refs/heads/a..b", "refs/heads/p..q" };
+    for (bad) |name| {
+        const path = try std.mem.concat(gpa, u8, &.{ ".git/", name });
+        defer gpa.free(path);
+        try r.writeFile(io, path, line);
+    }
+    try r.exec(io, &.{ "update-ref", "-d", bad[0] });
+    var repo = try Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    var tx = repo.refStore().begin(gpa, null);
+    defer tx.deinit(io);
+    try tx.delete(bad[1], .{ .matches = tip });
+    try tx.commit(io, null);
+    for ([_][]const u8{ ".git/refs/heads/a..b", ".git/refs/heads/p..q" }) |path| {
+        try expect.failure(error.FileNotFound, r.dir.access(io, path, .{}));
+    }
+}
+
 test "another worktree's HEAD and logs are read as git reads them, and a transaction does not write them" {
     try testgit.eachRefFormat(struct {
         fn inFormat(format: testgit.RefFormat) !void {

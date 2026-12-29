@@ -138,6 +138,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The answer to a Git LFS retry's batch is taken by the object it names, as the first batch's is: one about another object fails the transfer, and an upload is not called done by it.
 - relic's credential cache daemon (`transport.credential_cache_daemon`) forgets and wipes what it holds as it ends, however it ends, one run by its `InProcess` too.
 - With `core.preferSymlinkRefs`, a ref written as a symbolic link is there whenever its update is canceled: the old one, or the new one with the cancel kept for the task.
+- `refs.Transaction.delete` deletes a ref with a bad name, such as `refs/heads/a..b`, as `git update-ref -d` does, and as `refs.Store.deleteRefs` does.
 
 ## [0.32.1] - 2026-12-27
 
