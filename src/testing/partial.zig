@@ -127,7 +127,7 @@ fn read(repo: *Repository, path: []const u8, which: partial.Which) !partial.Part
 }
 
 fn expectSame(pair: *Pair) !void {
-    for ([_][]const []const u8{ &.{ "ls-files", "-s" }, &.{ "status", "--porcelain=v2" }, &.{"diff"} }) |args| {
+    for ([_][]const []const u8{ &.{ "ls-files", "-s", "-t" }, &.{ "status", "--porcelain=v2" }, &.{"diff"} }) |args| {
         const theirs = try pair.git.run(io, args);
         defer gpa.free(theirs);
         const ours = try pair.ours.run(io, args);
@@ -724,4 +724,50 @@ test "lines are not discarded where the others would get another line ending or 
         defer gpa.free(held);
         try std.testing.expectEqualSlices(u8, case.as_stored, held);
     }
+}
+
+test "a file that is there outside a sparse checkout is staged and discarded in part" {
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, script);
+    defer pair.deinit();
+    for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |git| {
+        try git.exec(io, &.{ "sparse-checkout", "set", "--no-cone", "/*", "!/d/" });
+        try expect.failure(error.FileNotFound, git.dir.access(io, "d/g", .{}));
+        try git.writeFile(io, "d/g", after);
+    }
+    gpa.free(try pair.git.runInput(io, &.{ "add", "-p", "--sparse", "--", "d/g" }, "y\nn\n"));
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    {
+        var p = try read(&repo, "d/g", .unstaged);
+        defer p.deinit();
+        try expect.equal(2, p.diff.hunks.len);
+        var chosen: Chosen = try .none(gpa, p.diff.lines);
+        defer chosen.deinit(gpa);
+        chosen.addHunk(p.diff.hunks[0]);
+        try partial.stage(&p, io, &repo, .{ .part = .{ .lines = &chosen } }, .{ .grants = .none });
+        try expectSame(&pair);
+    }
+    var rest = try read(&repo, "d/g", .unstaged);
+    defer rest.deinit();
+    var all: Chosen = try .all(gpa, rest.diff.lines);
+    defer all.deinit(gpa);
+    try partial.discard(&rest, io, &repo, .{ .part = .{ .lines = &all } }, .{ .grants = .none });
+    const held = try pair.ours.readFile(io, "d/g");
+    defer gpa.free(held);
+    try std.testing.expectEqualStrings(lines(&.{3}, "\n"), held);
+}
+
+test "a file that is meant to be there outside a sparse checkout has no unstaged change" {
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try script(io, &git);
+    try git.exec(io, &.{ "sparse-checkout", "set", "--no-cone", "/*", "!/d/" });
+    try git.setConfig(io, "sparse.expectFilesOutsideOfPatterns", "true");
+    try git.writeFile(io, "d/g", after);
+    var repo: Repository = try .open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var p = try read(&repo, "d/g", .unstaged);
+    defer p.deinit();
+    try std.testing.expect(p.isEmpty());
 }

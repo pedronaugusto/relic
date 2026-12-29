@@ -20,6 +20,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const index_mod = @import("../index/index.zig");
 const sparse_index = @import("../index/sparse_index.zig");
+const sparse_checkout = @import("sparse_checkout.zig");
 const fs = @import("../fs/fs.zig");
 const safe_path = @import("../names.zig").path;
 const checkout = @import("../checkout/checkout.zig");
@@ -40,7 +41,7 @@ const Index = index_mod.Index;
 
 /// Errors from reading a file's changes and from taking some of them.
 pub const Error = checkout.Error || Repository.Error || Repository.LoadWorktreeError || Repository.LockIndexError ||
-    Repository.WriteIndexError || hunks.Error || sparse_index.Error || error{
+    Repository.WriteIndexError || hunks.Error || sparse_index.Error || sparse_checkout.UnmarkPresentError || error{
     /// The repository has no working tree.
     BareRepository,
     /// Neither side has a file at the path.
@@ -190,8 +191,10 @@ pub const Partial = struct {
 /// which of its changes.
 pub const Inputs = struct { path: []const u8, which: Which };
 
-/// Read what changed in the file `inputs.path`. A file outside a sparse
-/// checkout, or marked assume-unchanged, has no unstaged change, as in git.
+/// Read what changed in the file `inputs.path`. One marked assume-unchanged
+/// has no unstaged change, as in git, and neither has one a sparse checkout
+/// leaves out; but one that is there all the same is read as any other,
+/// unless `sparse.expectFilesOutsideOfPatterns` is set.
 pub fn read(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options: Options) Self.Error!Partial {
     const path = inputs.path;
     const which = inputs.which;
@@ -201,7 +204,7 @@ pub fn read(gpa: Allocator, io: Io, repo: *Repository, inputs: Inputs, options: 
     const arena = arena_state.allocator();
     var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
     defer state.deinit(io);
-    var index = try repo.openIndex(io);
+    var index = try openIndex(io, repo);
     defer index.deinit();
     const rules = state.rules().over(&index, repo.objectDatabase());
     const checked = try checkout.readable(try arena.dupe(u8, path), rules.protect);
@@ -263,6 +266,15 @@ fn isPointer(text: []const u8) bool {
 }
 
 const Side = struct { mode: object.Mode, oid: Oid };
+
+/// The index, to look at, with no entry marked `skip-worktree` whose file is
+/// there after all.
+fn openIndex(io: Io, repo: *Repository) Self.Error!Index {
+    var index = try repo.openIndex(io);
+    errdefer index.deinit();
+    _ = try sparse_checkout.unmarkPresent(io, repo, &index);
+    return index;
+}
 
 /// The entry of `index` for `path`, a sparse directory it lies in opened
 /// first.
@@ -520,7 +532,7 @@ pub fn discard(p: *Partial, io: Io, repo: *Repository, choice: Choice, options: 
     defer arena.deinit();
     const made = try outcome(p, arena.allocator(), choice, .new);
     if (isNothing(made, p.new_mode)) return;
-    var index = try repo.openIndex(io);
+    var index = try openIndex(io, repo);
     defer index.deinit();
     try requireEntry(p, gpa, io, repo, &index);
     var state = try repo.loadWorktree(io, .{ .filters = options.grants.filters });
@@ -608,10 +620,12 @@ fn isNothing(made: ?Outcome, mode: ?object.Mode) bool {
     return to.content == .same and to.mode == mode;
 }
 
-/// The index, locked, with the entry `p` was read with.
+/// The index, locked, with the entry `p` was read with, and its marks as
+/// `openIndex` gives them.
 fn lockUnchanged(p: *const Partial, gpa: Allocator, io: Io, repo: *Repository) Self.Error!Repository.LockedIndex {
     var locked = try repo.lockIndex(io);
     errdefer locked.deinit(io);
+    _ = try sparse_checkout.unmarkPresent(io, repo, &locked.index);
     try requireEntry(p, gpa, io, repo, &locked.index);
     return locked;
 }
