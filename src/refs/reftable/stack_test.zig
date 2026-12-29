@@ -932,6 +932,61 @@ fn expectWholeStack(gpa: Allocator, io: Io, dir: Io.Dir, tables: usize, spare: b
     try std.testing.expect(try repo.refStore().read(gpa, io, "refs/heads/topic") != null);
 }
 
+/// The base, where another process gives the stack's one table another name
+/// just before a reader opens it, `left` times over. The reader's pauses are
+/// counted and take no time.
+const Outrun = shakedown.Layer(struct { left: usize, pauses: usize = 0 }, .{ .dirOpenFile = renameAtOpen, .sleep = countPause });
+
+fn renameAtOpen(userdata: ?*anyopaque, dir: Io.Dir, name: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+    const l = Outrun.of(userdata);
+    if (l.state.left != 0 and std.mem.endsWith(u8, name, ".ref")) {
+        l.state.left -= 1;
+        var buffer: [64]u8 = undefined;
+        const line = std.mem.print(&buffer, "0x000000000001-0x000000000003-{x:0>8}.ref\n", .{l.state.left}) catch |err| std.debug.panic("a table's name: {t}", .{err});
+        dir.rename(name, dir, line[0 .. line.len - 1], l.base) catch |err| std.debug.panic("{s}: {t}", .{ name, err });
+        dir.writeFile(l.base, .{ .sub_path = "tables.list", .data = line }) catch |err| std.debug.panic("tables.list: {t}", .{err});
+    }
+    return l.base.vtable.dirOpenFile(l.base.userdata, dir, name, options);
+}
+
+fn countPause(userdata: ?*anyopaque, _: Io.Timeout) Io.Cancelable!void {
+    Outrun.of(userdata).state.pauses += 1;
+}
+
+test "a reader that compactions outrun goes back to the list after a pause until it has every table, and a table no compaction took is missing at once" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var repo = try threeTables(gpa, io, tmp.dir);
+    defer repo.deinit(io);
+    const store = repo.refStore();
+    try reftablestack_mod.compactIn(gpa, io, store.commonDir(), .{ .kind = .sha1, .which = .all }, store.reftableOptions());
+    var dir = try tmp.dir.openDir(io, ".git/reftable", .{});
+    defer dir.close(io);
+    {
+        var outrun: Outrun = .init(io, .{ .left = 20 });
+        var stack = try reftablestack_mod.Stack.load(gpa, outrun.io(), dir, .sha1);
+        defer stack.deinit();
+        try expect.equal(@as(usize, 1), stack.tables.len);
+        try expect.equal(@as(usize, 20), outrun.state.pauses);
+    }
+    // One that never holds still ends the read, within its bound.
+    {
+        var outrun: Outrun = .init(io, .{ .left = std.math.maxInt(usize) });
+        try expect.failure(error.ReftableMissing, reftablestack_mod.Stack.load(gpa, outrun.io(), dir, .sha1));
+        // 127 ms by pauses that double, then 100 ms each.
+        try expect.equal(@as(usize, 7 + 29), outrun.state.pauses);
+    }
+    // The list is what it was, and its table is gone.
+    const list = try dir.readFileAlloc(io, "tables.list", gpa, .limited(4096));
+    defer gpa.free(list);
+    try dir.deleteFile(io, list[0 .. list.len - 1]);
+    var gone: Outrun = .init(io, .{ .left = 0 });
+    try expect.failure(error.ReftableMissing, reftablestack_mod.Stack.load(gpa, gone.io(), dir, .sha1));
+    try expect.equal(@as(usize, 1), gone.state.pauses);
+}
+
 test "a compaction that fails or is canceled at a directory sync leaves every table its list names" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

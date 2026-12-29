@@ -54,9 +54,16 @@ pub const Options = @import("policy.zig").Options;
 /// Errors from reading a stack.
 pub const Error = @import("policy.zig").Error;
 
-/// How many times a reader goes back to `tables.list` when a table it names
-/// has gone, which only a compaction finishing in between can cause.
-const max_reload_attempts = 8;
+/// How long a reader pauses before it goes back to `tables.list`, a table it
+/// names having gone, which only a compaction finishing in between can cause:
+/// `first`, then twice as long each time up to `longest`, for `most` in all,
+/// git's bound (`reftable_stack_reload_maybe_reuse`).
+const reload = struct {
+    const Pause = aegis.units.Duration(.millisecond, u32);
+    const first: Pause = .literal("1ms");
+    const longest: Pause = .literal("100ms");
+    const most: Pause = .literal("3s");
+};
 
 /// One stack, read: the list, and every table it names open.
 ///
@@ -101,18 +108,31 @@ pub const Stack = struct {
     /// This is git's reload: after a transaction one table is new, and after
     /// a compaction a few are replaced by one.
     fn loadReusing(gpa: Allocator, io: Io, dir: Io.Dir, kind: Kind, old: ?*Stack) ErrorNamespace.Error!Stack {
-        var attempt: usize = 0;
-        while (true) : (attempt += 1) {
-            if (tryLoad(gpa, io, dir, kind, old)) |stack| {
-                return stack;
-            } else |err| switch (err) {
-                error.FileNotFound => if (attempt + 1 >= max_reload_attempts) return error.ReftableMissing,
+        // The list the last try read, which names a table that was gone.
+        var stale: ?[]u8 = null;
+        defer if (stale) |text| gpa.free(text);
+        var pause = reload.first;
+        var waited: reload.Pause = .fromRaw(0);
+        while (true) {
+            return tryLoad(gpa, io, dir, kind, old, &stale) catch |err| switch (err) {
+                error.FileNotFound => {
+                    if (waited.compare(reload.most) != .lt) return error.ReftableMissing;
+                    try io.sleep(pause.toIoDuration(), .awake);
+                    waited = waited.saturatingAdd(pause);
+                    pause = pause.saturatingAdd(pause);
+                    if (pause.compare(reload.longest) == .gt) pause = reload.longest;
+                    continue;
+                },
                 else => |e| return e,
-            }
+            };
         }
     }
 
-    fn tryLoad(gpa: Allocator, io: Io, dir: Io.Dir, kind: Kind, old: ?*Stack) (ErrorNamespace.Error || error{FileNotFound})!Stack {
+    /// One try of `loadReusing`: `FileNotFound` for a table that is gone
+    /// from a list `stale` is not, which is then kept there, and
+    /// `ReftableMissing` where the list is `stale` again: no compaction has
+    /// taken the table.
+    fn tryLoad(gpa: Allocator, io: Io, dir: Io.Dir, kind: Kind, old: ?*Stack, stale: *?[]u8) (ErrorNamespace.Error || error{FileNotFound})!Stack {
         var stack: Stack = .empty(gpa, io, kind);
         errdefer stack.arena.deinit();
         const arena = stack.arena.allocator();
@@ -154,7 +174,13 @@ pub const Stack = struct {
                 }
             }
             file.* = dir.openFile(io, name, .{}) catch |err| switch (err) {
-                error.FileNotFound => return error.FileNotFound,
+                error.FileNotFound => {
+                    if (stale.*) |before| if (std.mem.eql(u8, before, text)) return error.ReftableMissing;
+                    const read = try gpa.dupe(u8, text);
+                    if (stale.*) |before| gpa.free(before);
+                    stale.* = read;
+                    return error.FileNotFound;
+                },
                 else => |e| return e,
             };
             mine.* = true;
@@ -590,7 +616,7 @@ pub const internal = struct {
     pub const fs = Self.fs;
     pub const reftable = Self.reftable;
     pub const reflog = Self.reflog;
-    pub const max_reload_attempts = Self.max_reload_attempts;
+
     pub const mergedRefs = Self.mergedRefs;
     pub const allLogs = Self.allLogs;
     pub const copyLog = Self.copyLog;
