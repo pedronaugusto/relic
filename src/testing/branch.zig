@@ -5,12 +5,16 @@
 //! refuses; `--set-upstream-to` likewise.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const Io = std.Io;
 
 const testgit = @import("git.zig");
 const history = @import("history.zig");
 const branch = @import("../commit/branch.zig");
+const Repository = @import("../repo/repo.zig").Repository;
+const testing_io = @import("io.zig");
+const settle = @import("every_cancel.zig").settle;
 
 const Pair = history.Pair;
 const who = history.who;
@@ -749,6 +753,63 @@ test "a branch is renamed and copied as git 2.56's branch -m and -c move it, its
                     return err;
                 };
             }
+        }
+    }.f);
+}
+
+/// `main` renamed, `HEAD` on it and a section of the configuration its own,
+/// in a copy for each run.
+const CanceledRename = struct {
+    fixture: *testgit.Repo,
+    copy: ?testgit.Repo = null,
+
+    pub fn setUp(c: *CanceledRename, _: *shakedown.FaultIo) !void {
+        c.copy = try testgit.Repo.copyOfUnrefreshed(std.testing.allocator, std.testing.io, c.fixture);
+        try settle(std.testing.io, &c.copy.?);
+    }
+
+    pub fn tearDown(c: *CanceledRename) void {
+        if (c.copy) |*copy| copy.deinit();
+        c.copy = null;
+    }
+
+    pub fn run(c: *CanceledRename, io: Io) !void {
+        var repo = try Repository.open(std.testing.allocator, io, c.copy.?.dir, .{});
+        defer repo.deinit(io);
+        _ = try branch.rename(std.testing.allocator, io, &repo, .{ .old = "main", .new = "moved" }, .{ .hooks = null, .who = who });
+    }
+
+    pub fn check(c: *CanceledRename, run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        try testing_io.cancelKept(run_io, result, injected);
+        var repo = try Repository.open(gpa, io, c.copy.?.dir, .{});
+        defer repo.deinit(io);
+        const store = repo.refStore();
+        const renamed = try store.readOid(gpa, io, "refs/heads/moved") != null;
+        try expect.equal(!renamed, try store.readOid(gpa, io, "refs/heads/main") != null);
+        const head = (try repo.head(io)) orelse return error.TestExpectedEqual;
+        defer gpa.free(head.name);
+        try std.testing.expectEqualStrings(if (renamed) "refs/heads/moved" else "refs/heads/main", head.name);
+        try expect.equal(renamed, repo.configuration().get("branch.moved.remote") != null);
+        try expect.equal(!renamed, repo.configuration().get("branch.main.remote") != null);
+        if (result) |_| try std.testing.expect(renamed) else |_| {}
+    }
+};
+
+test "a rename of the checked-out branch canceled at any step leaves the branch, HEAD and the configuration on one name" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var fixture = try testgit.Repo.init(gpa, io, format.initArgs());
+            defer fixture.deinit();
+            try fixture.writeFile(io, "a", "a\n");
+            try fixture.exec(io, &.{ "add", "a" });
+            try fixture.exec(io, &.{ "commit", "-q", "-m", "one" });
+            try fixture.exec(io, &.{ "config", "branch.main.remote", "origin" });
+            var canceled: CanceledRename = .{ .fixture = &fixture };
+            try testing_io.everyCancel(gpa, io, &canceled);
         }
     }.f);
 }

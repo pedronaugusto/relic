@@ -896,7 +896,9 @@ pub const Moved = struct {
 /// worktree's `HEAD` that named it naming the new one, and its
 /// `branch.<old>` sections renamed. A branch checked out with no commit
 /// yet is renamed in the `HEAD`s and the configuration alone. Refused
-/// while a worktree rebases it or a bisection started from it.
+/// while a worktree rebases it or a bisection started from it. A cancel
+/// stops it before the branch has moved, or waits until the `HEAD`s and
+/// the configuration have followed.
 pub fn rename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, options: RenameOptions) Self.Error!Moved {
     return copyOrRename(gpa, io, repo, inputs, options, .rename);
 }
@@ -995,20 +997,38 @@ fn copyOrRename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs,
     const message = try a.print("Branch: {s} {s} to {s}", .{ if (how == .copy) "copied" else "renamed", old_ref, new_ref });
     const log: refs_mod.LogMessage = .{ .who = options.who, .message = message, .policy = repo.reflogPolicy() };
     const unborn = if (holder) |tree| tree.unborn else false;
-    switch (how) {
-        .rename => if (!unborn) try store.renameRef(gpa, io, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks }),
-        .copy => try store.copyRef(gpa, io, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks }),
-    }
-    if (how == .rename and holder != null) try pointHeads(gpa, io, repo, trees, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks });
-
     const old_section = try a.print("branch.{s}", .{old_ref["refs/heads/".len..]});
     const new_section = try a.print("branch.{s}", .{new_ref["refs/heads/".len..]});
-    const edit: Repository.ConfigEdit = switch (how) {
-        .rename => .{ .rename_section = .{ .old = old_section, .new = new_section } },
-        .copy => if (std.mem.eql(u8, old_section, new_section)) return moved else .{ .copy_section = .{ .old = old_section, .new = new_section } },
+    var durable = switch (how) {
+        .rename => unborn or try isDurable(store.renameRef(gpa, io, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks })),
+        .copy => try isDurable(store.copyRef(gpa, io, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks })),
     };
-    _ = try repo.writeConfig(io, .local, &.{edit}, .{});
+    {
+        // The branch has moved: a cancel waits until every `HEAD` and the
+        // configuration say so too.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        if (how == .rename and holder != null) {
+            if (!try pointHeads(gpa, io, repo, trees, .{ .old = old_ref, .new = new_ref }, .{ .log = log, .hooks = options.hooks })) durable = false;
+        }
+        const edit: ?Repository.ConfigEdit = switch (how) {
+            .rename => .{ .rename_section = .{ .old = old_section, .new = new_section } },
+            .copy => if (std.mem.eql(u8, old_section, new_section)) null else .{ .copy_section = .{ .old = old_section, .new = new_section } },
+        };
+        if (edit) |e| _ = try repo.writeConfig(io, .local, &.{e}, .{});
+    }
+    if (!durable) return error.PublishedNotDurable;
     return moved;
+}
+
+/// Whether refs that moved outlast a power cut, as far as `core.fsync`
+/// asks: `error.PublishedNotDurable` is told once what goes with them is
+/// done.
+fn isDurable(moved: refs_mod.Store.MoveError!void) refs_mod.Store.MoveError!bool {
+    if (moved) |_| return true else |err| switch (err) {
+        error.PublishedNotDurable => return false,
+        else => |e| return e,
+    }
 }
 
 /// What `pointHeads` writes in each `HEAD`'s log, and tells.
@@ -1017,9 +1037,11 @@ const HeadChange = struct { log: refs_mod.LogMessage, hooks: ?*hooks.Runner };
 /// git's `replace_each_worktree_head_symref`: every worktree's `HEAD` that
 /// names `refs.old` made to name `refs.new`, with the log's line, through
 /// that worktree's own store. One that cannot be written leaves the rest
-/// to be, and is `HeadNotUpdated` at the end.
-fn pointHeads(gpa: Allocator, io: Io, repo: *Repository, trees: []const Worktree, refs: RenameInputs, changing: HeadChange) Self.Error!void {
+/// to be, and is `HeadNotUpdated` at the end. Whether every one written is
+/// as durable as `core.fsync` asks.
+fn pointHeads(gpa: Allocator, io: Io, repo: *Repository, trees: []const Worktree, refs: RenameInputs, changing: HeadChange) Self.Error!bool {
     var failed = false;
+    var durable = true;
     for (trees) |tree| {
         if (!std.mem.eql(u8, tree.head_ref orelse continue, refs.old)) continue;
         var admin = try openAdmin(io, repo, tree.admin);
@@ -1037,10 +1059,12 @@ fn pointHeads(gpa: Allocator, io: Io, repo: *Repository, trees: []const Worktree
         };
         tx.commit(io, changing.log) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
+            error.PublishedNotDurable => durable = false,
             else => failed = true,
         };
     }
     if (failed) return error.HeadNotUpdated;
+    return durable;
 }
 
 /// A linked worktree's administrative directory, opened; `null` for the
