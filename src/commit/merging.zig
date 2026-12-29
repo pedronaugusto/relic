@@ -909,7 +909,7 @@ fn mergeOne(gpa: Allocator, io: Io, repo: *Repository, arena_instance: *std.heap
     const their_tree = try repo.commitTree(io, target.oid);
     var touched: put_back.Touched = .init(gpa);
     defer touched.deinit();
-    errdefer touched.putBack(io, repo, index, options.grants, options.not_put_back);
+    errdefer touched.putBack(io, repo, options.grants, options.not_put_back);
 
     if (one.forward) {
         var outcome = try three_way.fastForward(gpa, io, repo, .{ .index = index, .old = our_tree, .new = their_tree }, .{ .blocked = options.blocked, .grants = options.grants, .touched = &touched });
@@ -1085,7 +1085,7 @@ fn octopusHeads(
     const index = &locked.index;
     var touched: put_back.Touched = .init(gpa);
     defer touched.deinit();
-    errdefer touched.putBack(io, repo, index, options.grants, options.not_put_back);
+    errdefer touched.putBack(io, repo, options.grants, options.not_put_back);
     var outcome = try three_way.applyOctopus(gpa, io, repo, .{ .index = index, .head = ours, .heads = heads }, .{
         .blob = .{ .conflict_style = options.conflict_style orelse try merge.configuredStyle(repo.configuration()) },
         .grants = options.grants,

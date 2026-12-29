@@ -4,12 +4,13 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const aegis = @import("aegis");
 
 const fs = @import("../fs/fs.zig");
-const index_mod = @import("../index/index.zig");
+const convert = @import("../checkout/convert.zig");
 const worktree = @import("../checkout/checkout.zig");
-const repo_mod = @import("../repo/repo.zig");
-const Repository = repo_mod.Repository;
+const Odb = @import("../odb/odb.zig").Odb;
+const Repository = @import("../repo/repo.zig").Repository;
 const Grants = @import("../repo/grants.zig").Grants;
 
 /// The files a stopped merge could not put back.
@@ -86,25 +87,18 @@ pub const Touched = struct {
     }
 
     /// Put back every file noted, the paths of those that cannot be into
-    /// `left`. A cancel waits until it is done. The merge's own error is the
-    /// one its caller reports, so this has none.
-    pub fn putBack(t: *Touched, io: Io, repo: *Repository, index: *index_mod.Index, grants: Grants, left: ?*NotPutBack) void {
+    /// `left`. This is for a merge whose index is not on the disk yet: the
+    /// one there, with the attributes it has, is the one from before the
+    /// merge, and says how each file is written. Once the merge's index is
+    /// there its files belong with it, and `keep` comes first.
+    ///
+    /// A cancel waits until it is done, and is the caller's next one. The
+    /// merge's own error is the one its caller reports, so this has none.
+    pub fn putBack(t: *Touched, io: Io, repo: *Repository, grants: Grants, left: ?*NotPutBack) void {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        // What is new goes before what was there returns, so that a
-        // directory the merge made gives way to a file. The attributes
-        // return first, which say how the others are written.
-        for ([_]Turn{ .new, .attributes, .others }) |turn| {
-            var i = t.paths.items.len;
-            while (i > 0) {
-                i -= 1;
-                if (turn != Turn.of(t.paths.items[i], t.was.items[i])) continue;
-                // glint-ignore: Z026 -- the merge's error is the one reported; the path stays listed, for `left`
-                one(t.gpa, io, repo, index, grants, t.paths.items[i], t.was.items[i]) catch continue;
-                t.gpa.free(t.paths.swapRemove(i));
-                _ = t.was.swapRemove(i);
-            }
-        }
+        // glint-ignore: Z026 -- the merge's error is the one reported; with no rules to write by, every path stays listed, for `left`
+        t.putEach(io, repo, grants) catch {};
         const out = left orelse return;
         // The list goes over whole: there may be no memory to copy it.
         for (out.paths.items) |path| out.gpa.free(path);
@@ -114,54 +108,102 @@ pub const Touched = struct {
         t.was.clearRetainingCapacity();
     }
 
-    const Turn = enum {
-        new,
-        attributes,
-        others,
+    const Failed = worktree.Error || Repository.Error || Repository.LoadWorktreeError || error{Lost};
 
-        fn of(path: []const u8, was: Was) Turn {
-            if (was == .nothing or was == .no_submodule) return .new;
-            return if (std.mem.eql(u8, std.Io.Dir.path.basenamePosix(path), ".gitattributes")) .attributes else .others;
+    /// Put back every file noted, by one reading of the rules, and leave
+    /// listed those that cannot be.
+    fn putEach(t: *Touched, io: Io, repo: *Repository, grants: Grants) Failed!void {
+        if (t.paths.items.len == 0) return;
+        const wt = repo.workDirectory() orelse return error.Lost;
+        const db = repo.objectDatabase();
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        var state = try repo.loadWorktree(io, .{ .filters = grants.filters });
+        defer state.deinit(io);
+        const rules = state.rules().over(&index, db);
+        var conv: convert.Session = .open(t.gpa, io, .{
+            .wt = .of(wt),
+            .kind = db.objectFormat(),
+            .core = rules.core,
+            .filters = rules.filters,
+            .programs = grants.programs,
+        });
+        defer conv.deinit(io);
+
+        // All that goes does so before anything returns: a directory the
+        // merge made gives way to a file, and where its `.gitattributes` were,
+        // the index's say how each file is written, in whatever order.
+        for (t.paths.items, t.was.items) |path, was| {
+            // glint-ignore: Z026 -- what did not go is found standing below, and stays listed
+            takeAway(io, wt, rules, path, was) catch continue;
+        }
+        const back: Back = .{ .gpa = t.gpa, .wt = .of(wt), .db = db, .conv = &conv, .rules = rules };
+        var kept: usize = 0;
+        for (t.paths.items, t.was.items) |path, was| {
+            // The merge's error is the one reported; the path stays listed, for `left`.
+            if (back.bring(io, path, was)) |_| t.gpa.free(path) else |_| {
+                t.paths.items[kept] = path;
+                t.was.items[kept] = was;
+                kept += 1;
+            }
+        }
+        t.paths.shrinkRetainingCapacity(kept);
+        t.was.shrinkRetainingCapacity(kept);
+    }
+
+    /// Take away what the merge put at `path` where nothing was, and a
+    /// `.gitattributes` it wrote over another.
+    fn takeAway(io: Io, wt: Io.Dir, rules: worktree.Rules, path: []const u8, was: Was) Failed!void {
+        switch (was) {
+            .nothing => try worktree.removeEntry(io, wt, path, rules.protect),
+            .no_submodule => try removeSubmodule(io, wt, rules, path),
+            .entry => if (std.mem.eql(u8, Io.Dir.path.basenamePosix(path), ".gitattributes")) try worktree.removeEntry(io, wt, path, rules.protect),
+            .entry_if_gone, .ignored, .ignored_under => {},
+        }
+    }
+
+    /// What brings a file back.
+    const Back = struct {
+        gpa: Allocator,
+        wt: aegis.own.Unowned(Io.Dir),
+        db: *Odb,
+        conv: *convert.Session,
+        rules: worktree.Rules,
+
+        /// See that `path` holds what was there, written again where it is
+        /// in the index.
+        fn bring(b: *const Back, io: Io, path: []const u8, was: Was) Failed!void {
+            const wt = b.wt.get();
+            const blob = switch (was) {
+                .nothing, .no_submodule => return if (try stands(io, wt, path)) error.Lost,
+                .entry => |blob| blob,
+                .entry_if_gone => |blob| if (try stands(io, wt, path)) return else blob,
+                .ignored => return if (!try stands(io, wt, path)) error.Lost,
+                .ignored_under => |stat| {
+                    const found = if (try worktree.realLeadingPath(io, wt, path)) try fs.statAt(io, wt, path) else null;
+                    return if (found != null and std.meta.eql(found.?.stat, stat)) {} else error.Lost;
+                },
+            };
+            if (blob.mode != .gitlink and try worktree.realLeadingPath(io, wt, path)) {
+                const found = try fs.statAt(io, wt, path);
+                if (found != null and found.?.kind == .directory) try worktree.removeEmptyTree(io, wt, path);
+            }
+            _ = try worktree.writeEntry(b.gpa, io, wt, .{ .db = b.db, .conv = b.conv, .path = path, .mode = blob.mode, .oid = blob.oid, .rules = b.rules });
         }
     };
 
-    fn one(gpa: Allocator, io: Io, repo: *Repository, index: *index_mod.Index, grants: Grants, path: []const u8, was: Was) (worktree.Error || repo_mod.Error || error{Lost})!void {
-        const wt = repo.workDirectory() orelse return error.Lost;
-        const blob = switch (was) {
-            .nothing => null,
-            .no_submodule => return removeSubmodule(io, repo, grants, path),
-            .entry => |blob| blob,
-            .entry_if_gone => |blob| if (try stands(io, wt, path)) return else blob,
-            .ignored => return if (try stands(io, wt, path)) {} else error.Lost,
-            .ignored_under => |stat| {
-                const found = if (try worktree.realLeadingPath(io, wt, path)) try fs.statAt(io, wt, path) else null;
-                return if (found != null and std.meta.eql(found.?.stat, stat)) {} else error.Lost;
-            },
-        };
-        var state = try repo.loadWorktree(io, .{ .filters = grants.filters });
-        defer state.deinit(io);
-        _ = try worktree.writePaths(gpa, io, wt, .{
-            .index = index,
-            .db = repo.objectDatabase(),
-            .writes = &.{.{ .path = path, .blob = blob, .index = false }},
-        }, .{ .rules = state.rules(), .programs = grants.programs });
-    }
-
     /// Take the directory made for a submodule away, and those above it that
-    /// it leaves empty. One with anything in it stays, and is lost.
-    fn removeSubmodule(io: Io, repo: *Repository, grants: Grants, path: []const u8) (worktree.Error || repo_mod.Error || error{Lost})!void {
-        const wt = repo.workDirectory().?;
-        var state = try repo.loadWorktree(io, .{ .filters = grants.filters });
-        defer state.deinit(io);
-        try worktree.removeGitlink(io, wt, path, state.rules());
-        if (try stands(io, wt, path)) return error.Lost;
+    /// it leaves empty. One with anything in it stays.
+    fn removeSubmodule(io: Io, wt: Io.Dir, rules: worktree.Rules, path: []const u8) Failed!void {
+        try worktree.removeGitlink(io, wt, path, rules);
+        if (try stands(io, wt, path)) return;
         var above = Io.Dir.path.dirnamePosix(path);
         while (above) |dir| : (above = Io.Dir.path.dirnamePosix(dir)) {
             if (!try worktree.realLeadingPath(io, wt, dir) or !try fs.removeIfEmpty(io, wt, dir)) return;
         }
     }
 
-    fn stands(io: Io, wt: Io.Dir, path: []const u8) worktree.Error!bool {
+    fn stands(io: Io, wt: Io.Dir, path: []const u8) Failed!bool {
         return try worktree.realLeadingPath(io, wt, path) and try fs.statAt(io, wt, path) != null;
     }
 };

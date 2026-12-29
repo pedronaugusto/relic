@@ -642,6 +642,78 @@ test "a merge that fails before its index is written puts its files back, and na
     try expect.equal(false, try merging.inProgress(io, &repo));
 }
 
+/// `topic` changes `.gitattributes` at the top and below it, brings one and
+/// takes one away, and changes a file under each. `main` has a commit of its
+/// own.
+fn attributesScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    for ([_][2][]const u8{
+        .{ ".gitattributes", "# none\n" },
+        .{ "sub/.gitattributes", "# none\n" },
+        .{ "gone/.gitattributes", "* text eol=crlf\n" },
+        .{ "sub/c", "c\n" },
+        .{ "new/b", "b\n" },
+        .{ "gone/d", "d\n" },
+    }) |file| try repo.writeFile(io, file[0], file[1]);
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try repo.exec(io, &.{ "checkout", "-q", "-b", "topic" });
+    for ([_][2][]const u8{
+        .{ ".gitattributes", "* text eol=crlf\n" },
+        .{ "sub/.gitattributes", "# topic\n" },
+        .{ "new/.gitattributes", "b text eol=crlf\n" },
+        .{ "sub/c", "topic's\n" },
+        .{ "new/b", "topic's\n" },
+        .{ "gone/d", "topic's\n" },
+    }) |file| try repo.writeFile(io, file[0], file[1]);
+    try repo.dir.deleteFile(io, "gone/.gitattributes");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "topic" });
+    try repo.exec(io, &.{ "checkout", "-q", "main" });
+    try repo.writeFile(io, "m", "m\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-q", "-m", "main" });
+}
+
+test "a stopped merge puts its files back by the attributes from before it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, attributesScript);
+    defer pair.deinit();
+    // The one write between the files and the index has a directory in its way.
+    try pair.ours.writeFile(io, ".git/AUTO_MERGE/in-the-way", "");
+    var repo = try pair.open(io);
+    defer repo.deinit(io);
+    const topic = try merging.resolve(gpa, io, &repo, "topic");
+    var left: three_way.NotPutBack = .init(gpa);
+    defer left.deinit();
+    if (merging.start(gpa, io, &repo, topic, .{ .who = who, .grants = .none, .not_put_back = &left })) |made| {
+        var outcome = made;
+        outcome.deinit();
+        return error.NothingStoppedIt;
+    } else |err| {
+        errdefer std.debug.print("stopped by {t}, {d} left\n", .{ err, left.paths.items.len });
+        try expect.equal(0, left.paths.items.len);
+    }
+    // As git's checkout of `main` wrote them, `gone/` with its own endings.
+    for ([_][2][]const u8{
+        .{ ".gitattributes", "# none\n" },
+        .{ "sub/.gitattributes", "# none\n" },
+        .{ "gone/.gitattributes", "* text eol=crlf\r\n" },
+        .{ "sub/c", "c\n" },
+        .{ "new/b", "b\n" },
+        .{ "gone/d", "d\r\n" },
+    }) |file| {
+        errdefer std.debug.print("{s}\n", .{file[0]});
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |git| {
+            const holds = try git.readFile(io, file[0]);
+            defer gpa.free(holds);
+            try expect.equalSlices(u8, file[1], holds);
+        }
+    }
+    try expect.failure(error.FileNotFound, pair.ours.dir.access(io, "new/.gitattributes", .{}));
+}
+
 /// `topic` brings a submodule under a directory of its own, and has one
 /// where `main` has the file `was`.
 fn submodulesScript(io: Io, repo: *testgit.Repo) anyerror!void {
@@ -697,14 +769,12 @@ test "a submodule's directory with something in it by the time the merge is stop
     try git.dir.createDirPath(io, "libs/empty");
     var repo = try Repository.open(gpa, io, git.dir, .{});
     defer repo.deinit(io);
-    var index = try repo.openIndex(io);
-    defer index.deinit();
     var touched: put_back.Touched = .init(gpa);
     defer touched.deinit();
     for ([_][]const u8{ "libs/full", "libs/empty", "libs/never" }) |path| try touched.note(path, .no_submodule);
     var left: three_way.NotPutBack = .init(gpa);
     defer left.deinit();
-    touched.putBack(io, &repo, &index, .none, &left);
+    touched.putBack(io, &repo, .none, &left);
     try expect.equal(1, left.paths.items.len);
     try expect.equalSlices(u8, "libs/full", left.paths.items[0]);
     try git.dir.access(io, "libs/full/kept", .{});
