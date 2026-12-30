@@ -29,12 +29,12 @@
     },
     "windows": {
       "Debug": 2,
-      "ReleaseSafe": 2
+      "ReleaseSafe": 3
     },
     "linux_arm": 1,
     "windows_arm": 4,
     "tsan": 1,
-    "freebsd": 2,
+    "freebsd": 1,
     "riscv64": 1,
     "cross": 1
   },
