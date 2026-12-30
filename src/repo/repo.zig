@@ -720,14 +720,15 @@ pub const Repository = struct {
         };
     }
 
-    /// The per-worktree directory at `dir`, as `open` with `discover`
-    /// off finds it, without reading the repository: its `.git` folder,
-    /// where a `.git` file points (a linked worktree, a submodule), or
-    /// `dir` itself when it is a git directory. For a file of the caller's
-    /// own kept beside the repository rather than in the working tree. The
-    /// handle is the caller's.
-    pub fn gitDirOf(gpa: Allocator, io: Io, dir: Io.Dir) Self.Error!fs.OwnedDir {
-        var discovered = try discover(gpa, io, dir, .{ .discover = false });
+    /// The per-worktree directory `open` with the same `options` finds from
+    /// `dir`, refused where `open` refuses it, without reading the
+    /// repository: a `.git` folder, where a `.git` file points (a linked
+    /// worktree, a submodule), or `dir` itself when it is a git directory.
+    /// For a file of the caller's own kept beside the repository rather than
+    /// in the working tree. The handle is the caller's.
+    pub fn gitDirOf(gpa: Allocator, io: Io, dir: Io.Dir, options: OpenOptions) Self.Error!fs.OwnedDir {
+        diagnostic_mod.reset(options.diagnostics);
+        var discovered = try discover(gpa, io, dir, options);
         if (discovered.common_dir) |*common| common.deinit(io);
         if (discovered.work_dir) |*work| work.deinit(io);
         return discovered.git_dir.move();

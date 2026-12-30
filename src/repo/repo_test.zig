@@ -1563,7 +1563,7 @@ test "the git directory of a working tree is found without opening the repositor
     for ([_][]const u8{ ".", "linked" }) |where| {
         var dir = try git.dir.openDir(io, where, .{});
         defer dir.close(io);
-        var found = try repo_mod.Repository.gitDirOf(gpa, io, dir);
+        var found = try repo_mod.Repository.gitDirOf(gpa, io, dir, .{ .discover = false });
         defer found.deinit(io);
         const got = try found.borrow().*.realPathFileAlloc(io, ".", gpa);
         defer gpa.free(got);
@@ -1575,7 +1575,7 @@ test "the git directory of a working tree is found without opening the repositor
     }
     var plain = try git.dir.openDir(io, "plain", .{});
     defer plain.close(io);
-    try expect.failure(error.NotARepository, repo_mod.Repository.gitDirOf(gpa, io, plain));
+    try expect.failure(error.NotARepository, repo_mod.Repository.gitDirOf(gpa, io, plain, .{ .discover = false }));
 }
 
 /// What `git init` decided about the file system, read from what it wrote,

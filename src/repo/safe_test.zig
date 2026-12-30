@@ -87,6 +87,50 @@ fn expectSame(gpa: Allocator, io: Io, home: *const Home, dir: Io.Dir, assume_dif
     };
 }
 
+test "the git directory of another user's repository is found where open opens it: trusted, or named by safe.directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "first" });
+    try git.exec(io, &.{ "worktree", "add", "-q", "linked" });
+    try git.dir.createDirPath(io, "below");
+    const top = try git.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(top);
+    const top_slash = try safe.normalize(gpa, top);
+    defer gpa.free(top_slash);
+    const named = try gpa.print("safe.directory={s}", .{top_slash});
+    defer gpa.free(named);
+    const Options = Repository.OpenOptions;
+    // `linked` is checked by its own name, which only `*` is here.
+    for ([_][]const u8{ ".", "linked", "below" }, [_][]const u8{ named, "safe.directory=*", named }) |where, exception| {
+        var dir = try git.dir.openDir(io, where, .{ .iterate = true });
+        defer dir.close(io);
+        for ([_]struct { Options, bool }{
+            .{ .{ .ownership = .assume_different }, false },
+            .{ .{ .ownership = .assume_different, .user_config = .{ .command = &.{"safe.directory=/elsewhere"} } }, false },
+            .{ .{ .ownership = .assume_different, .user_config = .{ .command = &.{exception} } }, true },
+            .{ .{ .ownership = .trust }, true },
+        }) |case| {
+            const options, const taken = case;
+            if (!taken) {
+                try std.testing.expectError(error.DubiousOwnership, Repository.open(gpa, io, dir, options));
+                try std.testing.expectError(error.DubiousOwnership, Repository.gitDirOf(gpa, io, dir, options));
+                continue;
+            }
+            var repo = try Repository.open(gpa, io, dir, options);
+            defer repo.deinit(io);
+            var found = try Repository.gitDirOf(gpa, io, dir, options);
+            defer found.deinit(io);
+            const opened_at = try repo.gitDirectory().realPathFileAlloc(io, ".", gpa);
+            defer gpa.free(opened_at);
+            const found_at = try found.borrow().*.realPathFileAlloc(io, ".", gpa);
+            defer gpa.free(found_at);
+            try std.testing.expectEqualStrings(opened_at, found_at);
+        }
+    }
+}
+
 test "a repository another user owns is used only where safe.directory names it, as git's is" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
