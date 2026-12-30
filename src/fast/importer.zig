@@ -40,6 +40,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const repo_mod = @import("../repo/repo.zig");
 const hooks = @import("../hooks.zig");
 const rev_walk = @import("../walk/walk.zig");
@@ -320,6 +321,10 @@ pub const Marks = struct {
 
 /// Read the fast-import stream `input` into `repo`.
 pub fn import(gpa: Allocator, io: Io, repo: *Repository, input: *Io.Reader, options: Options) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), importSteps, .{ gpa, io, repo, input, options });
+}
+
+fn importSteps(gpa: Allocator, io: Io, repo: *Repository, input: *Io.Reader, options: Options) Self.Error!Report {
     var imp: Importer = try .init(gpa, io, repo, input, options);
     defer imp.deinit();
     try imp.run();

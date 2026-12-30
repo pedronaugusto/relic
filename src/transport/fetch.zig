@@ -37,6 +37,7 @@ const object = @import("../object/object.zig");
 const fs = @import("../fs/fs.zig");
 const head_mod = @import("../repo/head.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const repo_mod = @import("../repo/repo.zig");
 const pack = @import("../odb/pack.zig");
 const rev_walk = @import("../walk/walk.zig");
@@ -416,6 +417,10 @@ fn selectFilter(arena: Allocator, config: *const config_mod.Config, explicit: ?[
 
 /// Fetch from `remote_name`, a configured remote or a URL, into `repo`.
 pub fn fetch(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), fetchSteps, .{ gpa, io, repo, remote_name, options });
+}
+
+fn fetchSteps(gpa: Allocator, io: Io, repo: *Repository, remote_name: []const u8, options: Options) Self.Error!Outcome {
     const deepen = try deepenRequest(repo, options);
     try takeBundleUri(gpa, io, repo, options);
 

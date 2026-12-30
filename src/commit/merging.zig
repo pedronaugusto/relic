@@ -48,6 +48,7 @@ const glob_mod = @import("../text.zig").glob;
 const worktree = @import("../checkout/checkout.zig");
 const repo_mod = @import("../repo/repo.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const diagnostic = @import("../report.zig").diagnostic;
 const config = @import("../config/config.zig");
 const ctype = @import("../text.zig").ctype;
@@ -694,6 +695,10 @@ fn applyMergeOption(arena: Allocator, set: *Options, messages: *std.ArrayList([]
 
 /// when a target already contains it and a fast-forward is allowed.
 pub fn startHeads(gpa: Allocator, io: Io, repo: *Repository, targets: []const Target, given: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), startHeadsSteps, .{ gpa, io, repo, targets, given });
+}
+
+fn startHeadsSteps(gpa: Allocator, io: Io, repo: *Repository, targets: []const Target, given: Options) Self.Error!Outcome {
     diagnostic.reset(given.diagnostics);
     // git's `cmd_merge` reads `commit.cleanup` before it merges anything,
     // and dies there on a mode it does not know.
@@ -1333,6 +1338,10 @@ pub const Concluded = struct {
 /// resolved. Then `MERGE_AUTOSTASH` is brought back, as `git commit`
 /// brings it back.
 pub fn conclude(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOptions) Self.Error!Concluded {
+    return durability.toEnd(repo.refStore(), concludeSteps, .{ gpa, io, repo, options });
+}
+
+fn concludeSteps(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOptions) Self.Error!Concluded {
     diagnostic.reset(options.diagnostics);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
@@ -1431,6 +1440,10 @@ pub const AbortOptions = struct {
 /// Where only bringing the work back failed, there is no merge left to
 /// abort: `stash.restoreAutostash` brings it back, or the next commit does.
 pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) Self.Error!?stash.Restored {
+    return durability.toEnd(repo.refStore(), abortSteps, .{ gpa, io, repo, options });
+}
+
+fn abortSteps(gpa: Allocator, io: Io, repo: *Repository, options: AbortOptions) Self.Error!?stash.Restored {
     const who = options.who;
     const blocked = options.blocked;
     if (!(try inProgress(io, repo))) return error.NoMergeInProgress;
@@ -1472,6 +1485,10 @@ fn dropMergeState(io: Io, repo: *Repository, options: Options) void {
 /// `remove_merge_branch_state` saves it. `runner`'s `reference-transaction`
 /// hook is told of each ref.
 pub fn removeMergeState(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
+    return durability.toEnd(repo.refStore(), removeMergeStateSteps, .{ io, repo, who, runner });
+}
+
+fn removeMergeStateSteps(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
     try under_way.endMerge(io, repo, runner);
     try under_way.storeAutostash(io, repo, who, runner);
 }

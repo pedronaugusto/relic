@@ -67,6 +67,7 @@ const diff = @import("../diff/diff.zig");
 const driver = @import("../diff/driver.zig");
 const program = @import("../process.zig").program;
 const repo_mod = @import("../repo/repo.zig");
+const durability = @import("../refs/durability.zig");
 const worktrees = @import("../checkout/worktrees.zig");
 const rerere = @import("../merge/rerere.zig");
 const diagnostic = @import("../report.zig").diagnostic;
@@ -1384,6 +1385,10 @@ fn sheetText(r: *Run, gpa: Allocator, items: []const todo.Item, upstream: Oid, o
 /// `error.EmptyMessage`, is not applied again: `proceed` goes on from it, as
 /// it does from a stop, with the message it had.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), startSteps, .{ gpa, io, repo, upstream, options });
+}
+
+fn startSteps(gpa: Allocator, io: Io, repo: *Repository, upstream: Oid, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostics);
     try checkExec(options.exec);
     const arena_state = try gpa.create(std.heap.ArenaAllocator);
@@ -3523,6 +3528,10 @@ fn loadBareRun(gpa: Allocator, io: Io, repo: *Repository, options: Options) Erro
 /// staged, as git does, and carry on down the sheet. One with an `exec` line
 /// still to run asks for programs before anything moves, and so does `skip`.
 pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), proceedSteps, .{ gpa, io, repo, given });
+}
+
+fn proceedSteps(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
     diagnostic.reset(given.diagnostics);
     var held: Granted = try .init(io, repo, given.grants);
     defer held.deinit(io);
@@ -3785,6 +3794,10 @@ const hooksEnv = ?hooks_mod.Runner.CommitEnv;
 /// Leave out the instruction that stopped, with whatever it changed, and
 /// carry on: `--skip`.
 pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), skipSteps, .{ gpa, io, repo, given });
+}
+
+fn skipSteps(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
     diagnostic.reset(given.diagnostics);
     var held: Granted = try .init(io, repo, given.grants);
     defer held.deinit(io);
@@ -3825,6 +3838,10 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
 /// then brought back: what became of it, or `null` when there was none.
 /// Of `options`, `who` and `grants` are read.
 pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!?stash.Restored {
+    return durability.toEnd(repo.refStore(), abortSteps, .{ gpa, io, repo, given });
+}
+
+fn abortSteps(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!?stash.Restored {
     var held: Granted = try .init(io, repo, given.grants);
     defer held.deinit(io);
     var options = given;
@@ -3881,6 +3898,10 @@ fn resetBranch(r: *Run, branch: []const u8, orig_head: Oid, log: []const u8) Err
 /// `.stored`, or `null` when there was none. Of `options`, `who` and
 /// the hooks of `grants` are read.
 pub fn quit(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!?stash.Restored {
+    return durability.toEnd(repo.refStore(), quitSteps, .{ gpa, io, repo, options });
+}
+
+fn quitSteps(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!?stash.Restored {
     var r = try loadBareRun(gpa, io, repo, options);
     defer freeRun(&r);
     const restored = try restoreAutostash(&r, false);

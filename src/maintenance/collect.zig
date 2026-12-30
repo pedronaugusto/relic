@@ -20,6 +20,7 @@ const Oid = hash.Oid;
 const fs = @import("../fs/fs.zig");
 const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
+const durability = @import("../refs/durability.zig");
 const config_mod = @import("../config/config.zig");
 const hooks_mod = @import("../hooks.zig");
 const rerere = @import("../merge/rerere.zig");
@@ -201,6 +202,10 @@ pub fn parsePrune(value: []const u8, clock: date.Context) Self.Error!Prune {
 
 /// git's `gc`, as `options` asks.
 pub fn collect(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), collectSteps, .{ gpa, io, repo, options });
+}
+
+fn collectSteps(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Report {
     var s = try Settings.read(repo, options.clock);
     if (options.prune) |p| s.prune = p;
     if (options.cruft) |c| s.cruft = c;

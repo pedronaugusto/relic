@@ -50,6 +50,7 @@ const safe_path = @import("../names.zig").path;
 const index_mod = @import("../index/index.zig");
 const config_mod = @import("../config/config.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const program = @import("../process.zig").program;
@@ -2256,6 +2257,10 @@ pub const UpdateOutcome = struct {
 /// and fails at the end. Anything else is what git dies on, and stops the
 /// update where it is.
 pub fn update(gpa: Allocator, io: Io, repo: *Repository, options: UpdateOptions) Self.Error!UpdateOutcome {
+    return durability.toEnd(repo.refStore(), updateSteps, .{ gpa, io, repo, options });
+}
+
+fn updateSteps(gpa: Allocator, io: Io, repo: *Repository, options: UpdateOptions) Self.Error!UpdateOutcome {
     var outcome: UpdateOutcome = .{};
     var own: Failed = .init(gpa);
     defer own.deinit();
@@ -2364,6 +2369,10 @@ fn updateOne(
     defer if (runner) |*r| r.deinit();
     const hooks: ?*hooks_mod.Runner = if (runner) |*r| r else null;
 
+    // The submodule's refs that are not known to be durable are told by the
+    // superproject's command, once every submodule is done.
+    var held = durability.hold(sub.refStore());
+    defer held.release();
     const moved = bring(arena, gpa, io, repo, &sub, item, hooks, options, outcome, failed) catch |err| {
         if (err == error.HookRejected) if (hooks) |r| hookStopped(options, display, &r.failure);
         return err;
@@ -2371,6 +2380,7 @@ fn updateOne(
     if (moved and options.recursive) {
         try updateIn(gpa, io, &sub, options, null, try arena.print("{s}/", .{display}), depth + 1, outcome, failed);
     }
+    try durability.settled(repo.refStore(), held.settle());
 }
 
 /// `failure`, unless no hook of its runner's stopped anything, as what
@@ -2823,6 +2833,8 @@ pub const Placing = struct {
         var runner: ?hooks_mod.Runner = if (options.hooks) |hook_options| try sub.hookRunner(io, options.programs orelse return error.ProgramsNotGranted, hook_options) else null;
         defer if (runner) |*r| r.deinit();
         const hooks: ?*hooks_mod.Runner = if (runner) |*r| r else null;
+        var held = durability.hold(sub.refStore());
+        defer held.release();
         // Again: the clone took its time, and the checkout writes over what
         // is there.
         if (try besideGit(arena, io, repo.workDirectory() orelse return error.BareRepository, placing.path)) |file| return refuse(options.refusal, placing.path, file, error.DirectoryNotEmpty);
@@ -2830,6 +2842,7 @@ pub const Placing = struct {
             if (err == error.HookRejected) if (hooks) |r| hookStopped(options, placing.path, &r.failure);
             return err;
         };
+        try durability.settled(repo.refStore(), held.settle());
         return switch (populated) {
             .cloned => .cloned,
             .reconnected => .reactivated,
@@ -3313,7 +3326,7 @@ pub const Mover = struct {
             .commit => |commit| commit,
             .none => unreachable,
         };
-        try m.checkoutIn(arena, io, &sub, from, target);
+        try m.checkoutToEnd(arena, io, &sub, from, target);
     }
 
     /// A submodule coming into being: its working tree connected to its
@@ -3348,7 +3361,13 @@ pub const Mover = struct {
         };
         var sub = try openSubmodule(m.gpa, io, m.repo, request.path, m.options.open);
         defer sub.deinit(io);
-        try m.checkoutIn(arena, io, &sub, null, target);
+        try m.checkoutToEnd(arena, io, &sub, null, target);
+    }
+
+    /// `checkoutIn`, whatever refs of the submodule are not known to be
+    /// durable: the superproject's command tells it once it is done.
+    fn checkoutToEnd(m: *Mover, arena: Allocator, io: Io, sub: *Repository, from: ?Oid, target: Target) MoveError!void {
+        return durability.settled(m.repo.refStore(), durability.toEnd(sub.refStore(), checkoutIn, .{ m, arena, io, sub, from, target }));
     }
 
     /// `read-tree --recurse-submodules` in the submodule, from `from` to
@@ -3522,6 +3541,10 @@ pub const BranchOptions = struct {
 /// the branch cannot be made its reason. Each submodule's branch is set up
 /// to track what the superproject's start is, as its own remotes map it.
 pub fn createBranches(gpa: Allocator, io: Io, repo: *Repository, inputs: branch_mod.Inputs, options: BranchOptions) Self.Error!void {
+    return durability.toEnd(repo.refStore(), createBranchesSteps, .{ gpa, io, repo, inputs, options });
+}
+
+fn createBranchesSteps(gpa: Allocator, io: Io, repo: *Repository, inputs: branch_mod.Inputs, options: BranchOptions) Self.Error!void {
     try branchesIn(gpa, io, repo, .{ .name = inputs.name, .start = inputs.start, .track = options.track }, options, true);
     try branchesIn(gpa, io, repo, .{ .name = inputs.name, .start = inputs.start, .track = options.track }, options, false);
 }
@@ -3603,7 +3626,8 @@ fn branchesIn(gpa: Allocator, io: Io, repo: *Repository, at: BranchesAt, options
         var runner = try lent_runner.ownRunner(io, &s.repo.?, options.hooks);
         defer if (runner) |*r| r.deinit();
         own.hooks = if (runner) |*r| r else null;
-        branchesIn(gpa, io, &s.repo.?, inner, own, false) catch |err| {
+        const made = durability.toEnd(s.repo.?.refStore(), branchesIn, .{ gpa, io, &s.repo.?, inner, own, false });
+        durability.settled(repo.refStore(), made) catch |err| {
             try lent_runner.takeFailure(&runner, options.hooks);
             return err;
         };

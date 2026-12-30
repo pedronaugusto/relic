@@ -38,6 +38,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const gitdate = @import("../text.zig").date;
@@ -1192,6 +1193,16 @@ pub fn copyForRewrite(
     rewrites: []const hooks_mod.Runner.Rewrite,
     options: RewriteOptions,
 ) Self.Error!void {
+    return durability.toEnd(repo.refStore(), copyForRewriteSteps, .{ gpa, io, repo, rewrites, options });
+}
+
+fn copyForRewriteSteps(
+    gpa: Allocator,
+    io: Io,
+    repo: *Repository,
+    rewrites: []const hooks_mod.Runner.Rewrite,
+    options: RewriteOptions,
+) Self.Error!void {
     if (rewrites.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1542,6 +1553,10 @@ fn pairPosition(pairs: []const Pair, obj: Oid) struct { index: usize, occupied: 
 /// one, moving the local ref unless there are conflicts. A side that names
 /// no commit is `error.NotACommit`.
 pub fn merge(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, options: MergeOptions) Self.Error!MergeOutcome {
+    return durability.toEnd(repo.refStore(), mergeSteps, .{ gpa, io, repo, remote_in, options });
+}
+
+fn mergeSteps(gpa: Allocator, io: Io, repo: *Repository, remote_in: []const u8, options: MergeOptions) Self.Error!MergeOutcome {
     const local_ref = try refFor(gpa, repo, options.ref);
     defer gpa.free(local_ref);
     const clock: gitdate.Context = .{ .now = gitdate.timestamp(options.who.when_secs), .local_offset_minutes = options.who.offset_minutes };
@@ -1781,6 +1796,10 @@ fn writeConflict(gpa: Allocator, io: Io, repo: *Repository, p: Pair, local_ref: 
 /// state removed. Returns the commit. `runner`'s `reference-transaction`
 /// hook is told of the local ref, then of what `mergeAbort` removes.
 pub fn mergeCommit(gpa: Allocator, io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!Oid {
+    return durability.toEnd(repo.refStore(), mergeCommitSteps, .{ gpa, io, repo, who, runner });
+}
+
+fn mergeCommitSteps(gpa: Allocator, io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!Oid {
     const kind = repo.objectFormat();
     const partial = (try repo.refStore().root().read(gpa, io, .notes_merge_partial)) orelse return error.NoMergeInProgress;
     const found = try repo.objectDatabase().read(io, partial);
@@ -1837,6 +1856,10 @@ pub fn mergeCommit(gpa: Allocator, io: Io, repo: *Repository, who: object.Signat
 /// stays, as git leaves it. `runner`'s `reference-transaction` hook is told
 /// of each ref's removal.
 pub fn mergeAbort(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Self.Error!void {
+    return durability.toEnd(repo.refStore(), mergeAbortSteps, .{ io, repo, runner });
+}
+
+fn mergeAbortSteps(io: Io, repo: *Repository, runner: ?*hooks_mod.Runner) Self.Error!void {
     try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_partial, runner);
     try repo.refStore().root().delete(repo.allocator(), io, .notes_merge_ref, runner);
     // The refs go first: without its files the merge could still be committed,

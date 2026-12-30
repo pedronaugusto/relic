@@ -40,6 +40,7 @@ const Kind = hash.Kind;
 const state_mod = @import("state.zig");
 const input = @import("input.zig");
 const undo = @import("undo.zig");
+const durability = @import("durability.zig");
 /// How a store's locks behave: see `state.Locks`.
 pub const Locks = state_mod.Locks;
 const packed_cache = @import("packed.zig");
@@ -277,10 +278,11 @@ pub const Store = struct {
     /// options: `git_dir` is that worktree's administrative directory,
     /// `worktrees/<id>`, or the common directory for the main worktree.
     /// It writes that worktree's own refs and logs, which this store
-    /// refuses. The directory is borrowed; release with `deinit`.
+    /// refuses. The directory is borrowed; release with `deinit`, before
+    /// this store.
     pub fn sibling(store: *const Store, git_dir: Io.Dir) Allocator.Error!Store {
         const d = store.state;
-        return Store.init(d.gpa, d.kind, git_dir, d.common_dir.get(), .{
+        const made = try Store.init(d.gpa, d.kind, git_dir, d.common_dir.get(), .{
             .format = d.format,
             .reftable = d.options,
             .shared = d.shared,
@@ -290,6 +292,8 @@ pub const Store = struct {
             .prefer_symlink_refs = d.symlink_refs,
             .objects = d.objects,
         });
+        made.state.debt = d.debt;
+        return made;
     }
 
     pub fn deinit(store: *Store) void {
@@ -1049,7 +1053,7 @@ pub const Store = struct {
         if (!isRefName(name)) return error.InvalidRefName;
         try ownWorktree(name);
         if (!(reflog.settled(log.policy, name) orelse try store.logExists(gpa, io, name))) return;
-        if (store.refFormat() == .reftable) return stack_engine.appendLog(gpa, io, store, .{ .name = name, .old = old, .new = new }, .{ .who = log.who, .message = log.message });
+        if (store.refFormat() == .reftable) return durability.settled(store, stack_engine.appendLog(gpa, io, store, .{ .name = name, .old = old, .new = new }, .{ .who = log.who, .message = log.message }));
         // The message a transaction would write: collapsed as git collapses it.
         const text = try reflog.normalizeMessage(gpa, log.message);
         defer gpa.free(text);
@@ -1186,7 +1190,7 @@ pub const Store = struct {
     pub fn createLog(store: *const Store, gpa: Allocator, io: Io, name: []const u8) TransactionError!void {
         if (!isRefName(name)) return error.InvalidRefName;
         try ownWorktree(name);
-        if (store.refFormat() == .reftable) return stack_engine.createLog(gpa, io, store, name);
+        if (store.refFormat() == .reftable) return durability.settled(store, stack_engine.createLog(gpa, io, store, name));
         return reflog.create(gpa, io, store.dirFor(name), name, store.sharedPermissions());
     }
 
@@ -1218,7 +1222,7 @@ pub const Store = struct {
         const name = options.name;
         const ref = names.checked(name, .ref) catch return error.InvalidRefName;
         try ownWorktree(name);
-        if (store.refFormat() == .reftable) return stack_engine.expireLog(gpa, io, store, keeper, options);
+        if (store.refFormat() == .reftable) return durability.settled(store, stack_engine.expireLog(gpa, io, store, keeper, options));
         const dir = store.dirFor(name);
         // The directories made for the lock of a packed ref go with it.
         defer removeEmptyParents(io, dir, ref);
@@ -1258,7 +1262,7 @@ pub const Store = struct {
     pub fn deleteLog(store: *const Store, gpa: Allocator, io: Io, name: []const u8) TransactionError!void {
         const ref = names.checked(name, .ref) catch return error.InvalidRefName;
         try ownWorktree(name);
-        if (store.refFormat() == .reftable) return stack_engine.deleteLog(gpa, io, store, name);
+        if (store.refFormat() == .reftable) return durability.settled(store, stack_engine.deleteLog(gpa, io, store, name));
         const dir = store.dirFor(name);
         try reflog.delete(gpa, io, dir, name);
         removeEmptyLogParents(io, dir, ref);
@@ -1383,7 +1387,7 @@ pub const Store = struct {
         if (try store.nameTaken(gpa, io, new, if (how == .rename) old else null)) return error.RefNameConflict;
         // git writes the table of a rename or a copy outside any ref
         // transaction, so no hook hears of it.
-        if (store.refFormat() == .reftable) return stack_engine.copyRef(gpa, io, store, .{ .old = old, .new = new, .delete_old = how == .rename }, log);
+        if (store.refFormat() == .reftable) return durability.settled(store, stack_engine.copyRef(gpa, io, store, .{ .old = old, .new = new, .delete_old = how == .rename }, log));
         return store.moveLoose(gpa, io, .{ .old = old, .new = new, .oid = orig, .how = how }, log, runner);
     }
 
@@ -1712,7 +1716,7 @@ pub const Store = struct {
         }
         // As a transaction does: no ref names an object a crash can take.
         if (store.objects()) |written| try written.sync(io);
-        if (store.refFormat() == .reftable) return stack_engine.writeInitial(gpa, io, store, sorted);
+        if (store.refFormat() == .reftable) return durability.settled(store, stack_engine.writeInitial(gpa, io, store, sorted));
 
         var buffer: [64 * 1024]u8 = undefined;
         var lock = try store.lockPacked(io, &buffer, .configured);
@@ -1769,7 +1773,7 @@ pub const Store = struct {
         for (sorted, 0..) |log, i| {
             if (i != 0 and std.mem.eql(u8, sorted[i - 1].name, log.name)) return error.DuplicateEdit;
         }
-        if (store.refFormat() == .reftable) return stack_engine.writeInitialLogs(gpa, io, store, sorted);
+        if (store.refFormat() == .reftable) return durability.settled(store, stack_engine.writeInitialLogs(gpa, io, store, sorted));
         for (sorted) |log| {
             try reflog.writeWhole(gpa, io, store.dirFor(log.name), .{ .ref = log.name, .entries = log.entries, .shared = store.sharedPermissions(), .sync = store.referenceSync() });
         }
@@ -2787,7 +2791,10 @@ pub const Transaction = struct {
     /// Another error after installation begins may leave a committed prefix;
     /// callers must reread every affected ref. `PublishedNotDurable` is
     /// none of those: every ref has moved, the hook has heard `committed`,
-    /// and only whether the move outlasts a power cut is not known. In a
+    /// and only whether the move outlasts a power cut is not known. While a
+    /// command of several steps runs over this store, or over one it is a
+    /// `sibling` of, the command returns that error in place of this, last;
+    /// of commands beside each other the last to end does. In a
     /// reftable every ref of a stack moves at once, when its list is
     /// replaced, and a compaction after it that fails is no error of the
     /// transaction's.
@@ -2806,14 +2813,12 @@ pub const Transaction = struct {
         tx.announced = false;
 
         if (tx.store.refFormat() == .reftable) {
-            const durable = if (stack_engine.commit(io, tx, log)) |_| true else |err| switch (err) {
-                error.PublishedNotDurable => false,
-                else => |e| return e,
-            };
+            const moved = stack_engine.commit(io, tx, log);
+            moved catch |err| if (err != error.PublishedNotDurable) return err;
             tx.finished = true;
             tx.releaseLocks(io);
             if (tx.hooks != null) tx.announceSettled(io, .committed, false);
-            return if (durable) {} else error.PublishedNotDurable;
+            return durability.settled(tx.store, moved);
         }
 
         // git's `files_transaction_finish`: updates first, so what they

@@ -45,6 +45,7 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const gitdate = @import("../text.zig").date;
@@ -1083,6 +1084,10 @@ fn startLine(w: *std.Io.Writer, args: []const []const u8) std.Io.Writer.Error!vo
 /// it, and where it refuses, the refs and the files stay, as git's do. Where
 /// a cancel ends that, the rest is removed without telling the hook.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, args: []const []const u8, options: Options) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), startSteps, .{ gpa, io, repo, args, options });
+}
+
+fn startSteps(gpa: Allocator, io: Io, repo: *Repository, args: []const []const u8, options: Options) Self.Error!Report {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
@@ -1204,6 +1209,10 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
 pub const MarkInputs = struct { state: []const u8, revs: []const []const u8 };
 
 pub fn mark(gpa: Allocator, io: Io, repo: *Repository, inputs: MarkInputs, options: Options) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), markSteps, .{ gpa, io, repo, inputs, options });
+}
+
+fn markSteps(gpa: Allocator, io: Io, repo: *Repository, inputs: MarkInputs, options: Options) Self.Error!Report {
     const state = inputs.state;
     const revs = inputs.revs;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1264,6 +1273,10 @@ fn applyState(c: *Ctx, t: *Terms, state: []const u8, revs: []const []const u8) E
 
 /// `git bisect next`.
 pub fn nextStep(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), nextStepSteps, .{ gpa, io, repo, options });
+}
+
+fn nextStepSteps(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Report {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
@@ -1278,6 +1291,10 @@ pub fn nextStep(gpa: Allocator, io: Io, repo: *Repository, options: Options) Sel
 /// `git bisect reset [<commit>]`: back to where the bisection started, or
 /// to `commit`, and every trace of it removed.
 pub fn reset(gpa: Allocator, io: Io, repo: *Repository, commit: ?[]const u8, options: Options) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), resetSteps, .{ gpa, io, repo, commit, options });
+}
+
+fn resetSteps(gpa: Allocator, io: Io, repo: *Repository, commit: ?[]const u8, options: Options) Self.Error!Report {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
@@ -1320,6 +1337,10 @@ pub fn log(gpa: Allocator, io: Io, repo: *Repository) Self.Error![]u8 {
 /// with nothing checked out, then the one a log records done again, nothing
 /// checked out but by its `start` and its end.
 pub fn replay(gpa: Allocator, io: Io, repo: *Repository, log_text: []const u8, options: Options) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), replaySteps, .{ gpa, io, repo, log_text, options });
+}
+
+fn replaySteps(gpa: Allocator, io: Io, repo: *Repository, log_text: []const u8, options: Options) Self.Error!Report {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
@@ -1398,6 +1419,10 @@ pub const RunOptions = struct {
 /// test, its exit status the verdict -- 0 good, 125 skip, 1 to 127 bad --
 /// until the first bad commit is found or only skipped ones are left.
 pub fn run(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u8, options: RunOptions) Self.Error!Report {
+    return durability.toEnd(repo.refStore(), runSteps, .{ gpa, io, repo, argv_in, options });
+}
+
+fn runSteps(gpa: Allocator, io: Io, repo: *Repository, argv_in: []const []const u8, options: RunOptions) Self.Error!Report {
     const programs = options.grants.programs orelse return error.ProgramsNotGranted;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();

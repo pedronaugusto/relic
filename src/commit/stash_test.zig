@@ -1729,3 +1729,39 @@ test "an autostash stopped at any rename leaves the work in the tree or on the l
     try testing.expect(untouched > 0);
     try testing.expect(listed > 0);
 }
+
+test "an autostash whose name cannot be made durable leaves the work in the tree and no name, in either ref format" {
+    try testgit.eachRefFormat(struct {
+        fn f(format: testgit.RefFormat) !void {
+            const gpa = testing.allocator;
+            const io = testing.io;
+            var fixture = try testgit.Repo.init(gpa, io, format.initArgs());
+            defer fixture.deinit();
+            try fixture.writeFile(io, "a.txt", "base\n");
+            try fixture.exec(io, &.{ "add", "." });
+            try fixture.exec(io, &.{ "commit", "-q", "-m", "base" });
+            try fixture.writeFile(io, "a.txt", "changed\n");
+            // Each sync of a directory fails in turn, until it succeeds.
+            var stopped: usize = 0;
+            var n: u32 = 1;
+            while (n < 50) : (n += 1) {
+                errdefer std.debug.print("directory sync {d}\n", .{n});
+                const faults = [_]airlock_testing.Plan.Entry{airlock_testing.fail(.sync_dir, n, airlock_testing.io_error)};
+                const seam = try airlock_testing.Seam.create(gpa, io, .{ .plan = &faults });
+                defer seam.destroy();
+                var repo = try Repository.open(gpa, seam.io(), fixture.dir, .{});
+                defer repo.deinit(seam.io());
+                if (stash.createAutostash(seam.io(), &repo, .{ .ref = .merge_autostash }, .{ .who = who, .grants = .none })) |made| {
+                    try testing.expect(made != null);
+                    break;
+                } else |err| try testing.expect(err != error.PublishedNotDurable);
+                stopped += 1;
+                try testing.expect(!try repo.refStore().root().exists(gpa, io, .merge_autostash));
+                const text = try fixture.readFile(io, "a.txt");
+                defer gpa.free(text);
+                try testing.expectEqualStrings("changed\n", text);
+            } else return error.TestUnexpectedResult;
+            try testing.expect(stopped > 0);
+        }
+    }.f);
+}

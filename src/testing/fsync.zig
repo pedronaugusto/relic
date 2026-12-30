@@ -425,3 +425,132 @@ test "whatever writes a ref, the names of the objects written before it are sync
         }
     }
 }
+
+const am = @import("../patch/am.zig");
+const branch = @import("../commit/branch.zig");
+const fetch_mod = @import("../transport/fetch.zig");
+const merging = @import("../commit/merging.zig");
+const object = @import("../object/object.zig");
+
+/// A command that moves refs and has more to do once they have moved.
+const Moving = enum {
+    merge,
+    am,
+    delete,
+    fetch,
+
+    const who: object.Signature = .{ .name = "t", .email = "t@example.com", .when_secs = testgit.fixture_date, .offset_minutes = 0 };
+
+    fn run(moving: Moving, io: Io, at: *testgit.Repo, mbox: []const u8) !void {
+        const gpa = testing.allocator;
+        var repo = try repo_mod.Repository.open(gpa, io, at.dir, .{});
+        defer repo.deinit(io);
+        switch (moving) {
+            .merge => _ = try merging.conclude(gpa, io, &repo, .{ .who = who, .grants = .none }),
+            .am => {
+                var outcome = try am.start(gpa, io, &repo, &.{mbox}, .{ .committer = who, .grants = .none });
+                outcome.deinit();
+            },
+            .delete => {
+                var outcome = try branch.delete(gpa, io, &repo, .{ .names = &.{ "topic", "side" } }, .{ .force = true, .hooks = null });
+                outcome.deinit();
+            },
+            .fetch => {
+                const path = try at.dir.realPathFileAlloc(testing.io, ".", gpa);
+                defer gpa.free(path);
+                var outcome = try fetch_mod.fetch(gpa, io, &repo, path, .{ .refspecs = &.{"refs/heads/*:refs/remotes/o/*"}, .tags = .none, .hooks = null, .who = who, .means = .none });
+                outcome.deinit();
+            },
+        }
+    }
+
+    /// Everything the command does is there, as a repository opened now
+    /// reads it. `HEAD` was at `before`.
+    fn expectDone(moving: Moving, at: *testgit.Repo, before: Oid) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        var repo = try repo_mod.Repository.open(gpa, io, at.dir, .{});
+        defer repo.deinit(io);
+        const store = repo.refStore();
+        switch (moving) {
+            .merge => {
+                const head = (try store.readOid(gpa, io, "refs/heads/main")) orelse return error.TestExpectedEqual;
+                try testing.expect(!head.eql(before));
+                try testing.expect(!try store.special().exists(io, .merge_head));
+                try expect.failure(error.FileNotFound, at.dir.access(io, ".git/MERGE_MSG", .{}));
+            },
+            .am => {
+                const under = try at.line(io, &.{ "rev-parse", "HEAD~2" });
+                defer gpa.free(under);
+                try testing.expect(before.eql(try Oid.parse(.sha1, under)));
+                try expect.failure(error.FileNotFound, at.dir.access(io, ".git/rebase-apply", .{}));
+            },
+            .delete => for ([_][]const u8{ "topic", "side" }) |name| {
+                const ref = try gpa.print("refs/heads/{s}", .{name});
+                defer gpa.free(ref);
+                const setting = try gpa.print("branch.{s}.remote", .{name});
+                defer gpa.free(setting);
+                try testing.expect(try store.readOid(gpa, io, ref) == null);
+                try testing.expect(repo.configuration().get(setting) == null);
+            },
+            .fetch => for ([_][]const u8{ "refs/remotes/o/main", "refs/remotes/o/side", "refs/remotes/o/topic" }) |name| {
+                try testing.expect(try store.readOid(gpa, io, name) != null);
+            },
+        }
+    }
+};
+
+test "a command whose moved refs may not outlast a power cut does all it has to, and says so last" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for (try testgit.refFormats(gpa, io)) |format| {
+        if (format == .reftable) break;
+    } else return error.SkipZigTest;
+    var fixture = try testgit.Repo.init(gpa, io, testgit.RefFormat.reftable.initArgs());
+    defer fixture.deinit();
+    try fixture.writeFile(io, "a", "one\n");
+    try fixture.writeFile(io, "b", "one\n");
+    try fixture.exec(io, &.{ "add", "-A" });
+    try fixture.exec(io, &.{ "commit", "-qm", "base" });
+    try fixture.exec(io, &.{ "checkout", "-qb", "topic" });
+    for ([_][]const u8{ "two\n", "three\n" }) |text| {
+        try fixture.writeFile(io, "a", text);
+        try fixture.exec(io, &.{ "commit", "-qam", "topic" });
+    }
+    try fixture.exec(io, &.{ "checkout", "-q", "main" });
+    try fixture.exec(io, &.{ "branch", "side" });
+    try fixture.writeFile(io, "b", "two\n");
+    try fixture.exec(io, &.{ "commit", "-qam", "main" });
+    for ([_][]const u8{ "branch.topic.remote", "branch.side.remote" }) |setting| try fixture.exec(io, &.{ "config", setting, "origin" });
+    const mbox = try fixture.run(io, &.{ "format-patch", "--stdout", "main..topic" });
+    defer gpa.free(mbox);
+    const head = try fixture.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    const before = try Oid.parse(.sha1, head);
+
+    for (std.enums.values(Moving)) |moving| {
+        errdefer std.debug.print("{t}\n", .{moving});
+        var start = try testgit.Repo.copyOf(gpa, io, &fixture);
+        defer start.deinit();
+        if (moving == .merge) try start.exec(io, &.{ "merge", "-q", "--no-commit", "topic" });
+        // Each sync of a directory fails in turn, until there is none left.
+        var told: usize = 0;
+        var nth: u32 = 1;
+        while (nth < 200) : (nth += 1) {
+            errdefer std.debug.print("directory sync {d}\n", .{nth});
+            var copy = try testgit.Repo.copyOf(gpa, io, &start);
+            defer copy.deinit();
+            const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, nth, seam.io_error)};
+            const h = try seam.Seam.create(gpa, io, .{ .plan = &failed });
+            defer h.destroy();
+            if (moving.run(h.io(), &copy, mbox)) |_| {} else |err| switch (err) {
+                error.PublishedNotDurable => told += 1,
+                // One before the refs move, which then stay.
+                else => continue,
+            }
+            try moving.expectDone(&copy, before);
+            if (h.count(.sync_dir) < nth) break;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(told > 0);
+    }
+}

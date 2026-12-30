@@ -34,6 +34,7 @@ const Io = std.Io;
 
 const hash = @import("../hash/hash.zig");
 const repo_mod = @import("../repo/repo.zig");
+const durability = @import("../refs/durability.zig");
 const head_mod = @import("../repo/head.zig");
 const config_mod = @import("../config/config.zig");
 const remote_mod = @import("../wire.zig").remote;
@@ -179,6 +180,10 @@ const Plan = struct {
 /// Fetch from `remote` -- a configured remote or a URL, or `null` for the
 /// current branch's -- and bring what was fetched into the current branch.
 pub fn pull(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, given: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), pullSteps, .{ gpa, io, repo, remote, given });
+}
+
+fn pullSteps(gpa: Allocator, io: Io, repo: *Repository, remote: ?[]const u8, given: Options) Self.Error!Outcome {
     var merge_held: Granted = try .init(io, repo, given.merge.grants);
     defer merge_held.deinit(io);
     var rebase_held: Granted = try .init(io, repo, given.rebasing.grants);

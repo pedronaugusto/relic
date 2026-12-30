@@ -41,6 +41,7 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const rev_walk = @import("../walk/walk.zig");
 const repo_mod = @import("../repo/repo.zig");
 const config_mod = @import("../config/config.zig");
@@ -152,6 +153,10 @@ pub const Outcome = struct {
 /// `git commit -m <message>`: run the hooks, write the tree the index
 /// describes and a commit of it, and move the branch `HEAD` is on.
 pub fn commit(io: Io, repo: *Repository, request: Request, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), commitSteps, .{ io, repo, request, options });
+}
+
+fn commitSteps(io: Io, repo: *Repository, request: Request, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostics);
     const gpa = repo.allocator();
     if (repo.workDirectory() == null) return error.BareRepository;

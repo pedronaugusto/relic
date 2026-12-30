@@ -30,6 +30,7 @@ const object = @import("../object/object.zig");
 test {
     _ = @import("input.zig");
     _ = @import("undo.zig");
+    _ = @import("durability.zig");
 }
 
 const who: object.Signature = .{ .name = "Fixture", .email = "fixture@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };

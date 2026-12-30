@@ -46,6 +46,7 @@ const pretty = @import("../pretty/pretty.zig");
 const index_mod = @import("../index/index.zig");
 const sparse_index = @import("../index/sparse_index.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const repo_mod = @import("../repo/repo.zig");
 const worktree = @import("../checkout/checkout.zig");
 const merge = @import("../merge/merge.zig");
@@ -549,6 +550,10 @@ const TreeEntry = worktree.TreeEntry;
 /// its `--continue`. The autostash of a merge goes on the list after the new
 /// stash, which is then `stash@{1}`. With `paths` all of it stays.
 pub fn push(io: Io, repo: *Repository, options: PushOptions) Self.Error!?Oid {
+    return durability.toEnd(repo.refStore(), pushSteps, .{ io, repo, options });
+}
+
+fn pushSteps(io: Io, repo: *Repository, options: PushOptions) Self.Error!?Oid {
     return save(io, repo, options, .push);
 }
 
@@ -1153,6 +1158,10 @@ pub fn apply(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Er
 /// `git stash pop stash@{n}`: apply, then drop the stash if nothing
 /// conflicted.
 pub fn pop(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Error!Applied {
+    return durability.toEnd(repo.refStore(), popSteps, .{ io, repo, n, options });
+}
+
+fn popSteps(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Error!Applied {
     const stash = try get(io, repo, n);
     var applied = try applyEntry(io, repo, stash, options);
     errdefer applied.deinit();
@@ -1164,6 +1173,10 @@ pub fn pop(io: Io, repo: *Repository, n: usize, options: ApplyOptions) Self.Erro
 
 /// Apply a stash commit, by name rather than by its place in the list.
 pub fn applyEntry(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions) Self.Error!Applied {
+    return durability.toEnd(repo.refStore(), applyEntrySteps, .{ io, repo, stash, options });
+}
+
+fn applyEntrySteps(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions) Self.Error!Applied {
     return bringBack(io, repo, stash, options, .asked);
 }
 
@@ -1567,6 +1580,10 @@ pub const DropOptions = struct {
 /// `reference-transaction` hook. The last stash dropped takes `refs/stash`
 /// with it, as `clear` does. Returns the commit dropped.
 pub fn drop(io: Io, repo: *Repository, n: usize, options: DropOptions) Self.Error!Oid {
+    return durability.toEnd(repo.refStore(), dropSteps, .{ io, repo, n, options });
+}
+
+fn dropSteps(io: Io, repo: *Repository, n: usize, options: DropOptions) Self.Error!Oid {
     const commit = blk: {
         var l = try list(io, repo);
         defer l.deinit();
@@ -1687,8 +1704,13 @@ pub const AutostashOptions = struct {
 /// as `push` has it. A ref at `place` must not be there already. Where
 /// the reset fails, nothing is left at `place`: the work is still where it
 /// was, or, with some of it reset, on the stash list as `autostash`. Where
-/// the name cannot be made durable, nothing is reset either.
+/// the name cannot be made durable, nothing is reset either: that is an
+/// error of the sync's, and `error.InputOutput` in a reftable.
 pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, given: AutostashOptions) Self.Error!?Oid {
+    return durability.toEnd(repo.refStore(), createAutostashSteps, .{ io, repo, place, given });
+}
+
+fn createAutostashSteps(io: Io, repo: *Repository, place: Autostash, given: AutostashOptions) Self.Error!?Oid {
     var held: granted.Granted = try .init(io, repo, given.grants);
     defer held.deinit(io);
     var options = given;
@@ -1711,9 +1733,14 @@ pub fn createAutostash(io: Io, repo: *Repository, place: Autostash, given: Autos
             defer tx.deinit(io);
             try tx.change(root.name(), .{ .direct = made }, .must_not_exist, .{ .no_deref = true });
             try tx.commit(io, null);
-            // A ref in a file is synced and its name is not, as git leaves
-            // it; this one alone names the work the reset takes away.
-            if (repo.refStore().refFormat() == .files and repo.refStore().referenceSync() != .none) fs.syncDirectory(io, repo.gitDirectory(), ".") catch |err| {
+            // This ref alone names the work the reset takes away. In a file
+            // it is synced and its name is not, as git leaves it; in a table
+            // the move above has said whether it is.
+            const named: fs.SyncError!void = switch (repo.refStore().refFormat()) {
+                .files => if (repo.refStore().referenceSync() != .none) fs.syncDirectory(io, repo.gitDirectory(), ".") else {},
+                .reftable => if (durability.isOwed(repo.refStore())) error.InputOutput else {},
+            };
+            named catch |err| {
                 giveUpAutostash(io, repo, place, made, options);
                 return err;
             };
@@ -1823,6 +1850,10 @@ pub const RestoreOptions = struct {
 /// where only its index has a content: `Restored.applied_and_stored`. `null`
 /// when there is none.
 pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: RestoreOptions) Self.Error!?Restored {
+    return durability.toEnd(repo.refStore(), restoreAutostashSteps, .{ io, repo, place, options });
+}
+
+fn restoreAutostashSteps(io: Io, repo: *Repository, place: Autostash, options: RestoreOptions) Self.Error!?Restored {
     const gpa = repo.allocator();
     const commit: Oid = switch (place) {
         .file => |sub_path| blk: {
@@ -1844,6 +1875,10 @@ pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: Re
 /// Bring back an autostash already taken from where it was kept, by its
 /// name, as `restoreAutostash` does: git's `apply_autostash_oid`.
 pub fn restoreStash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Self.Error!Restored {
+    return durability.toEnd(repo.refStore(), restoreStashSteps, .{ io, repo, commit, options });
+}
+
+fn restoreStashSteps(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Self.Error!Restored {
     const restored: Restored = if (options.apply) try applyAutostash(io, repo, commit, options) else .stored;
     if (restored != .applied) try store(io, repo, commit, .{ .who = options.who, .message = "autostash", .hooks = options.grants.hooks });
     return restored;

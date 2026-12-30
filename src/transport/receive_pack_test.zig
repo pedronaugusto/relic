@@ -22,6 +22,7 @@ const push_mod = @import("push.zig");
 const fetch_mod = @import("fetch.zig");
 const testnet = @import("../testing/net.zig");
 const shakedown = @import("shakedown");
+const seam = @import("airlock.testing");
 const pkt_line = @import("../codec.zig").pkt_line;
 const local = @import("local.zig");
 const receive_pack = @import("receive_pack.zig");
@@ -1348,6 +1349,55 @@ test "a request that ends before its commands do is refused whole, and one that 
         const listed = try target.line(io, &.{ "for-each-ref", "--format=%(refname)", "refs/heads" });
         defer gpa.free(listed);
         try testing.expectEqualStrings("refs/heads/a\nrefs/heads/b\nrefs/heads/main", listed);
+    }
+}
+
+test "a push whose refs moved and may not outlast a power cut is answered ok, with a warning" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for (try testgit.refFormats(gpa, io)) |format| {
+        if (format == .reftable) break;
+    } else return error.SkipZigTest;
+    var fixture = try testgit.Repo.init(gpa, io, testgit.RefFormat.reftable.initArgs());
+    defer fixture.deinit();
+    try fixture.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "one" });
+    for ([_][]const u8{ "a", "b" }) |name| try fixture.exec(io, &.{ "branch", name });
+    const tip = try fixture.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(tip);
+    for ([_][]const u8{ "report-status side-band-64k", "report-status side-band-64k atomic" }) |capabilities| {
+        var request: Io.Writer.Allocating = .init(gpa);
+        defer request.deinit();
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/a\x00{s}\n", .{ tip, zero, capabilities });
+        try pkt_line.print(&request.writer, "{s} {s} refs/heads/b\n", .{ tip, zero });
+        try pkt_line.flush(&request.writer);
+        // Each sync of a directory fails in turn, until there is none left.
+        var warned: usize = 0;
+        var nth: u32 = 1;
+        while (nth < 50) : (nth += 1) {
+            errdefer std.debug.print("{s}, directory sync {d}\n", .{ capabilities, nth });
+            var target = try testgit.Repo.copyOf(gpa, io, &fixture);
+            defer target.deinit();
+            const path = try target.dir.realPathFileAlloc(io, ".", gpa);
+            defer gpa.free(path);
+            const failed = [_]seam.Plan.Entry{seam.fail(.sync_dir, nth, seam.io_error)};
+            const h = try seam.Seam.create(gpa, io, .{ .plan = &failed });
+            defer h.destroy();
+            var remote = try local.Remote.open(gpa, h.io(), path, .{});
+            defer remote.deinit(h.io());
+            const report = try answered(gpa, h.io(), &remote, request.written());
+            defer gpa.free(report);
+            const warning = std.mem.find(u8, report, "may not outlast a power cut") != null;
+            const listed = try target.line(io, &.{ "for-each-ref", "--format=%(refname)", "refs/heads" });
+            defer gpa.free(listed);
+            const moved = std.mem.eql(u8, listed, "refs/heads/main");
+            for ([_][]const u8{ "ok refs/heads/a\n", "ok refs/heads/b\n" }) |ok| try expect.equal(moved, std.mem.find(u8, report, ok) != null);
+            if (warning) try testing.expect(moved);
+            warned += @intFromBool(warning);
+            if (h.count(.sync_dir) >= nth) continue;
+            try testing.expect(moved and !warning);
+            break;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(warned > 0);
     }
 }
 

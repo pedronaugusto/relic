@@ -36,6 +36,7 @@ const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
 const hooks = @import("../hooks.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const config_mod = @import("../config/config.zig");
 const remote_mod = @import("../wire.zig").remote;
 
@@ -311,6 +312,10 @@ pub const Renamed = struct {
 /// under the new name, and what is left under the old is the caller's to
 /// delete. No log is lost.
 pub fn rename(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, options: RenameOptions) Self.Error!Renamed {
+    return durability.toEnd(repo.refStore(), renameSteps, .{ gpa, io, repo, inputs, options });
+}
+
+fn renameSteps(gpa: Allocator, io: Io, repo: *Repository, inputs: RenameInputs, options: RenameOptions) Self.Error!Renamed {
     var kept: std.heap.ArenaAllocator = .init(gpa);
     defer kept.deinit();
     const arena = kept.allocator();
@@ -587,6 +592,10 @@ pub const Removed = struct {
 /// refs go and `config` after them, the task not canceled from the one to the
 /// other, so a call that fails between them can be made again.
 pub fn remove(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, options: RemoveOptions) Self.Error!Removed {
+    return durability.toEnd(repo.refStore(), removeSteps, .{ gpa, io, repo, name, options });
+}
+
+fn removeSteps(gpa: Allocator, io: Io, repo: *Repository, name: []const u8, options: RemoveOptions) Self.Error!Removed {
     var kept: std.heap.ArenaAllocator = .init(gpa);
     defer kept.deinit();
     const arena = kept.allocator();

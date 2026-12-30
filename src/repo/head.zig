@@ -22,6 +22,7 @@ const Io = std.Io;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const config_mod = @import("../config/config.zig");
 const hooks = @import("../hooks.zig");
 const repo_mod = @import("repo.zig");
@@ -132,7 +133,7 @@ pub fn advance(io: Io, repo: *Repository, from: Head, new: Oid, log: Log) Self.E
 
 /// Point `HEAD` straight at `new`, detaching it, with a line in its log.
 pub fn detach(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Self.Error!void {
-    return detachExpecting(io, repo, old, .{ .expected = .any, .new = new }, log);
+    return durability.toEnd(repo.refStore(), detachExpecting, .{ io, repo, old, MoveInputs{ .expected = .any, .new = new }, log });
 }
 
 /// `detach` as git's `reset_working_tree` makes it for a rebase: it expects
@@ -140,7 +141,7 @@ pub fn detach(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Self.Err
 /// then shows.
 pub fn detachFrom(io: Io, repo: *Repository, old: ?Oid, new: Oid, log: Log) Self.Error!void {
     const expected: refs_mod.Expected = if (log.hooks == null) .any else if (old) |oid| .{ .matches = oid } else .any;
-    return detachExpecting(io, repo, old, .{ .expected = expected, .new = new }, log);
+    return durability.toEnd(repo.refStore(), detachExpecting, .{ io, repo, old, MoveInputs{ .expected = expected, .new = new }, log });
 }
 
 fn detachExpecting(io: Io, repo: *Repository, old: ?Oid, inputs: MoveInputs, log: Log) Self.Error!void {
@@ -163,6 +164,10 @@ pub fn dropAutoMerge(io: Io, repo: *Repository, runner: ?*hooks.Runner) refs_mod
 /// what the branch holds; none for a branch not born yet, as git's
 /// `symbolic-ref` writes none.
 pub fn attach(io: Io, repo: *Repository, branch: []const u8, old: ?Oid, log: Log) Self.Error!void {
+    return durability.toEnd(repo.refStore(), attachSteps, .{ io, repo, branch, old, log });
+}
+
+fn attachSteps(io: Io, repo: *Repository, branch: []const u8, old: ?Oid, log: Log) Self.Error!void {
     var tx = repo.beginRefs(log.hooks);
     defer tx.deinit(io);
     try tx.update("HEAD", .{ .symbolic = branch }, .any);

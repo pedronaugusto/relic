@@ -14,6 +14,7 @@ const object = @import("../object/object.zig");
 const index_mod = @import("../index/index.zig");
 const FoldedNames = @import("../index/folded_names.zig").FoldedNames;
 const repo_mod = @import("../repo/repo.zig");
+const durability = @import("../refs/durability.zig");
 const checkout = @import("../checkout/checkout.zig");
 const Grants = @import("../repo/grants.zig").Grants;
 const hooks_mod = @import("../hooks.zig");
@@ -176,6 +177,10 @@ fn refuse(options: Options, path: []const u8, setting: []const u8, err: Self.Err
 /// submodule, or inside a repository the index has nothing of: git clones
 /// there and stages nothing.
 pub fn add(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: Options) Self.Error!Added {
+    return durability.toEnd(repo.refStore(), addSteps, .{ gpa, io, repo, url, options });
+}
+
+fn addSteps(gpa: Allocator, io: Io, repo: *Repository, url: []const u8, options: Options) Self.Error!Added {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();

@@ -60,6 +60,8 @@ pub const TransactionError = error{
     /// reftable could not be synced after it, so only whether that outlasts
     /// a power cut is not known. The operation is done: what follows it is
     /// still to be done, and nothing is to be taken back or tried again.
+    /// A command of several steps goes on past it and returns it last, with
+    /// everything done and what it would have returned released.
     PublishedNotDurable,
 } || ReadError || fs.CommitError || fs.LockError || reflog.AppendError ||
     Io.Dir.DeleteFileError || Io.Dir.CreateDirPathError || hooks.Error || Io.Dir.WriteFileError;

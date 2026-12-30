@@ -90,6 +90,7 @@ test {
     _ = @import("odb/odb.zig");
     _ = @import("odb/pack.zig");
     _ = @import("odb/rev_index.zig");
+    _ = @import("refs/durability.zig");
     _ = @import("refs/reftable/stack/cache.zig");
     _ = @import("refs/reftable/stack/transaction.zig");
     _ = @import("refs/reftable/table.zig");

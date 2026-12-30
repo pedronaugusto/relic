@@ -52,6 +52,7 @@ const config_mod = @import("../config/config.zig");
 const repo_mod = @import("../repo/repo.zig");
 const rev_parse = @import("../repo/rev_parse.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const diagnostic = @import("../report.zig").diagnostic;
 
 const Oid = hash.Oid;
@@ -240,6 +241,10 @@ pub const Outcome = struct {
 
 /// Cherry-pick `commits` in order onto `HEAD`.
 pub fn pick(gpa: Allocator, io: Io, repo: *Repository, commits: []const Oid, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), pickSteps, .{ gpa, io, repo, commits, options });
+}
+
+fn pickSteps(gpa: Allocator, io: Io, repo: *Repository, commits: []const Oid, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostics);
     try initConfig(repo);
     return start(gpa, io, repo, .pick, commits, options);
@@ -247,6 +252,10 @@ pub fn pick(gpa: Allocator, io: Io, repo: *Repository, commits: []const Oid, opt
 
 /// Revert `commits` in order.
 pub fn revert(gpa: Allocator, io: Io, repo: *Repository, commits: []const Oid, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), revertSteps, .{ gpa, io, repo, commits, options });
+}
+
+fn revertSteps(gpa: Allocator, io: Io, repo: *Repository, commits: []const Oid, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostics);
     try initConfig(repo);
     return start(gpa, io, repo, .revert, commits, options);
@@ -1082,6 +1091,10 @@ fn unresolved(err: commit_hooks_mod.StagedError) Error {
 /// commit what is staged for the one that stopped, then carry on with the
 /// rest of the sequence.
 pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), proceedSteps, .{ gpa, io, repo, options });
+}
+
+fn proceedSteps(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     diagnostic.reset(options.diagnostics);
     try initConfig(repo);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
@@ -1135,6 +1148,10 @@ fn requireIndexIsHead(r: *Replay) Error!void {
 
 /// Leave out the pick that stopped and carry on with the rest.
 pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), skipSteps, .{ gpa, io, repo, given });
+}
+
+fn skipSteps(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Error!Outcome {
     diagnostic.reset(given.diagnostics);
     try initConfig(repo);
     const action = (try inProgress(io, repo)) orelse return error.NoSequencerInProgress;
@@ -1162,6 +1179,10 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, given: Options) Self.Erro
 /// `HEAD` since the sequence last did, in which case `HEAD` is left where it
 /// is, as git leaves it. The state goes either way.
 pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: ResetOptions) Self.Error!void {
+    return durability.toEnd(repo.refStore(), abortSteps, .{ gpa, io, repo, given });
+}
+
+fn abortSteps(gpa: Allocator, io: Io, repo: *Repository, given: ResetOptions) Self.Error!void {
     try initConfig(repo);
     var options = given;
     options.target_name = null;
@@ -1182,6 +1203,10 @@ pub fn abort(gpa: Allocator, io: Io, repo: *Repository, given: ResetOptions) Sel
 /// merge's autostash goes on the stash list, by `who`. `runner`'s
 /// `reference-transaction` hook is told of the root refs removed.
 pub fn quit(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
+    return durability.toEnd(repo.refStore(), quitSteps, .{ io, repo, who, runner });
+}
+
+fn quitSteps(io: Io, repo: *Repository, who: object.Signature, runner: ?*hooks_mod.Runner) Self.Error!void {
     try initConfig(repo);
     try removeSequencerState(io, repo);
     try under_way.endAll(io, repo, .{ .who = who, .hooks = runner });
@@ -1228,6 +1253,16 @@ pub const ResetOptions = struct {
 /// never part of what is undone, `HEAD` moves there, `ORIG_HEAD` records
 /// where it was, and every trace of a command in progress goes.
 pub fn resetMerge(
+    gpa: Allocator,
+    io: Io,
+    repo: *Repository,
+    target: ?Oid,
+    options: ResetOptions,
+) Self.Error!void {
+    return durability.toEnd(repo.refStore(), resetMergeSteps, .{ gpa, io, repo, target, options });
+}
+
+fn resetMergeSteps(
     gpa: Allocator,
     io: Io,
     repo: *Repository,

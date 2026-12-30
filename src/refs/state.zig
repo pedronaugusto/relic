@@ -9,6 +9,7 @@ const refs = @import("value.zig");
 const stack = @import("reftable/stack/cache.zig");
 const packed_cache = @import("packed.zig");
 const policy = @import("reftable/stack/policy.zig");
+const durability = @import("durability.zig");
 
 /// The store's format, directories and caches: `Store.state`, private to it.
 pub const State = struct {
@@ -35,6 +36,10 @@ pub const State = struct {
     symlink_refs: bool = false,
     /// The objects the refs name, lent by the store's caller.
     objects: ?*refs.Peeler = null,
+    /// Its own debt, or for a store over another worktree that of the store
+    /// it was made from, which outlives it: one command moves refs of both.
+    debt: *durability.Debt,
+    own_debt: durability.Debt = .{},
 };
 
 /// A lock's wait as git's configuration counts it.
@@ -65,7 +70,7 @@ pub fn create(gpa: std.mem.Allocator, kind: hash.Kind, format: refs.Format, opti
         c.* = .init(gpa);
         break :blk c;
     } else null;
-    data.* = .{ .gpa = gpa, .git_dir = .of(git_dir), .common_dir = .of(common_dir), .kind = kind, .format = format, .options = options, .cache = cache, .packed_refs = packed_refs };
+    data.* = .{ .gpa = gpa, .git_dir = .of(git_dir), .common_dir = .of(common_dir), .kind = kind, .format = format, .options = options, .cache = cache, .packed_refs = packed_refs, .debt = &data.own_debt };
     return data;
 }
 

@@ -34,6 +34,7 @@ const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const odb_mod = @import("../odb/odb.zig");
 const repo_mod = @import("../repo/repo.zig");
+const durability = @import("../refs/durability.zig");
 const index_mod = @import("../index/index.zig");
 const rule_files = @import("../index/rule_files.zig");
 const sparse_index = @import("../index/sparse_index.zig");
@@ -423,6 +424,10 @@ fn applyOptionsFrom(a: Allocator, words: []const []const u8) Error!apply_mod.Opt
 /// `git am <mailboxes>`: start a session over the mails in `mailboxes`,
 /// each a mailbox's whole contents, and run it until it finishes or stops.
 pub fn start(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []const u8, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), startSteps, .{ gpa, io, repo, mailboxes, options });
+}
+
+fn startSteps(gpa: Allocator, io: Io, repo: *Repository, mailboxes: []const []const u8, options: Options) Self.Error!Outcome {
     if (repo.workDirectory() == null) return error.BareRepository;
     if ((try inProgress(io, repo))) return error.AmInProgress;
     // A rebase made the directory for its autostash.
@@ -1140,6 +1145,10 @@ fn rewriteDone(s: *Session) Error!void {
 /// `git am --continue`: commit what the index holds for the patch the
 /// session stopped at, and go on.
 pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), proceedSteps, .{ gpa, io, repo, options });
+}
+
+fn proceedSteps(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
     var mail_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1166,6 +1175,10 @@ pub fn proceed(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self
 /// `git am --skip`: drop the patch the session stopped at, putting the
 /// index and the working tree back to `HEAD`, and go on.
 pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
+    return durability.toEnd(repo.refStore(), skipSteps, .{ gpa, io, repo, options });
+}
+
+fn skipSteps(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!Outcome {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_instance.deinit();
     var mail_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1194,6 +1207,10 @@ pub fn skip(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Er
 /// `git am --abort`: put `HEAD`, the index and the working tree back where
 /// the session started, unless `HEAD` moved since it stopped, and end it.
 pub fn abort(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!void {
+    return durability.toEnd(repo.refStore(), abortSteps, .{ gpa, io, repo, options });
+}
+
+fn abortSteps(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.Error!void {
     if (!(try inProgress(io, repo))) return destroyStray(io, repo);
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();

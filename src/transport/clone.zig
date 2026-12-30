@@ -35,6 +35,7 @@ const builtin = @import("builtin");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const repo_mod = @import("../repo/repo.zig");
 const pack = @import("../odb/pack.zig");
 const fetch_pack = @import("../wire.zig").fetch_pack;
@@ -372,7 +373,7 @@ fn configureSubmodules(arena: Allocator, io: Io, repo: *Repository, settings: ?*
 /// `ref_format` as given, and one branch or every one as this clone
 /// decided for itself -- git hands its own `--[no-]single-branch` on, so a
 /// shallow submodule of a whole clone still takes every branch.
-fn updateSubmodules(gpa: Allocator, io: Io, repo: *Repository, settings: ?*const config_mod.Config, how: struct { filter: ?[]const u8, single_branch: bool }, options: Options) Error!void {
+fn updateSubmodules(gpa: Allocator, io: Io, repo: *Repository, settings: ?*const config_mod.Config, how: Below, options: Options) Error!void {
     var t: SubmoduleTransport = .init(.{
         .who = options.who,
         .means = options.means,
@@ -499,7 +500,9 @@ fn deepenAsked(options: Options) ?fetch_pack.Deepen {
 /// Clone `url` into `dir`, which must be empty, and return the new
 /// repository, open. A clone that fails or is canceled leaves `dir` empty
 /// again, until its refs are written and only the checkout is left: from
-/// there the repository is kept, as git's clone keeps it.
+/// there the repository is kept, as git's clone keeps it. So it is, whole,
+/// where `error.PublishedNotDurable` says its refs may not outlast a power
+/// cut: it is closed, and opens as any other.
 pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Options) Self.Error!Repository {
     // Before the repository exists, the caller's own configuration is what
     // git reads.
@@ -524,15 +527,12 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
     // remotes taken from the server's advertisement, as git's is.
     const auto_filter = if (options.filter) |spec| std.mem.eql(u8, spec, "auto") else false;
     const filter_spec: ?[]const u8 = if (options.filter) |spec| (if (auto_filter) "auto" else try partial.normalize(arena, spec)) else null;
-
-    // What `url.<base>.insteadOf` makes of the URL is where the clone goes;
-    // the URL as given is what the new configuration records, as git's
-    // does.
+    // Where `url.<base>.insteadOf` sends the clone. The new configuration
+    // records the URL as given, as git's does.
     const reached = (try rewriteUrl(arena, settings, url)) orelse url;
 
-    // A remote helper runs with the new repository's `GIT_DIR`, so the
-    // repository is made first for one, as git makes it: with the default
-    // hash, and `HEAD` moved once the helper says where.
+    // A remote helper runs with the new repository's `GIT_DIR`, so it is made
+    // first: with the default hash, and `HEAD` moved once the helper says where.
     var repo: Repository = undefined;
     var repo_made = false;
     errdefer if (repo_made) repo.deinit(io);
@@ -571,6 +571,8 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
         repo_made = true;
         runner = try hookRunner(gpa, io, &repo, settings, options);
     }
+    var held = durability.hold(repo.refStore());
+    defer held.release();
     try partial.storeAdvertised(io, &repo, session.promisorCreates(), session.promisorStores(), options.warnings);
     if (auto_filter and send_filter != null) send_filter = try filterTaken(arena, gpa, settings, &session);
 
@@ -608,15 +610,27 @@ pub fn clone(gpa: Allocator, io: Io, url: []const u8, dir: Io.Dir, asked: Option
     // The refs name the pack now: its `.keep` gives its entry back.
     try received.fetched.finish(io, options.warnings);
     if (options.dissociate) try reference.dissociate(gpa, io, &repo);
+    // Told last. The store is another once every level is read.
+    const durable = held.settle();
     if (hasUserConfig(options)) try readEveryLevel(gpa, io, dir, &repo, &runner, options);
     cloned = true;
 
     if (!options.bare and !options.separate_git_dir and options.checkout) if (head_commit) |commit| {
         try checkOutCloned(arena, gpa, io, &repo, &session, commit, send_filter != null, options);
-        if (runner) |*r| try postCheckout(gpa, io, &repo, r, options);
-        if (options.recurse_submodules != null) try updateSubmodules(gpa, io, &repo, settings, .{ .filter = filter_spec, .single_branch = single_branch }, options);
+        try followCheckout(gpa, io, &repo, if (runner) |*r| r else null, settings, .{ .filter = filter_spec, .single_branch = single_branch }, options);
     };
+    try durable;
     return repo;
+}
+
+/// How the submodules of a clone are cloned.
+const Below = struct { filter: ?[]const u8, single_branch: bool };
+
+/// What comes after the clone's checkout: its hook, and the submodules when
+/// `Options.recurse_submodules` asks for them.
+fn followCheckout(gpa: Allocator, io: Io, repo: *Repository, runner: ?*hooks_mod.Runner, settings: ?*const config_mod.Config, below: Below, options: Options) Error!void {
+    if (runner) |r| try postCheckout(gpa, io, repo, r, options);
+    if (options.recurse_submodules != null) try updateSubmodules(gpa, io, repo, settings, below, options);
 }
 
 /// What `recordRefs` writes the refs from.

@@ -207,7 +207,9 @@ that wrote them has returned:
 Where a finished update must outlast a power cut, keep the refs in reftable.
 `error.PublishedNotDurable` says that the refs of a reftable have moved and
 that the directory could not be synced after it: the operation is done, and
-whether it outlasts a power cut is not known.
+whether it outlasts a power cut is not known. A command of several steps, such
+as a merge, a fetch or a branch's deletion, returns it last, with every step
+done. A push served here is answered `ok`, with a warning.
 
 A repository just made by `Repository.create` is not durable yet, in either
 format: after a power cut it may be gone or incomplete, as after git's `init`.

@@ -1184,12 +1184,13 @@ pub const Server = struct {
                 cmd.error_string = try s.update(arena, cmd, &tx, head_ref);
             }
             if (!any) continue;
-            const failed = if (s.commitRefs(&tx)) false else |err| switch (err) {
+            const moved: ?Moved = s.commitRefs(&tx) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
-                else => true,
+                else => null,
             };
             try s.sendHookOutput();
-            if (failed) {
+            if (moved == .not_durable) try s.warnNotDurable();
+            if (moved == null) {
                 for (commands) |*cmd| cmd.error_string = "failed to update refs";
                 return;
             }
@@ -1208,12 +1209,13 @@ pub const Server = struct {
         var tx = s.remote.repo.beginRefs(if (s.runner) |*r| r else null);
         defer tx.deinit(s.io);
         var reported: []const u8 = "atomic push failure";
+        var moved: Moved = .durable;
         const failed = for (commands) |*cmd| {
             if (!cmd.processed() or cmd.proc_receive) continue;
             cmd.error_string = try s.update(arena, cmd, &tx, head_ref);
             if (!cmd.standing()) break true;
         } else blk: {
-            s.commitRefs(&tx) catch |err| {
+            moved = s.commitRefs(&tx) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 reported = "atomic transaction failed";
                 break :blk true;
@@ -1221,14 +1223,28 @@ pub const Server = struct {
             break :blk false;
         };
         try s.sendHookOutput();
+        if (moved == .not_durable) try s.warnNotDurable();
         if (!failed) return;
         for (commands) |*cmd| {
             if (cmd.standing()) cmd.error_string = reported;
         }
     }
 
-    fn commitRefs(s: *Server, tx: *refs_mod.Transaction) refs_mod.TransactionError!void {
-        try tx.commit(s.io, .{ .who = s.options.who, .message = "push", .policy = s.remote.repo.reflogPolicy() });
+    /// How refs that have moved are kept.
+    const Moved = enum { durable, not_durable };
+
+    /// `error.PublishedNotDurable` is a move all the same: the push goes on,
+    /// and the pusher is told with `warnNotDurable`.
+    fn commitRefs(s: *Server, tx: *refs_mod.Transaction) refs_mod.TransactionError!Moved {
+        tx.commit(s.io, .{ .who = s.options.who, .message = "push", .policy = s.remote.repo.reflogPolicy() }) catch |err| switch (err) {
+            error.PublishedNotDurable => return .not_durable,
+            else => |e| return e,
+        };
+        return .durable;
+    }
+
+    fn warnNotDurable(s: *Server) Self.Error!void {
+        try s.rpWarning("the refs have moved, and may not outlast a power cut", .{});
     }
 
     /// git's `update`: one command held to the rules and its hook, and

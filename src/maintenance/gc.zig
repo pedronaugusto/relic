@@ -12,6 +12,7 @@ const odb_mod = @import("../odb/odb.zig");
 const walk_commit = @import("../walk/commit.zig");
 const hooks_mod = @import("../hooks.zig");
 const refs_mod = @import("../refs/refs.zig");
+const durability = @import("../refs/durability.zig");
 const fs = @import("../fs/fs.zig");
 const ref_names = @import("../names.zig").ref;
 const repo_mod = @import("../repo/repo.zig");
@@ -149,6 +150,10 @@ const Settings = struct {
 /// a commit, or that cannot be read, keeps its entry. A cancel that lands
 /// in judging an entry is returned with that log and its ref unwritten.
 pub fn expireReflogs(gpa: Allocator, io: Io, repo: *Repository, options: ReflogExpireOptions) Self.Error!void {
+    return durability.toEnd(repo.refStore(), expireReflogsSteps, .{ gpa, io, repo, options });
+}
+
+fn expireReflogsSteps(gpa: Allocator, io: Io, repo: *Repository, options: ReflogExpireOptions) Self.Error!void {
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
