@@ -537,12 +537,12 @@ const Map = struct {
         var i: usize = 0;
         var buf: [8]u8 = undefined;
         while (i < cps.len) {
-            if (i + 1 < cps.len) if (m.encode.get(utf8Into(&buf, cps[i .. i + 2]))) |bytes| {
+            if (i + 1 < cps.len) if (m.encode.get(try utf8Into(&buf, cps[i .. i + 2]))) |bytes| {
                 try out.appendSlice(a, bytes);
                 i += 2;
                 continue;
             };
-            const bytes = m.encode.get(utf8Into(&buf, cps[i .. i + 1])) orelse return false;
+            const bytes = m.encode.get(try utf8Into(&buf, cps[i .. i + 1])) orelse return false;
             try out.appendSlice(a, bytes);
             i += 1;
         }
@@ -728,9 +728,9 @@ const Context = struct {
         var wbuf: [64]u8 = undefined;
         var in: [8]u8 = undefined;
         var mbuf: [64]u8 = undefined;
-        const theirs: ?[]const u8 = if (cx.apple) |apple| apple.write(utf8Into(&in, cps), &buf) else null;
+        const theirs: ?[]const u8 = if (cx.apple) |apple| apple.write(try utf8Into(&in, cps), &buf) else null;
         const mine: ?[]const u8 = if (try cx.map.write(cps, &cx.scratch, cx.a)) cx.scratch.items else null;
-        const musl: ?[]const u8 = if (cx.musl) |m| m.write(utf8Into(&in, cps), &mbuf) else null;
+        const musl: ?[]const u8 = if (cx.musl) |m| m.write(try utf8Into(&in, cps), &mbuf) else null;
         const windows: ?[]const u8 = if (cx.windows) |t| try t.write(cps, &wbuf) else null;
         if (same(theirs, mine) and same(theirs, windows)) {
             // A character alone: the tests write characters one at a time.
@@ -758,7 +758,7 @@ const Context = struct {
         const m = cx.musl orelse return;
         var in: [8]u8 = undefined;
         var mbuf: [64]u8 = undefined;
-        if (m.write(utf8Into(&in, &.{unmappable}), &mbuf) == null) return;
+        if (m.write(try utf8Into(&in, &.{unmappable}), &mbuf) == null) return;
         try cx.disputed_writes.append(cx.a, .{ .first = unmappable, .last = unmappable, .apple = false, .glibc = false, .musl = true, .windows = false });
     }
 
@@ -977,7 +977,7 @@ const Context = struct {
             std.mem.sortUnstable(u21, mark_list.items, {}, std.sort.asc(u21));
             for (bases.items) |b| for (mark_list.items) |m| {
                 var buf: [8]u8 = undefined;
-                try cx.addPair(&keys, try cx.a.dupe(u8, utf8Into(&buf, &.{ b, m })));
+                try cx.addPair(&keys, try cx.a.dupe(u8, try utf8Into(&buf, &.{ b, m })));
             };
         }
         return keys.items;
@@ -1254,13 +1254,13 @@ fn step(bytes: []u8) void {
 
 fn utf8Of(a: Allocator, cps: []const u21) ![]u8 {
     var buf: [8]u8 = undefined;
-    return a.dupe(u8, utf8Into(&buf, cps));
+    return a.dupe(u8, try utf8Into(&buf, cps));
 }
 
-fn utf8Into(buf: *[8]u8, cps: []const u21) []const u8 {
+/// `cps`, at most two, in UTF-8.
+fn utf8Into(buf: *[8]u8, cps: []const u21) ![]const u8 {
     var n: usize = 0;
-    // glint-ignore: Z026 -- at most two scalar values of four bytes each
-    for (cps) |cp| n += std.unicode.utf8Encode(cp, buf[n..]) catch unreachable;
+    for (cps) |cp| n += try std.unicode.utf8Encode(cp, buf[n..]);
     return buf[0..n];
 }
 

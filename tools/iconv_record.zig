@@ -285,10 +285,10 @@ fn single(t: Text) ?u21 {
     };
 }
 
-fn utf8Into(buf: *[8]u8, cps: []const u21) []const u8 {
+/// `cps`, at most two, in UTF-8.
+fn utf8Into(buf: *[8]u8, cps: []const u21) ![]const u8 {
     var n: usize = 0;
-    // glint-ignore: Z026 -- at most two scalar values of four bytes each
-    for (cps) |cp| n += std.unicode.utf8Encode(cp, buf[n..]) catch unreachable;
+    for (cps) |cp| n += try std.unicode.utf8Encode(cp, buf[n..]);
     return buf[0..n];
 }
 
@@ -420,7 +420,7 @@ pub fn recordTable(a: Allocator, w: *Io.Writer, c: Converter, l: Label) !void {
     while (cp <= lastWritten(l.wide)) : (cp += 1) {
         if (!isScalar(cp)) continue;
         var in: [8]u8 = undefined;
-        const s = c.write(utf8Into(&in, &.{cp}), &buf) orelse continue;
+        const s = c.write(try utf8Into(&in, &.{cp}), &buf) orelse continue;
         const got = try Bytes.of(s);
         if (cp < pair_below) writes[cp] = got;
         if (gbForm(s)) {
@@ -432,7 +432,7 @@ pub fn recordTable(a: Allocator, w: *Io.Writer, c: Converter, l: Label) !void {
     if (l.pairs) for (0..pair_below) |first_| for (pair_seconds) |second| {
         const first: u21 = @intCast(first_);
         var in: [8]u8 = undefined;
-        const got: ?Bytes = if (c.write(utf8Into(&in, &.{ first, second }), &buf)) |s| try Bytes.of(s) else null;
+        const got: ?Bytes = if (c.write(try utf8Into(&in, &.{ first, second }), &buf)) |s| try Bytes.of(s) else null;
         if (same(Bytes, got, concat(Bytes, &.{ writes[first], writes[second] }))) continue;
         if (got) |g| {
             if (g.len == 0) {
@@ -784,11 +784,11 @@ pub const Table = struct {
                             got = .{};
                         } else if (count == 1) {
                             const cp: u21 = @intCast(cps[0] + (key - first));
-                            got = try Text.of(utf8Into(&buf, &.{cp}));
+                            got = try Text.of(try utf8Into(&buf, &.{cp}));
                         } else {
                             var text: Text = .{};
                             for (cps[0..count]) |cp| {
-                                const s = utf8Into(&buf, &.{cp});
+                                const s = try utf8Into(&buf, &.{cp});
                                 @memcpy(text.bytes[text.len..][0..s.len], s);
                                 text.len += @intCast(s.len);
                             }
@@ -839,7 +839,7 @@ pub const Table = struct {
         while (cp <= lastWritten(t.wide)) : (cp += 1) {
             if (!isScalar(cp)) continue;
             var in: [8]u8 = undefined;
-            if (!sameSlice(try t.write(&.{cp}, &mine), c.write(utf8Into(&in, &.{cp}), &theirs))) {
+            if (!sameSlice(try t.write(&.{cp}, &mine), c.write(try utf8Into(&in, &.{cp}), &theirs))) {
                 std.log.warn("record: U+{X:0>4} writes otherwise", .{cp});
                 return error.RecordDiffers;
             }
@@ -847,7 +847,7 @@ pub const Table = struct {
         if (t.pairs_measured) for (0..pair_below) |first| for (pair_seconds) |second| {
             const cps = [2]u21{ @intCast(first), second };
             var in: [8]u8 = undefined;
-            if (!sameSlice(try t.write(&cps, &mine), c.write(utf8Into(&in, &cps), &theirs))) {
+            if (!sameSlice(try t.write(&cps, &mine), c.write(try utf8Into(&in, &cps), &theirs))) {
                 std.log.warn("record: U+{X:0>4} U+{X:0>4} writes otherwise", .{ cps[0], cps[1] });
                 return error.RecordDiffers;
             }

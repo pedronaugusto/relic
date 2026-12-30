@@ -470,27 +470,31 @@ fn isEmpty(io: Io, dir: Io.Dir) Self.Error!bool {
 /// Take what a clone that failed made out of `dir`, which held nothing when
 /// it began, as git's `remove_junk` does, which leaves a directory it was
 /// given there, empty. A cancel does not cut it short, and what cannot be
-/// removed is left.
+/// removed is left, and said to be.
 fn removeJunk(io: Io, dir: Io.Dir) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    // glint-ignore: Z026 -- the clone's error is the one reported; what cannot be removed is left
-    var listed = dir.openDir(io, ".", .{ .iterate = true }) catch return;
+    var listed = dir.openDir(io, ".", .{ .iterate = true }) catch |err| return junkStays(err);
     defer listed.close(io);
     // A removal may move the listing past an entry, so it is read again
     // until it gives none that goes; only so often, since a file system may
     // list what it has removed.
+    var kept: ?Io.Dir.DeleteTreeError = null;
     for (0..16) |_| {
         var removed = false;
+        kept = null;
         var it = listed.iterate();
-        // glint-ignore: Z026 -- the clone's error is the one reported; what cannot be listed is left
-        while (it.next(io) catch return) |entry| {
-            // glint-ignore: Z026 -- the clone's error is the one reported; what cannot be removed is left
-            listed.deleteTree(io, entry.name) catch continue;
-            removed = true;
+        while (it.next(io) catch |err| return junkStays(err)) |entry| {
+            if (listed.deleteTree(io, entry.name)) |_| removed = true else |err| kept = kept orelse err;
         }
-        if (!removed) return;
+        if (!removed) break;
     }
+    if (kept) |err| junkStays(err);
+}
+
+/// Say that something a clone that failed made is still there.
+fn junkStays(err: (Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.DeleteTreeError)) void {
+    std.log.scoped(.relic).warn("could not remove all that a clone that failed made: {t}", .{err});
 }
 
 /// The shallow history `--depth`, `--shallow-since` and `--shallow-exclude`

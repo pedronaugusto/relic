@@ -100,6 +100,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Pins aegis 0.7.0, airlock 0.11.0, almanac 0.3.0, cloak 0.27.0, conduit 0.14.0, ladar 0.2.0, parallax 0.6.0, reactor 0.13.0, strand 0.19.0, sweep 0.6.1, uplink 0.16.0, warp 0.8.0 and xenoglyph 0.8.0.
 - For development: `-Dref-formats` is `files` in ReleaseFast and `reftable` in the hardened run where it is not given; the hardened run sweeps the crashes of five operations, and ReleaseFast and the coverage build stop a merge or a rebase at one step in eleven.
 - A read of the refs in a reftable that others compact meanwhile goes back to `tables.list` after a pause that grows from 1 ms to 100 ms, for three seconds in all, as git does. A list that still names a table that is gone is `error.ReftableMissing` at the second look.
+- What an operation that fails or ends cannot remove or put back, a temporary file, a lock, what a clone made, the log of a ref, is said in a log line of the scope `relic`.
 
 ### Fixed
 

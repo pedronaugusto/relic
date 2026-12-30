@@ -1192,7 +1192,7 @@ pub fn compactIn(gpa: Allocator, io: Io, parent: Io.Dir, inputs: CompactInputs, 
     // process has open leaves it for the next compaction to find.
     cache.internal.closeUnclaimed(&stack, &.{});
     // The list no longer names these tables; one a platform will not remove is left for the next compaction.
-    for (stack.names[first .. last + 1]) |name| fs.removeLeftover(io, dir, name);
+    for (stack.names[first .. last + 1]) |name| fs.removeLeftoverOrLater(io, dir, name);
 }
 
 /// `Store.pack` over reftable, as git's `reftable_be_optimize`: the
@@ -1263,7 +1263,7 @@ fn clean(gpa: Allocator, io: Io, parent: Io.Dir, kind: Kind, options: Options) r
         };
         if (got < header.len or !std.mem.eql(u8, header[0..4], "REFT")) continue;
         if (std.mem.readInt(u64, header[16..24], .big) > max) continue;
-        fs.removeLeftover(io, dir, table);
+        fs.removeLeftoverOrLater(io, dir, table);
     }
 }
 

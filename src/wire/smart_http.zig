@@ -1883,10 +1883,12 @@ const Http = struct {
     fn responseInner(h: *Http) Error!*Io.Reader {
         if (h.write_error) |err| return err;
         if (h.streaming) |*s| {
-            // glint-ignore: Z026 -- `finishStreaming` says why it failed, or has the answer that came before
-            if (s.writer().writeAll(h.post.buffered())) |_| {} else |_| {}
-            h.post.end = 0;
-            try h.finishStreaming();
+            defer h.post.end = 0;
+            if (s.writer().writeAll(h.post.buffered())) |_| try h.finishStreaming() else |err| switch (err) {
+                // Its end says why the write failed, or has the answer that
+                // came before.
+                error.WriteFailed => try h.finishStreaming(),
+            }
         } else if (h.in_flight != null) {
             // Answered before the request was whole.
             h.post.end = 0;

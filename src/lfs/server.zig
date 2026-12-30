@@ -270,10 +270,11 @@ const Holdings = struct {
         var group: Io.Group = .init;
         defer group.cancel(io);
         for (1..@max(1, @min(at_once, h.objects.len))) |_| {
-            // glint-ignore: Z026 -- with no task to be had, this one asks for them all
-            group.concurrent(io, work, .{h}) catch |err| switch (err) {
-                error.ConcurrencyUnavailable => break,
+            // With no task to be had, this one asks for them all.
+            const alone = if (group.concurrent(io, work, .{h})) |_| false else |err| switch (err) {
+                error.ConcurrencyUnavailable => true,
             };
+            if (alone) break;
         }
         try h.work();
         try group.await(io);

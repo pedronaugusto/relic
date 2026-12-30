@@ -73,6 +73,28 @@ pub fn writeBody(w: *Io.Writer, name: []const u8, fully: bool) Io.Writer.Error!v
     }
 }
 
+/// `name` as a log line shows it, by `{f}`: as `write` has it with
+/// `core.quotePath` on, so that no byte of it is a control of a terminal's.
+pub fn forMessage(name: []const u8) ForMessage {
+    return .{ .name = name };
+}
+
+/// What `forMessage` returns.
+pub const ForMessage = struct {
+    /// The name as it is on the disk. Borrowed.
+    name: []const u8,
+
+    /// Write the name as `forMessage` says.
+    pub fn format(shown: ForMessage, w: *Io.Writer) Io.Writer.Error!void {
+        return write(w, shown.name, true);
+    }
+};
+
+test "a name in a log line has no control of a terminal's in it" {
+    var buf: [64]u8 = undefined;
+    try expect.equalSlices(u8, "a/b \"c\\033[2J\\303\\251\"", try std.mem.print(&buf, "{f} {f}", .{ forMessage("a/b"), forMessage("c\x1b[2J\xc3\xa9") }));
+}
+
 /// The width `write` gives `name`: its length, or the quoted length.
 pub fn quotedLen(name: []const u8, fully: bool) usize {
     if (!needsQuote(name, fully)) return name.len;

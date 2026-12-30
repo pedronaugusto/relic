@@ -17,6 +17,7 @@ const Self = @This();
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
+const c_quote = @import("../text.zig").c_quote;
 const decimal = @import("../text.zig").decimal;
 const encoding = @import("../text.zig").encoding;
 const airlock_mod = @import("airlock.testing");
@@ -1155,20 +1156,35 @@ fn baseStart(path: []const u8) usize {
 /// go, a temporary, a table a compaction replaced. It goes whether or not
 /// the task is canceled: a cancel waits for the task's next cancelation
 /// point. As with git's `unlink` there, a file the system will not let go
-/// stays, and its error is not the caller's.
+/// stays, and its error is not the caller's: a log line says so.
 pub fn removeLeftover(io: Io, dir: Io.Dir, name: []const u8) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    // glint-ignore: Z026 -- what the system will not let go stays, as git leaves it
-    dir.deleteFile(io, name) catch return;
+    deleteFile(io, dir, name) catch |err| saidToStay(name, err);
+}
+
+/// `removeLeftover` for a file that a later run finds and removes again: one
+/// that another process has open, which Windows keeps, is no news.
+pub fn removeLeftoverOrLater(io: Io, dir: Io.Dir, name: []const u8) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    deleteFile(io, dir, name) catch |err| if (err != error.FileBusy) saidToStay(name, err);
+}
+
+/// Say that a cleanup could not remove `name`. One that is gone already is
+/// no news.
+fn saidToStay(name: []const u8, err: (Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError || Io.Dir.DeleteDirError)) void {
+    switch (err) {
+        error.FileNotFound => {},
+        else => std.log.scoped(.relic).warn("could not remove {f}, which stays: {t}", .{ c_quote.forMessage(name), err }),
+    }
 }
 
 /// `removeLeftover` for a directory, which goes when it is empty.
-fn removeLeftoverDir(io: Io, dir: Io.Dir, name: []const u8) void {
+pub fn removeLeftoverDir(io: Io, dir: Io.Dir, name: []const u8) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    // glint-ignore: Z026 -- what the system will not let go stays, as in `removeLeftover`
-    dir.deleteDir(io, name) catch return;
+    disk_names.deleteDir(io, dir, name) catch |err| if (err != error.DirNotEmpty) saidToStay(name, err);
 }
 
 /// `removeLeftover` for what an operation that is ending without it made at
@@ -1176,8 +1192,7 @@ fn removeLeftoverDir(io: Io, dir: Io.Dir, name: []const u8) void {
 pub fn removeLeftoverTree(io: Io, dir: Io.Dir, name: []const u8) void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    // glint-ignore: Z026 -- what the system will not let go stays, as in `removeLeftover`
-    dir.deleteTree(io, name) catch return;
+    disk_names.deleteTree(io, dir, name) catch |err| saidToStay(name, err);
 }
 
 /// Removes the directory `sub_path` when it is empty, as git's rmdir whose
@@ -1768,8 +1783,7 @@ pub fn appendLines(io: Io, file: Io.File, lines: []const u8) AppendLinesError!vo
             // A cancel here would leave half a line: it waits.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
-            // glint-ignore: Z026 -- the write's error is the one to report
-            file.setLength(io, end) catch {};
+            file.setLength(io, end) catch |kept| std.log.scoped(.relic).warn("part of a line may stay at the end of a log that could not be written: {t}", .{kept});
             return err;
         };
     }

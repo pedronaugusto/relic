@@ -79,6 +79,7 @@ const Index = index_mod.Index;
 
 /// The ref every stash hangs from.
 const ref_names = @import("../names.zig").ref;
+const c_quote = @import("../text.zig").c_quote;
 const order = @import("../text.zig").order;
 const ref_name = ref_names.stash;
 
@@ -1778,18 +1779,19 @@ fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, optio
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     const now: ?Oid = save(io, repo, autostashPush(options), .create) catch null;
+    const at = c_quote.forMessage(switch (place) {
+        .file => |sub_path| sub_path,
+        .ref => |root| root.name(),
+    });
     if (now == null or !now.?.eql(made)) {
-        // glint-ignore: Z026 -- the reset's error is the one reported; the name stays, and the work with it
-        store(io, repo, made, .{ .who = options.who, .message = "autostash", .hooks = null }) catch return;
+        store(io, repo, made, .{ .who = options.who, .message = "autostash", .hooks = null }) catch |err|
+            return std.log.scoped(.relic).warn("the changes put aside are not on the stash list, and stay at {f}: {t}", .{ at, err });
     }
-    // glint-ignore: Z026 -- the reset's error is the one reported; a name left behind holds the same work
-    forgetAutostash(io, repo, place, .{ .made = made, .hooks = null }) catch return;
+    forgetAutostash(io, repo, place, .{ .made = made, .hooks = null }) catch |err|
+        return std.log.scoped(.relic).warn("{f} may stay, which names changes that were put aside: {t}", .{ at, err });
     // The directory made for the name, unless it holds anything else.
     switch (place) {
-        .file => |sub_path| if (std.Io.Dir.path.dirnamePosix(sub_path)) |parent| {
-            // glint-ignore: Z026 -- an empty directory left behind holds nothing
-            _ = fs.removeIfEmpty(io, repo.gitDirectory(), parent) catch return;
-        },
+        .file => |sub_path| if (std.Io.Dir.path.dirnamePosix(sub_path)) |parent| fs.removeLeftoverDir(io, repo.gitDirectory(), parent),
         .ref => {},
     }
 }

@@ -1145,12 +1145,15 @@ pub const Client = struct {
         var guard = c.said.acquireUncancelable(io);
         defer guard.deinit(io);
         const said = guard.value();
-        var w: Io.Writer = .fixed(&said.buf);
-        // glint-ignore: Z026 -- the buffer is full: what fits is the message
-        w.print(fmt, args) catch |err| switch (err) {
-            error.WriteFailed => {},
+        said.len = printCut(&said.buf, fmt, args).len;
+    }
+
+    /// `fmt` written with `args` into `buf`: as much of it as there is room for.
+    fn printCut(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+        var w: Io.Writer = .fixed(buf);
+        return if (w.print(fmt, args)) |_| w.buffered() else |err| switch (err) {
+            error.WriteFailed => w.buffered(),
         };
-        said.len = w.end;
     }
 
     fn fail(c: *Client, comptime fmt: []const u8, io: Io, args: anytype, err: ErrorNamespace.Error) ErrorNamespace.Error {
@@ -1914,7 +1917,6 @@ pub const Client = struct {
                 var owned = (o.store.open(io, &o.pointer) catch |err| return if (err == error.Canceled) error.Canceled else c.fail("{s}", io, .{@errorName(err)}, error.ConnectionFailed)) orelse
                     return c.fail("object {s} is not in the store", io, .{&o.pointer.oid}, error.HttpStatus);
                 defer owned.deinit(io);
-                const file = owned.borrow().*;
                 var outgoing = transport.begin(io, .{
                     .method = method,
                     .url = request_url,
@@ -1923,33 +1925,42 @@ pub const Client = struct {
                     .diagnostics = &UplinkExchange.state(ex).diagnostics,
                 }) catch |err| return c.clientFailed(io, &UplinkExchange.state(ex).diagnostics, err, request_url);
                 defer outgoing.deinit(io);
-                var chunk: [64 * 1024]u8 = undefined;
-                var fr = lfs_input.stream(io, file, &.{});
-                const object_end: aegis.io.ReadEnd = .fromFile(&fr);
-                var left = o.pointer.size;
-                while (left > 0) {
-                    const want: usize = @intCast(@min(left, chunk.len));
-                    const n = object_end.reader().readSliceShort(chunk[0..want]) catch |err| switch (object_end.settle(err)) {
-                        error.Canceled => return error.Canceled,
-                        error.ReadFailed => return c.fail("upload: reading the object", io, .{}, error.ConnectionFailed),
-                    };
-                    if (n == 0) return c.fail("upload: the object is shorter than its pointer", io, .{}, error.ConnectionFailed);
+                const finished = if (c.writeObject(io, &outgoing, owned.borrow().*, request)) |_| outgoing.finish(io) else |err| switch (err) {
                     // A write that failed is `finish`'s to answer: by the
                     // server's answer where one came before it, or by its
                     // reason, a cancel among them.
-                    // glint-ignore: Z026 -- `finish` returns why the write failed
-                    outgoing.writer().writeAll(chunk[0..n]) catch break;
-                    left -= n;
-                    if (request.sent) |count| count.* += n;
-                    if (request.on_bytes) |cb| cb.add(n);
-                    // Answered without the rest: it is not read for nothing.
-                    if (outgoing.answered()) break;
-                }
-                UplinkExchange.state(ex).response = outgoing.finish(io) catch |err| return c.clientFailed(io, &UplinkExchange.state(ex).diagnostics, err, request_url);
+                    error.WriteFailed => outgoing.finish(io),
+                    else => |e| return e,
+                };
+                UplinkExchange.state(ex).response = finished catch |err| return c.clientFailed(io, &UplinkExchange.state(ex).diagnostics, err, request_url);
             },
         }
         ex.in_flight = true;
         return ex;
+    }
+
+    /// Write the object `request` sends, `file`, as the body of `outgoing`:
+    /// the whole of it, or what goes before the server answers without the
+    /// rest. Why a write failed is known to `outgoing.finish`.
+    fn writeObject(c: *Client, io: Io, outgoing: *uplink.Outgoing, file: Io.File, request: Request) (ErrorNamespace.Error || Io.Writer.Error)!void {
+        var chunk: [64 * 1024]u8 = undefined;
+        var fr = lfs_input.stream(io, file, &.{});
+        const object_end: aegis.io.ReadEnd = .fromFile(&fr);
+        var left = request.body.object.pointer.size;
+        while (left > 0) {
+            const want: usize = @intCast(@min(left, chunk.len));
+            const n = object_end.reader().readSliceShort(chunk[0..want]) catch |err| switch (object_end.settle(err)) {
+                error.Canceled => return error.Canceled,
+                error.ReadFailed => return c.fail("upload: reading the object", io, .{}, error.ConnectionFailed),
+            };
+            if (n == 0) return c.fail("upload: the object is shorter than its pointer", io, .{}, error.ConnectionFailed);
+            try outgoing.writer().writeAll(chunk[0..n]);
+            left -= n;
+            if (request.sent) |count| count.* += n;
+            if (request.on_bytes) |cb| cb.add(n);
+            // Answered without the rest: it is not read for nothing.
+            if (outgoing.answered()) return;
+        }
     }
 
     /// Send `ex`'s request with a body given whole, and read its answer's head.

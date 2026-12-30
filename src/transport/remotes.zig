@@ -31,6 +31,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const c_quote = @import("../text.zig").c_quote;
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -522,20 +523,18 @@ const Moving = struct {
     }
 
     /// The logs this call wrote taken away again, and those that stood in
-    /// their place put back, as far as that goes.
+    /// their place put back; one that will not go or come back is said.
     fn dropLogs(m: *Moving, io: Io) void {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         for (m.made.items) |name| {
-            // glint-ignore: Z026 -- the rename's own error is the one to report
-            m.store.deleteLog(m.gpa, io, name) catch {};
+            m.store.deleteLog(m.gpa, io, name) catch |err| std.log.scoped(.relic).warn("could not remove the log of {f}: {t}", .{ c_quote.forMessage(name), err });
         }
         for (m.stood.items) |log| {
             const touched = for (m.made.items) |name| {
                 if (std.mem.eql(u8, name, log.name)) break true;
             } else false;
-            // glint-ignore: Z026 -- the rename's own error is the one to report
-            if (touched) m.store.writeInitialLogs(m.gpa, io, &.{log}) catch {};
+            if (touched) m.store.writeInitialLogs(m.gpa, io, &.{log}) catch |err| std.log.scoped(.relic).warn("could not put the log of {f} back: {t}", .{ c_quote.forMessage(log.name), err });
         }
     }
 };

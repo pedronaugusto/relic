@@ -1197,8 +1197,8 @@ fn startWith(c: *Ctx, t: *Terms, args: []const []const u8) Error!Step {
     try c.appendLog(log_line.written());
     // A bisection that cannot go on is not left half started.
     return autoNext(c, t.*) catch |err| {
-        // glint-ignore: Z026 -- the start's own error is the one to report
-        undo.takeBack(c.io, c.options.grants.hooks, Unstart{ .c = c }) catch {};
+        undo.takeBack(c.io, c.options.grants.hooks, Unstart{ .c = c }) catch |kept|
+            std.log.scoped(.relic).warn("could not take back the bisection that did not start: {t}", .{kept});
         return err;
     };
 }

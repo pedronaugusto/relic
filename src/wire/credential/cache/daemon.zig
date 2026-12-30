@@ -235,8 +235,8 @@ pub const Daemon = struct {
         fn end(p: *Pending, io: Io) void {
             var task = p.task orelse return;
             p.task = null;
-            // glint-ignore: Z026 -- an accept canceled or failed has no client to let go, and the daemon is ending
-            var stream = task.cancel(io) catch return;
+            // One canceled, as this one is, or failed has no client.
+            var stream = (task.cancel(io) catch null) orelse return;
             stream.deinit(io);
         }
     };

@@ -597,16 +597,13 @@ const Run = struct {
 
     /// Say something to the calling task: through the queue from a worker,
     /// or straight to the caller's `Progress` when this is the calling task.
-    /// A calling task that was canceled hears nothing more.
+    /// A calling task that was canceled closes the queue: it hears nothing
+    /// more, and no worker begins another object.
     fn say(r: *Run, event: Event) void {
-        if (r.events) |q| {
-            // glint-ignore: Z026 -- closed by a calling task that was canceled, which hears nothing more
-            q.putOneUncancelable(r.io(), event) catch |err| switch (err) {
-                error.Closed => {},
-            };
-            return;
-        }
-        r.hear(event);
+        const q = r.events orelse return r.hear(event);
+        q.putOneUncancelable(r.io(), event) catch |err| switch (err) {
+            error.Closed => r.setFatal(error.Canceled),
+        };
     }
 
     fn hear(r: *Run, event: Event) void {

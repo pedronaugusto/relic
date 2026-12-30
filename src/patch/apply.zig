@@ -31,6 +31,7 @@ const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const input = @import("input.zig");
+const c_quote = @import("../text.zig").c_quote;
 const ctype = @import("../text.zig").ctype;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -2144,12 +2145,23 @@ fn putBack(st: *State) void {
     const wt = st.workTree() orelse return;
     const protection = st.io.swapCancelProtection(.blocked);
     defer _ = st.io.swapCancelProtection(protection);
-    // glint-ignore: Z026 -- the write's error is the one reported; a file that will not go stays
-    while (st.created.pop()) |created| takeBack(st, wt, created) catch continue;
-    while (st.aside.pop()) |aside| restore(st, wt, aside) catch {
-        const kept = aside.kept orelse continue;
-        // glint-ignore: Z026 -- no memory to say where the old file is; the write's error is reported
-        if (st.options.diagnostics) |d| d.add(kept, .old_file_kept_here) catch continue;
+    while (st.created.pop()) |created| takeBack(st, wt, created) catch |err|
+        std.log.scoped(.relic).warn("{f}, which a patch that failed made, stays: {t}", .{ c_quote.forMessage(created.path.bytes), err });
+    while (st.aside.pop()) |aside| restore(st, wt, aside) catch |err| {
+        const kept = aside.kept orelse {
+            std.log.scoped(.relic).warn("could not make the directory {f} again: {t}", .{ c_quote.forMessage(aside.old.bytes), err });
+            continue;
+        };
+        if (!diagnosed(st, kept)) std.log.scoped(.relic).warn("could not put {f} back, which is kept at {f}: {t}", .{ c_quote.forMessage(aside.old.bytes), c_quote.forMessage(kept), err });
+    };
+}
+
+/// Whether the caller's diagnostics say that an old file is at `kept`: there
+/// may be none, or no memory for it.
+fn diagnosed(st: *State, kept: []const u8) bool {
+    const d = st.options.diagnostics orelse return false;
+    return if (d.add(kept, .old_file_kept_here)) |_| true else |err| switch (err) {
+        error.OutOfMemory => false,
     };
 }
 
