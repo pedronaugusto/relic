@@ -359,7 +359,8 @@ pub const Options = struct {
     /// Where a refusal writes the path that caused it.
     blocked: ?*three_way.Blocked = null,
     /// The files a merge stopped before it was in the index could not put
-    /// back, which hold what the merge wrote or are gone: caller-owned.
+    /// back, which hold what the merge wrote or are gone, or were written
+    /// again under a `.gitattributes` it could not: caller-owned.
     not_put_back: ?*three_way.NotPutBack = null,
     /// Stage what a recorded resolution resolves: `--rerere-autoupdate`,
     /// `--no-rerere-autoupdate`, or `rerere.autoUpdate` when `null`.

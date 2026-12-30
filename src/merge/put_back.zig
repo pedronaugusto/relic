@@ -13,7 +13,8 @@ const Odb = @import("../odb/odb.zig").Odb;
 const Repository = @import("../repo/repo.zig").Repository;
 const Grants = @import("../repo/grants.zig").Grants;
 
-/// The files a stopped merge could not put back.
+/// The files a stopped merge could not put back, those among them that it
+/// wrote again under a `.gitattributes` it could not.
 pub const NotPutBack = struct {
     pub const Error = error{};
 
@@ -97,8 +98,8 @@ pub const Touched = struct {
     pub fn putBack(t: *Touched, io: Io, repo: *Repository, grants: Grants, left: ?*NotPutBack) void {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        // glint-ignore: Z026 -- the merge's error is the one reported; with no rules to write by, every path stays listed, for `left`
-        t.putEach(io, repo, grants) catch {};
+        // With no rules to write by every path stays listed, for `left`.
+        t.putEach(io, repo, grants) catch |err| std.log.scoped(.relic).warn("nothing a stopped merge changed could be put back: {t}", .{err});
         const out = left orelse return;
         // The list goes over whole: there may be no memory to copy it.
         for (out.paths.items) |path| out.gpa.free(path);
@@ -132,23 +133,51 @@ pub const Touched = struct {
 
         // All that goes does so before anything returns: a directory the
         // merge made gives way to a file, and where its `.gitattributes` were,
-        // the index's say how each file is written, in whatever order.
-        for (t.paths.items, t.was.items) |path, was| {
-            // glint-ignore: Z026 -- what did not go is found standing below, and stays listed
-            takeAway(io, wt, rules, path, was) catch continue;
+        // the index's say how each file is written, in whatever order. What
+        // did not go is found standing below, but a `.gitattributes` that did
+        // not still rules what is written: those come first in the list.
+        var ruling: usize = 0;
+        for (0..t.paths.items.len) |i| {
+            const went = if (takeAway(io, wt, rules, t.paths.items[i], t.was.items[i])) |_| true else |_| !(stands(io, wt, t.paths.items[i]) catch true);
+            if (went or !isAttributes(t.paths.items[i])) continue;
+            std.mem.swap([]u8, &t.paths.items[i], &t.paths.items[ruling]);
+            std.mem.swap(Was, &t.was.items[i], &t.was.items[ruling]);
+            ruling += 1;
         }
         const back: Back = .{ .gpa = t.gpa, .wt = .of(wt), .db = db, .conv = &conv, .rules = rules };
         var kept: usize = 0;
-        for (t.paths.items, t.was.items) |path, was| {
+        for (t.paths.items, t.was.items, 0..) |path, was, i| {
             // The merge's error is the one reported; the path stays listed, for `left`.
-            if (back.bring(io, path, was)) |_| t.gpa.free(path) else |_| {
-                t.paths.items[kept] = path;
-                t.was.items[kept] = was;
-                kept += 1;
+            // What was written by the merge's own rules may not be what was
+            // there; the files with those rules stay listed, at the front.
+            const there = if (back.bring(io, path, was)) |brought|
+                i >= ruling and (brought == .as_it_was or !ruledByAny(t.paths.items[0..ruling], path))
+            else |_|
+                false;
+            if (there) {
+                t.gpa.free(path);
+                continue;
             }
+            t.paths.items[kept] = path;
+            t.was.items[kept] = was;
+            kept += 1;
         }
         t.paths.shrinkRetainingCapacity(kept);
         t.was.shrinkRetainingCapacity(kept);
+    }
+
+    fn isAttributes(path: []const u8) bool {
+        return std.mem.eql(u8, Io.Dir.path.basenamePosix(path), ".gitattributes");
+    }
+
+    /// Whether one of `attributes`, paths of `.gitattributes` files, says how
+    /// the file at `path` is written: one of its directory, or of one above.
+    fn ruledByAny(attributes: []const []u8, path: []const u8) bool {
+        for (attributes) |rules| {
+            const dir = Io.Dir.path.dirnamePosix(rules) orelse return true;
+            if (path.len > dir.len and path[dir.len] == '/' and std.mem.startsWith(u8, path, dir)) return true;
+        }
+        return false;
     }
 
     /// Take away what the merge put at `path` where nothing was, and a
@@ -157,7 +186,7 @@ pub const Touched = struct {
         switch (was) {
             .nothing => try worktree.removeEntry(io, wt, path, rules.protect),
             .no_submodule => try removeSubmodule(io, wt, rules, path),
-            .entry => if (std.mem.eql(u8, Io.Dir.path.basenamePosix(path), ".gitattributes")) try worktree.removeEntry(io, wt, path, rules.protect),
+            .entry => if (isAttributes(path)) try worktree.removeEntry(io, wt, path, rules.protect),
             .entry_if_gone, .ignored, .ignored_under => {},
         }
     }
@@ -170,18 +199,20 @@ pub const Touched = struct {
         conv: *convert.Session,
         rules: worktree.Rules,
 
+        const Brought = enum { as_it_was, written };
+
         /// See that `path` holds what was there, written again where it is
         /// in the index.
-        fn bring(b: *const Back, io: Io, path: []const u8, was: Was) Failed!void {
+        fn bring(b: *const Back, io: Io, path: []const u8, was: Was) Failed!Brought {
             const wt = b.wt.get();
             const blob = switch (was) {
-                .nothing, .no_submodule => return if (try stands(io, wt, path)) error.Lost,
+                .nothing, .no_submodule => return if (try stands(io, wt, path)) error.Lost else .as_it_was,
                 .entry => |blob| blob,
-                .entry_if_gone => |blob| if (try stands(io, wt, path)) return else blob,
-                .ignored => return if (!try stands(io, wt, path)) error.Lost,
+                .entry_if_gone => |blob| if (try stands(io, wt, path)) return .as_it_was else blob,
+                .ignored => return if (try stands(io, wt, path)) .as_it_was else error.Lost,
                 .ignored_under => |stat| {
                     const found = if (try worktree.realLeadingPath(io, wt, path)) try fs.statAt(io, wt, path) else null;
-                    return if (found != null and std.meta.eql(found.?.stat, stat)) {} else error.Lost;
+                    return if (found != null and std.meta.eql(found.?.stat, stat)) .as_it_was else error.Lost;
                 },
             };
             if (blob.mode != .gitlink and try worktree.realLeadingPath(io, wt, path)) {
@@ -189,6 +220,7 @@ pub const Touched = struct {
                 if (found != null and found.?.kind == .directory) try worktree.removeEmptyTree(io, wt, path);
             }
             _ = try worktree.writeEntry(b.gpa, io, wt, .{ .db = b.db, .conv = b.conv, .path = path, .mode = blob.mode, .oid = blob.oid, .rules = b.rules });
+            return .written;
         }
     };
 

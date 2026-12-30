@@ -3,6 +3,7 @@
 //! way in both, and what each leaves for whoever finishes it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const Io = std.Io;
@@ -961,4 +962,43 @@ test "a submodule's directory with something in it by the time the merge is stop
     try expect.equalSlices(u8, "libs/full", left.paths.items[0]);
     try git.dir.access(io, "libs/full/kept", .{});
     try expect.failure(error.FileNotFound, git.dir.access(io, "libs/empty", .{}));
+}
+
+test "a file written again by the rules of a merge whose .gitattributes will not go is named with it" {
+    // A directory that takes no change stops neither Windows nor root.
+    if (builtin.target.os.tag == .windows or std.c.getuid() == 0) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    const names = [_][]const u8{ "a.txt", "shut/in/a.txt", "shut/.gitattributes", "shutter/a.txt" };
+    for (names) |name| try git.writeFile(io, name, if (std.mem.endsWith(u8, name, ".txt")) "ours\n" else "*.txt text eol=lf\n");
+    try git.exec(io, &.{ "add", "-A" });
+    try git.exec(io, &.{ "commit", "-q", "-m", "base" });
+    for (names) |name| try git.writeFile(io, name, if (std.mem.endsWith(u8, name, ".txt")) "theirs\n" else "*.txt text eol=crlf\n");
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var touched: put_back.Touched = .init(gpa);
+    defer touched.deinit();
+    {
+        var index = try repo.openIndex(io);
+        defer index.deinit();
+        for (names) |name| {
+            const entry = index.find(name).?;
+            try touched.note(name, .{ .entry = .{ .mode = entry.mode, .oid = entry.oid } });
+        }
+    }
+    try git.dir.setFilePermissions(io, "shut", .fromMode(0o555), .{});
+    defer git.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
+    var left: three_way.NotPutBack = .init(gpa);
+    defer left.deinit();
+    touched.putBack(io, &repo, .none, &left);
+    try expect.equal(2, left.paths.items.len);
+    try expect.equalSlices(u8, "shut/.gitattributes", left.paths.items[0]);
+    try expect.equalSlices(u8, "shut/in/a.txt", left.paths.items[1]);
+    for ([_][]const u8{ "a.txt", "shutter/a.txt" }) |name| {
+        const holds = try git.readFile(io, name);
+        defer gpa.free(holds);
+        try expect.equalSlices(u8, "ours\n", holds);
+    }
 }
