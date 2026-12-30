@@ -92,6 +92,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A line of a `.gitignore` or an excludes file longer than 8192 bytes leaves the file's other lines in force, and is a pattern itself, as in git.
 - The directory of an LFS transfer's shared ssh session is removed when memory runs out before the session starts.
 - An LFS object longer than its pointer says is refused over git-lfs-transfer after one byte too many, as over HTTP, and the conversation ends there.
 - relic's own Git LFS filter keeps a pointer as it is only below 1024 bytes, as git-lfs does: a longer file that begins with one is content, stored as an object and replaced by its pointer.

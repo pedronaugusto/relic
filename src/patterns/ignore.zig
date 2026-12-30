@@ -390,6 +390,28 @@ test "an in-tree .gitignore that is a link is not read, as git does not follow o
     try std.testing.expect(!rules.match("a.log", .file).excluded);
 }
 
+test "a line longer than a pattern may be leaves the file's other lines as they are, as git has it" {
+    const testgit = @import("../testing/git.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try testgit.Repo.init(gpa, io, &.{});
+    defer repo.deinit();
+    const long: [3 * sweep.Pattern.max_units]u8 = @splat('x');
+    try repo.writeFile(io, ".gitignore", "secret\n" ++ long ++ "\n*.log\n");
+    for ([_][]const u8{ "secret", "a.log", "kept" }) |name| try repo.writeFile(io, name, "x\n");
+    const theirs = try repo.run(io, &.{ "ls-files", "--others", "--exclude-standard" });
+    defer gpa.free(theirs);
+    try std.testing.expectEqualStrings(".gitignore\nkept\n", theirs);
+
+    var rules = init(gpa, .{});
+    defer rules.deinit();
+    try addDirectory(&rules, io, .{ .wt = .of(repo.dir), .behind = null }, "");
+    try expect.equal(@as(usize, 0), rules.skipped().len);
+    try std.testing.expect(rules.match("secret", .file).excluded);
+    try std.testing.expect(rules.match("a.log", .file).excluded);
+    try std.testing.expect(!rules.match("kept", .file).excluded);
+}
+
 test "a checker reads a directory that was not there when it is, and what the index has of it once" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
