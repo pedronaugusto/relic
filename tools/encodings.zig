@@ -68,8 +68,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 4 and std.mem.eql(u8, args[1], "record")) return recordMain(a, io, args[2], args[3]);
     if (args.len != 5) {
-        std.debug.print("usage: encodings <glibc source> <Windows record> <tables file> <disputes file>\n" ++
-            "       encodings record apple <record file>\n", .{});
+        std.log.err("usage: encodings <glibc source> <Windows record> <tables file> <disputes file>\n" ++
+            "       encodings record apple <record file>", .{});
         return error.Usage;
     }
     const glibc_source, const windows_record, const tables_file, const disputes_file = args[1..5].*;
@@ -118,7 +118,7 @@ pub fn main(init: std.process.Init) !void {
         const musl = Converter.open(muslIconv(), label);
         // Git for Windows' likewise; the record has every label the standard has.
         const windows_table = windows.labels.get(label) orelse {
-            std.debug.print("{s}: not in the Windows record\n", .{label});
+            std.log.err("{s}: not in the Windows record", .{label});
             return error.NotRecorded;
         };
         // relic's own, UTF-8 and the UTFs, ASCII and ISO-8859-1, where all
@@ -137,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk meanings.items.len - 1;
         };
         try names.append(a, .{ .label = label, .meaning = index });
-        std.debug.print("{s}\t{s}\t{s}\n", .{ label, module, meaning.summary });
+        std.log.info("{s}\t{s}\t{s}", .{ label, module, meaning.summary });
     }
     // Each meaning, named for its glibc module; a second meaning of one
     // module takes its first name's.
@@ -1020,15 +1020,15 @@ const Context = struct {
         cx.sync();
         var out: std.ArrayList(u8) = .empty;
         for (keys) |k| if (!cx.agrees(try cx.relicRead(k.bytes, &out), out.items, k.common)) {
-            std.debug.print("{s}: {x} reads otherwise\n", .{ xg.name(cx.l.encoding), k.bytes });
+            std.log.err("{s}: {x} reads otherwise", .{ xg.name(cx.l.encoding), k.bytes });
             return error.DeltaDiffers;
         };
         for (chars) |k| if (!cx.agrees(try cx.relicWrite(k.cps, &out), out.items, k.common)) {
-            std.debug.print("{s}: U+{X:0>4} writes otherwise\n", .{ xg.name(cx.l.encoding), k.cps[0] });
+            std.log.err("{s}: U+{X:0>4} writes otherwise", .{ xg.name(cx.l.encoding), k.cps[0] });
             return error.DeltaDiffers;
         };
         for (pairs) |k| if (!cx.agrees(try cx.relicWrite(k.cps, &out), out.items, k.common)) {
-            std.debug.print("{s}: U+{X:0>4} U+{X:0>4} writes otherwise\n", .{ xg.name(cx.l.encoding), k.cps[0], k.cps[1] });
+            std.log.err("{s}: U+{X:0>4} U+{X:0>4} writes otherwise", .{ xg.name(cx.l.encoding), k.cps[0], k.cps[1] });
             return error.DeltaDiffers;
         };
     }

@@ -705,9 +705,10 @@ pub fn dev(b: *std.Build, tools: type) void {
 
     // The encodings' deltas (the rule is `src/text/legacy.zig`'s): the generator runs
     // Apple's libiconv, so on macOS, reads glibc's from its source, and
-    // Git for Windows' from a record of it made on Windows.
-    const encodings = encodingsTool(b, p, b.graph.host);
-    if (b.graph.host.result.os.tag == .macos) {
+    // Git for Windows' from a record of it made on Windows. As for the installer above, the
+    // lint reads its types on every machine.
+    const encodings = encodingsTool(b, p, host);
+    if (host.result.os.tag == .macos) {
         encodings.root_module.linkSystemLibrary("iconv", .{});
         // musl's iconv, which a git built with musl converts through
         // (Alpine's, and the held git on riscv64): musl's own sources as
