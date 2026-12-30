@@ -427,7 +427,11 @@ test "what git submodule add refuses is refused, and nothing is changed" {
         .{ .setup = .other_hash, .url = "./up/other-hash", .path = "second", .refused = error.ObjectFormatMismatch, .setting = "sha256" },
         .{ .path = "-x", .refused = error.UnsafePath, .setting = "-x" },
         .{ .url = "./up/-lib", .refused = error.UnsafePath, .setting = "-lib" },
-        .{ .path = "a\nb", .refused = error.InvalidKey, .setting = "a\nb" },
+        // On Windows no directory has that name, whatever a key may be.
+        if (builtin.target.os.tag == .windows)
+            .{ .path = "a\nb", .refused = error.UnsafePath, .setting = "control_character" }
+        else
+            .{ .path = "a\nb", .refused = error.InvalidKey, .setting = "a\nb" },
         .{ .path = "lib", .branch = "a..b", .refused = error.InvalidRefName, .setting = "a..b" },
         .{ .setup = .occupied, .path = "loose", .refused = error.PathOccupied, .setting = "loose" },
         .{ .setup = .occupied, .path = "full", .refused = error.PathOccupied, .setting = "full" },

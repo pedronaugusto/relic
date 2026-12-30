@@ -113,10 +113,29 @@ pub const WriteTimes = shakedown.Layer(struct {
 });
 
 fn stampWrite(l: *WriteTimes, file: Io.File) void {
+    // A pipe or a terminal keeps no such time.
+    if (file.stat(l.base)) |written| {
+        if (written.kind != .file) return;
+    } else |err| switch (err) {
+        // Windows tells nothing of a file opened only to write, and lets its
+        // time be set. It does tell of a pipe.
+        error.AccessDenied => {},
+        else => std.debug.panic("a written file's kind cannot be read: {t}", .{err}),
+    }
     const before: i96 = l.state.writes.fetchAdd(1, .monotonic);
     const late = if (l.state.order == .apart) before * std.time.ns_per_ms else 0;
     file.setTimestamps(l.base, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = l.state.from.nanoseconds + late } } }) catch |err|
         std.debug.panic("a written file's time cannot be set: {t}", .{err});
+}
+
+/// `base` for a sweep, which holds each of its runs to the calls of the
+/// first: every file a run writes is of one time, an hour from now and so
+/// after every file that was there. relic then reads what it wrote beside an
+/// index as old once more in every run, and those calls are stopped at too.
+pub fn sweepTimes(base: Io) WriteTimes {
+    // Never a whole second, which a file system that keeps no less would give.
+    const from = (Io.Clock.real.now(base).toSeconds() + std.time.s_per_hour) * @as(i96, std.time.ns_per_s) + std.time.ns_per_us;
+    return .init(base, .{ .from = .{ .nanoseconds = from }, .order = .together });
 }
 
 fn timedOperate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
@@ -376,7 +395,8 @@ pub fn everyCancel(gpa: std.mem.Allocator, io: Io, ctx: anytype) !void {
 pub fn everyCancelIn(gpa: std.mem.Allocator, io: Io, ctx: anytype, range: shakedown.Shard) !void {
     var failed: shakedown.EveryFaultReport = .{};
     defer failed.deinit();
-    var report = shakedown.everyFault(gpa, io, ctx, .{ .errors = &.{}, .short = false, .alloc = false, .shard = range, .trace = .all, .diagnostics = &failed }) catch |err| {
+    var times = sweepTimes(io);
+    var report = shakedown.everyFault(gpa, times.io(), ctx, .{ .errors = &.{}, .short = false, .alloc = false, .shard = range, .trace = .all, .diagnostics = &failed }) catch |err| {
         if (failed.failure) |f| std.debug.print("{t} at {?any} (first difference {?d}):\n{s}\n", .{ f.err, f.injected, f.difference, f.trace });
         return err;
     };

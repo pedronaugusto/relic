@@ -210,7 +210,8 @@ fn sweep(op: Op, shard: shakedown.Shard) !void {
     var s: Sweep = .{ .git = &git, .op = op };
     var report: shakedown.EveryFaultReport = .{};
     defer report.deinit();
-    const done = shakedown.everyFault(gpa, io, &s, .{
+    var times = testing_io.sweepTimes(io);
+    const done = shakedown.everyFault(gpa, times.io(), &s, .{
         .errors = &.{},
         .short = false,
         .alloc = false,

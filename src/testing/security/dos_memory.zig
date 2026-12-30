@@ -197,14 +197,19 @@ test "what a fetch says again adds nothing to what is held: a prefix, an exclusi
             try pkt_line.flush(w);
             // A v0 request the client hangs up in, its wants all heard; the
             // exclusion leaves nothing to send. Neither is this test's.
-            var counting = shakedown.alloc.Counting.init(gpa);
+            // The server's arena lengthens its last block where the heap has
+            // the room beside it and takes a larger one where it has not, so
+            // one request holds more bytes in one run than in the next. With
+            // no block lengthened, what is held is what was asked for.
+            var no_resize = shakedown.alloc.NoResize.init(gpa);
+            var counting = shakedown.alloc.Counting.init(no_resize.allocator());
             var answer: Io.Writer.Allocating = .init(gpa);
             defer answer.deinit();
             const fetch: Fetch = .{ .path = two.path, .version = if (again == .want) .v0 else .v2, .text = request.written() };
             fetch.serve(counting.allocator(), io, &answer.writer) catch |err| if (err == error.OutOfMemory or err == error.MessageTooLarge) return err;
             most_held.* = counting.peak_bytes;
         }
-        if (held[1] <= held[0] + 1024) continue;
+        if (held[1] == held[0]) continue;
         std.debug.print("{t}: {d} bytes held, {d} for one\n", .{ again, held[1], held[0] });
         grew = true;
     }

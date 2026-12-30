@@ -468,8 +468,9 @@ test "a MIDX expire cut short leaves no index without its pack, and one that end
         }
         _ = (try ops.repackMidx(gpa, io, &db, .{ .pack = .{ .threads = 1 } })).?;
         if (cut) {
-            // The second file it takes away refuses to go.
-            const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 2 } }, .fault = .{ .fail = error.AccessDenied }, .times = 1 }};
+            // The second file it takes away refuses to go, and on Windows again
+            // once it is no longer read-only.
+            const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 2 } }, .fault = .{ .fail = error.AccessDenied }, .times = 2 }};
             const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
             defer faults.deinit();
             try expect.failure(error.AccessDenied, ops.expireMidx(gpa, faults.io(), &db, .none));

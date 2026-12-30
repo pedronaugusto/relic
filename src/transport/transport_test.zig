@@ -1561,6 +1561,9 @@ test "a Retry-After date is read in each form git's curl reads" {
         /// What relic reads it as; git shows only whether it is ahead.
         at: ?i64,
         ahead: bool = true,
+        /// Whether its zone is in small letters, which curl reads up to 8.19
+        /// and not from 8.20; relic reads it.
+        small_zone: bool = false,
     };
     const cases = [_]Case{
         .{ .date = "Mon, 05 Jan 2065 08:49:37 GMT", .at = 2998370977 },
@@ -1569,7 +1572,7 @@ test "a Retry-After date is read in each form git's curl reads" {
         .{ .date = "Mon, 05 Jan 2065 08:49:37 UTC", .at = 2998370977 },
         .{ .date = "Monday, 05-Jan-65 08:49:37 UTC", .at = 2998370977 },
         .{ .date = "Mon, 5 Jan 2065 08:49:37 GMT", .at = 2998370977 },
-        .{ .date = "mon, 05 jan 2065 08:49:37 gmt", .at = 2998370977 },
+        .{ .date = "mon, 05 jan 2065 08:49:37 gmt", .at = 2998370977, .small_zone = true },
         // Not that day's name.
         .{ .date = "Fri, 05 Jan 2065 08:49:37 GMT", .at = 2998370977 },
         // Two digits of a year: this century's to 70, the last one's after.
@@ -1596,6 +1599,7 @@ test "a Retry-After date is read in each form git's curl reads" {
     try r.setConfig(io, "http.retryAfter", "50");
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
+    const capitals_only = try testgit.curlAtLeast(gpa, io, 8, 20);
     const read = "greater than http.maxRetryTime";
     const unread = "configured http.retryAfter exceeds http.maxRetryTime (50 > 3 seconds)";
     for (cases) |case| {
@@ -1608,7 +1612,8 @@ test "a Retry-After date is read in each form git's curl reads" {
         }, .{});
         defer outcome.deinit(gpa);
         try testing.expect(!outcome.succeeded());
-        try testing.expect(std.mem.find(u8, outcome.stderr, if (case.ahead) read else unread) != null);
+        const git_reads = case.ahead and !(case.small_zone and capitals_only);
+        try testing.expect(std.mem.find(u8, outcome.stderr, if (git_reads) read else unread) != null);
         var message: connection.Message = .{};
         const now = date.timestamp((case.at orelse 100) - 100);
         try expect.failure(error.RateLimited, transport.Session.open(gpa, io, url, .{ .service = .upload_pack, .kind = .sha1 }, .{ .means = testnet.means(null), .config = repo.configuration(), .message = &message, .now = now }));
