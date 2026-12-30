@@ -131,6 +131,9 @@ pub const Connection = struct {
         // `message` belongs to `gpa`.
         const conn = try connection.Process.start(gpa, io, programs, invocation);
         errdefer conn.deinit(io);
+        // An answer carries an object's bytes. What is kept of one is held
+        // to `max_answer`.
+        conn.limitMessages(null);
         var c: Connection = .{
             .gpa = gpa,
             .conn = conn,

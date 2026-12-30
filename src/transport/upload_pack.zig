@@ -61,6 +61,8 @@ pub const Error = error{
     /// A filter this server does not apply, or filtering while it is not
     /// allowed. The client was told.
     FilterRefused,
+    /// The client said more than `Options.max_message_bytes`. It was told.
+    MessageTooLarge,
     /// Writing to the client failed.
     WriteFailed,
     /// `uploadpack.packObjectsHook` is set and no `Options.programs` was
@@ -102,6 +104,11 @@ pub const Options = struct {
     /// Where what git's upload-pack says on its standard error goes: a
     /// `bundle.*` setting with no value, left out of `bundle-uri`.
     warnings: ?*warning.Warnings = null,
+    /// The most taken of one request, its framing counted: a v2 command
+    /// with its arguments, or a v0 client's wants and all its haves. One
+    /// that says more is refused with `error.MessageTooLarge`. A clone of a
+    /// million refs says about 50 MB.
+    max_message_bytes: aegis.units.Bytes(u64) = .literal("256MiB"),
 };
 
 /// Which filters a client may ask for: `uploadpackfilter.allow`, the
@@ -194,6 +201,8 @@ pub const Server = struct {
     pack_objects_hook: ??[]const u8,
     programs: ?program.Programs,
     warnings: ?*warning.Warnings,
+    /// `Options.max_message_bytes`.
+    max_message_bytes: aegis.units.Bytes(u64),
     /// A client answered `promisor-remote` taking one of this repository's
     /// promisor remotes, so what that remote promises and this repository
     /// lacks is left out of a pack: git's `--missing=allow-promisor`.
@@ -226,6 +235,7 @@ pub const Server = struct {
             .pack_objects_hook = if (config.findProtected("uploadpack.packobjectshook")) |entry| entry.value else null,
             .programs = options.programs,
             .warnings = options.warnings,
+            .max_message_bytes = options.max_message_bytes,
         };
         if (try config.getBool("transfer.advertisesid", false)) s.session_id_len = protocol.sessionId(io, &s.session_id_buf).len;
         return s;
@@ -375,9 +385,57 @@ pub const Server = struct {
         out.flush() catch return error.WriteFailed;
     }
 
+    /// What the client says, read up to `max_message_bytes`.
+    const Words = struct { in: *Io.Reader, budget: pkt_line.Budget };
+
+    fn wordsOf(s: *const Server, in: *Io.Reader) Words {
+        return .{ .in = in, .budget = .{ .most = s.max_message_bytes } };
+    }
+
+    /// The client's next line, or `error.EndOfStream` where it hung up. One
+    /// past the limit ends the request, the client told of it.
+    fn hear(s: *Server, words: *Words, lines: *const side_band.Lines) Error!pkt_line.Packet {
+        return words.budget.read(words.in) catch |err| switch (err) {
+            error.BadPacket => error.ProtocolError,
+            error.EndOfStream, error.ReadFailed => |e| e,
+            error.MessageTooLarge => s.refusePlain(lines, "upload-pack: the request is larger than {d} bytes", .{words.budget.most.raw()}, error.MessageTooLarge),
+        };
+    }
+
     // ------------------------------------------------------------------
     // Protocol v2
     // ------------------------------------------------------------------
+
+    /// A command's arguments, each read when it is asked for and good until
+    /// the next is.
+    const Arguments = struct {
+        server: *Server,
+        words: *Words,
+        lines: *const side_band.Lines,
+        ended: bool,
+
+        fn next(a: *Arguments) Error!?[]const u8 {
+            if (a.ended) return null;
+            const packet = a.server.hear(a.words, a.lines) catch |err| switch (err) {
+                error.EndOfStream => return error.ProtocolError,
+                else => |e| return e,
+            };
+            switch (packet) {
+                .flush => {
+                    a.ended = true;
+                    return null;
+                },
+                .data => |raw| return std.mem.trimEnd(u8, raw.readForParse(), "\n"),
+                else => return error.ProtocolError,
+            }
+        }
+    };
+
+    /// An argument its command does not have, refused in git's words, a
+    /// long one cut.
+    fn unexpected(s: *Server, lines: *const side_band.Lines, arg: []const u8) Error {
+        return s.refusePlain(lines, "upload-pack: unexpected line: '{s}'", .{arg[0..@min(arg.len, 256)]}, error.ProtocolError);
+    }
 
     /// Read and answer one command. `false` at the end of the input.
     fn commandV2(s: *Server, in: *Io.Reader, out: *Io.Writer) Error!bool {
@@ -386,14 +444,14 @@ pub const Server = struct {
         var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        var words = s.wordsOf(in);
         var command: ?[]const u8 = null;
         // The command and its capabilities, to the delimiter its arguments
         // come after, or to the end of a request that has none.
         const has_args = while (true) {
-            const packet = pkt_line.read(in) catch |err| switch (err) {
+            const packet = s.hear(&words, &lines) catch |err| switch (err) {
                 error.EndOfStream => return false,
-                error.ReadFailed => return error.ReadFailed,
-                else => return error.ProtocolError,
+                else => |e| return e,
             };
             switch (packet) {
                 .flush => if (command == null) continue else break false,
@@ -402,38 +460,33 @@ pub const Server = struct {
                 .data => |unparsed| {
                     const raw = unparsed.readForParse();
                     const line = std.mem.trimEnd(u8, raw, "\n");
-                    if (std.mem.startsWith(u8, line, "command=")) command = try arena.dupe(u8, line["command=".len..]);
+                    if (std.mem.startsWith(u8, line, "command=")) {
+                        // git's "requested after already requesting command".
+                        if (command != null) return error.ProtocolError;
+                        command = try arena.dupe(u8, line["command=".len..]);
+                    }
                     // git 2.56 dies on it: "promisor-remote capability
                     // requires an argument".
                     if (std.mem.eql(u8, line, "promisor-remote")) return error.ProtocolError;
                     if (std.mem.startsWith(u8, line, "promisor-remote=")) {
-                        const taken = try promisors.acceptedByClient(arena, s.remote.repo.configuration(), line["promisor-remote=".len..], null);
+                        var scratch: std.heap.ArenaAllocator = .init(s.gpa);
+                        defer scratch.deinit();
+                        const taken = try promisors.acceptedByClient(scratch.allocator(), s.remote.repo.configuration(), line["promisor-remote=".len..], null);
                         if (taken.len != 0) s.promisor_taken = true;
                     }
                 },
             }
         };
-        var args: std.ArrayList([]const u8) = .empty;
-        while (has_args) {
-            const packet = pkt_line.read(in) catch |err| switch (err) {
-                error.ReadFailed => return error.ReadFailed,
-                else => return error.ProtocolError,
-            };
-            switch (packet) {
-                .flush => break,
-                .data => |raw| try args.append(arena, try arena.dupe(u8, std.mem.trimEnd(u8, raw.readForParse(), "\n"))),
-                else => return error.ProtocolError,
-            }
-        }
+        var args: Arguments = .{ .server = s, .words = &words, .lines = &lines, .ended = !has_args };
         const name = command orelse return error.ProtocolError;
         if (std.mem.eql(u8, name, "ls-refs")) {
-            try s.lsRefs(args.items, &lines);
+            try s.lsRefs(arena, &args, &lines);
         } else if (std.mem.eql(u8, name, "fetch")) {
-            try s.fetchV2(arena, args.items, &lines);
+            try s.fetchV2(arena, &args, &lines);
         } else if (std.mem.eql(u8, name, "bundle-uri") and s.advertise_bundle_uris) {
-            try s.bundleUri(arena, args.items, &lines);
+            try s.bundleUri(arena, &args, &lines);
         } else if (std.mem.eql(u8, name, "object-info") and s.advertise_object_info) {
-            try s.objectInfo(args.items, &lines);
+            try s.objectInfo(arena, &args, &lines);
         } else {
             try s.sendError(&lines, "unknown command");
             return error.ProtocolError;
@@ -447,21 +500,18 @@ pub const Server = struct {
     /// that order, or with a space alone when this repository does not have
     /// it; a line that is not an object's name, or not asked for at all,
     /// refused in git's words and passed over.
-    fn objectInfo(s: *Server, args: []const []const u8, lines: *const side_band.Lines) Error!void {
+    fn objectInfo(s: *Server, arena: Allocator, args: *Arguments, lines: *const side_band.Lines) Error!void {
         var size = false;
         var object_type = false;
         var oids: std.ArrayList([]const u8) = .empty;
-        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
         (write: {
-            for (args) |arg| {
+            while (try args.next()) |arg| {
                 if (std.mem.eql(u8, arg, "size")) {
                     size = true;
                 } else if (std.mem.eql(u8, arg, "type")) {
                     object_type = true;
                 } else if (std.mem.startsWith(u8, arg, "oid ")) {
-                    try oids.append(arena, arg["oid ".len..]);
+                    try oids.append(arena, try arena.dupe(u8, arg["oid ".len..]));
                 } else lines.err("object-info: unexpected line: '{s}'", .{arg}) catch |e| break :write e;
             }
             if (oids.items.len != 0) {
@@ -491,19 +541,31 @@ pub const Server = struct {
         return if (s.session_id_len == 0) null else s.session_id_buf[0..s.session_id_len];
     }
 
-    fn lsRefs(s: *Server, args: []const []const u8, lines: *const side_band.Lines) Error!void {
+    /// git's `TOO_MANY_PREFIXES`: a client that names as many is sent every
+    /// ref.
+    const too_many_prefixes = 65536;
+
+    fn lsRefs(s: *Server, arena: Allocator, args: *Arguments, lines: *const side_band.Lines) Error!void {
         var peel = false;
         var symrefs = false;
         var unborn = false;
-        var prefixes: std.ArrayList([]const u8) = .empty;
-        defer prefixes.deinit(s.gpa);
-        for (args) |arg| {
-            if (std.mem.eql(u8, arg, "peel")) peel = true;
-            if (std.mem.eql(u8, arg, "symrefs")) symrefs = true;
-            if (std.mem.eql(u8, arg, "unborn")) unborn = true;
-            if (std.mem.startsWith(u8, arg, "ref-prefix ")) try prefixes.append(s.gpa, arg["ref-prefix ".len..]);
+        // Each prefix once, in the order named.
+        var prefixes: std.array_hash_map.String(void) = .empty;
+        while (try args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "peel")) {
+                peel = true;
+            } else if (std.mem.eql(u8, arg, "symrefs")) {
+                symrefs = true;
+            } else if (std.mem.eql(u8, arg, "unborn")) {
+                unborn = true;
+            } else if (std.mem.startsWith(u8, arg, "ref-prefix ")) {
+                const prefix = arg["ref-prefix ".len..];
+                if (prefixes.count() == too_many_prefixes or prefixes.contains(prefix)) continue;
+                try prefixes.put(arena, try arena.dupe(u8, prefix), {});
+            } else return s.unexpected(lines, arg);
         }
-        var refs = try s.remote.listRefs(s.gpa, s.io, prefixes.items);
+        if (prefixes.count() == too_many_prefixes) prefixes.clearRetainingCapacity();
+        var refs = try s.remote.listRefs(s.gpa, s.io, prefixes.keys());
         defer refs.deinit();
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(s.gpa);
@@ -523,19 +585,18 @@ pub const Server = struct {
 
     /// git's `bundle_uri_command`: no arguments, and the served
     /// repository's `bundle.*` settings with a value as `key=value` lines.
-    fn bundleUri(s: *Server, arena: Allocator, args: []const []const u8, lines: *const side_band.Lines) Error!void {
-        if (args.len != 0) return s.refuse(lines, try arena.print("bundle-uri: unexpected argument: '{s}'", .{args[0]}));
+    fn bundleUri(s: *Server, arena: Allocator, args: *Arguments, lines: *const side_band.Lines) Error!void {
+        if (try args.next()) |arg| return s.refusePlain(lines, "upload-pack: bundle-uri: unexpected argument: '{s}'", .{arg[0..@min(arg.len, 256)]}, error.ProtocolError);
         for (try bundleSettings(arena, s.remote.repo.configuration(), s.warnings)) |line| lines.write(line) catch |err| return writeError(err);
         lines.flush() catch |err| return writeError(err);
     }
 
-    fn fetchV2(s: *Server, arena: Allocator, args: []const []const u8, lines: *side_band.Lines) Error!void {
+    fn fetchV2(s: *Server, arena: Allocator, args: *Arguments, lines: *side_band.Lines) Error!void {
         var n: Negotiation = .{ .server = s, .arena = arena };
         var seen_haves = false;
-        var haves: std.ArrayList(Oid) = .empty;
         var done = false;
         var wait_for_done = false;
-        for (args) |arg| {
+        while (try args.next()) |arg| {
             if (std.mem.startsWith(u8, arg, "want ")) {
                 const oid = s.parseOid(arg["want ".len..]) orelse return s.refuse(lines, "protocol error: bad want");
                 if (!try s.db().exists(s.io, oid)) return s.notOurRef(lines, oid);
@@ -545,8 +606,8 @@ pub const Server = struct {
                 }
             } else if (std.mem.startsWith(u8, arg, "have ")) {
                 const oid = s.parseOid(arg["have ".len..]) orelse return s.refuse(lines, "protocol error: bad have");
-                try haves.append(arena, oid);
                 seen_haves = true;
+                if (try s.db().exists(s.io, oid)) _ = try n.gotHave(oid);
             } else if (std.mem.eql(u8, arg, "done")) {
                 done = true;
             } else if (std.mem.eql(u8, arg, "wait-for-done")) {
@@ -574,9 +635,7 @@ pub const Server = struct {
                 n.filter = try n.readFilter(lines, arg["filter ".len..]);
             } else if (s.allow_ref_in_want and std.mem.startsWith(u8, arg, "want-ref ")) {
                 try n.wantRef(lines, arg["want-ref ".len..]);
-            } else if (std.mem.eql(u8, arg, "sideband-all") or std.mem.startsWith(u8, arg, "packfile-uris ") or std.mem.startsWith(u8, arg, "want-ref ")) {
-                return s.refuse(lines, "unexpected line");
-            }
+            } else return s.unexpected(lines, arg);
         }
         // Packs to download are named on the side band only.
         if (!lines.banded) n.uri_protocols = &.{};
@@ -584,10 +643,6 @@ pub const Server = struct {
 
         var send_pack = !seen_haves;
         if (seen_haves) {
-            for (haves.items) |oid| {
-                if (!try s.db().exists(s.io, oid)) continue;
-                _ = try n.gotHave(oid);
-            }
             if (done) {
                 send_pack = true;
             } else {
@@ -613,7 +668,7 @@ pub const Server = struct {
             for (n.wanted_refs.items) |ref| lines.print("{f} {s}\n", .{ ref.oid, ref.name }) catch |err| return writeError(err);
             lines.delim() catch |err| return writeError(err);
         }
-        if (n.depth != 0 or n.deepen_since != null or n.deepen_not.items.len != 0 or n.client_shallows.items.len != 0 or s.db().shallow.count() != 0) {
+        if (n.depth != 0 or n.deepen_since != null or n.deepen_not.count() != 0 or n.client_shallows.items.len != 0 or s.db().shallow.count() != 0) {
             lines.write("shallow-info\n") catch |err| return writeError(err);
             if (!try n.sendShallowList(lines) and s.db().shallow.count() != 0) try n.deepen(lines, infinite_depth);
             lines.delim() catch |err| return writeError(err);
@@ -630,6 +685,7 @@ pub const Server = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var n: Negotiation = .{ .server = s, .arena = arena };
+        var words = s.wordsOf(in);
 
         // The client's needs, to a flush.
         var caps: []const u8 = "";
@@ -638,11 +694,10 @@ pub const Server = struct {
         var others: std.ArrayList(Oid) = .empty;
         var any = false;
         while (true) {
-            const packet = pkt_line.read(in) catch |err| switch (err) {
+            const packet = s.hear(&words, &lines) catch |err| switch (err) {
                 // Asked nothing: `ls-remote`, or a client that has all of it.
                 error.EndOfStream => if (!any) return else return error.ProtocolError,
-                error.ReadFailed => return error.ReadFailed,
-                else => return error.ProtocolError,
+                else => |e| return e,
             };
             any = true;
             const raw = switch (packet) {
@@ -659,11 +714,9 @@ pub const Server = struct {
                 if (n.wants.items.len == 0 and rest.len > hex_len) caps = try arena.dupe(u8, rest[hex_len..]);
                 if (offered == null and !s.allow_any) offered = try s.offeredValues(arena);
                 const is_offered = if (offered) |values| values.contains(oid) else false;
-                if (!is_offered) {
-                    if (!try s.db().exists(s.io, oid)) return s.notOurRef(&lines, oid);
-                    if (!s.allow_any) try others.append(arena, oid);
-                }
+                if (!is_offered and !try s.db().exists(s.io, oid)) return s.notOurRef(&lines, oid);
                 if (!n.wanted.contains(oid)) {
+                    if (!is_offered and !s.allow_any) try others.append(arena, oid);
                     try n.wanted.put(arena, oid, {});
                     try n.wants.append(arena, oid);
                 }
@@ -694,12 +747,12 @@ pub const Server = struct {
             if (std.mem.eql(u8, cap, "no-progress")) n.no_progress = true;
         }
 
-        if (n.depth != 0 or n.deepen_since != null or n.deepen_not.items.len != 0 or n.client_shallows.items.len != 0) {
+        if (n.depth != 0 or n.deepen_since != null or n.deepen_not.count() != 0 or n.client_shallows.items.len != 0) {
             if (try n.sendShallowList(&lines)) lines.flush() catch |err| return writeError(err);
         }
         lines.out.flush() catch return error.WriteFailed;
 
-        if (!try n.commonCommits(in, &lines, multi_ack, no_done)) return;
+        if (!try n.commonCommits(&words, &lines, multi_ack, no_done)) return;
         try n.sendPack(&lines, band);
     }
 
@@ -838,7 +891,8 @@ const Negotiation = struct {
     depth: u32 = 0,
     deepen_relative: bool = false,
     deepen_since: ?i64 = null,
-    deepen_not: std.ArrayList([]const u8) = .empty,
+    /// Each ref named, once, in the order named.
+    deepen_not: std.array_hash_map.String(void) = .empty,
     /// Commits within the depth asked for: git's `NOT_SHALLOW`.
     not_shallow: Oid.Set = .empty,
     /// The boundary the pack is walked with.
@@ -887,7 +941,8 @@ const Negotiation = struct {
             return true;
         }
         if (std.mem.startsWith(u8, line, "deepen-not ")) {
-            try n.deepen_not.append(n.arena, try n.arena.dupe(u8, line["deepen-not ".len..]));
+            const name = line["deepen-not ".len..];
+            if (!n.deepen_not.contains(name)) try n.deepen_not.put(n.arena, try n.arena.dupe(u8, name), {});
             return true;
         }
         if (std.mem.eql(u8, line, "deepen-relative")) {
@@ -1044,7 +1099,7 @@ const Negotiation = struct {
     }
 
     /// git's `get_common_commits`, for v0. Whether a pack is to follow.
-    fn commonCommits(n: *Negotiation, in: *Io.Reader, lines: *const side_band.Lines, multi_ack_in: u2, no_done: bool) Error!bool {
+    fn commonCommits(n: *Negotiation, words: *Server.Words, lines: *const side_band.Lines, multi_ack_in: u2, no_done: bool) Error!bool {
         const s = n.server;
         var multi_ack = multi_ack_in;
         _ = &multi_ack;
@@ -1053,10 +1108,9 @@ const Negotiation = struct {
         var got_other = false;
         var sent_ready = false;
         while (true) {
-            const packet = pkt_line.read(in) catch |err| switch (err) {
+            const packet = s.hear(words, lines) catch |err| switch (err) {
                 error.EndOfStream => return false,
-                error.ReadFailed => return error.ReadFailed,
-                else => return error.ProtocolError,
+                else => |e| return e,
             };
             const raw = switch (packet) {
                 .data => |d| d.readForParse(),
@@ -1125,12 +1179,12 @@ const Negotiation = struct {
     /// git's `send_shallow_list`: the boundary moved as asked, the lines
     /// that say so written. Whether anything was asked.
     fn sendShallowList(n: *Negotiation, lines: *const side_band.Lines) Error!bool {
-        if (n.depth != 0 and (n.deepen_since != null or n.deepen_not.items.len != 0)) return n.server.refuse(lines, "--depth and --shallow-since (or --shallow-exclude) cannot be used together");
+        if (n.depth != 0 and (n.deepen_since != null or n.deepen_not.count() != 0)) return n.server.refuse(lines, "--depth and --shallow-since (or --shallow-exclude) cannot be used together");
         if (n.depth != 0) {
             try n.deepen(lines, n.depth);
             return true;
         }
-        if (n.deepen_since != null or n.deepen_not.items.len != 0) {
+        if (n.deepen_since != null or n.deepen_not.count() != 0) {
             try n.deepenByRevList(lines);
             return true;
         }
@@ -1191,7 +1245,7 @@ const Negotiation = struct {
     /// When there are none the request is refused.
     fn deepenByRevList(n: *Negotiation, lines: *const side_band.Lines) Error!void {
         var excluded: Oid.Set = .empty;
-        for (n.deepen_not.items) |name| {
+        for (n.deepen_not.keys()) |name| {
             const tip = (try n.resolveRef(name)) orelse return n.server.refuse(lines, "git upload-pack: ambiguous deepen-not");
             const start = (try n.peelToCommit(tip)) orelse continue;
             var stack: std.ArrayList(Oid) = .empty;
@@ -1847,7 +1901,7 @@ pub fn connect(gpa: Allocator, io: Io, remote: *local.Remote, version: protocol.
 /// The refusals upload-pack answers the client with, which it reads.
 fn told(err: Error) bool {
     return switch (err) {
-        error.NotOurRef, error.FilterRefused, error.ProtocolError => true,
+        error.NotOurRef, error.FilterRefused, error.ProtocolError, error.MessageTooLarge => true,
         else => false,
     };
 }
@@ -1932,6 +1986,7 @@ test "upload-pack reads preserve transport resource failures" {
     };
     var server: Server = undefined;
     server.gpa = std.testing.allocator;
+    server.max_message_bytes = .literal("64KiB");
     var writer: Io.Writer.Allocating = .init(std.testing.allocator);
     defer writer.deinit();
     // Fail in the command, and then in the arguments after its delimiter.

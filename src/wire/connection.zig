@@ -61,6 +61,10 @@ pub const Error = error{
     /// itself — exited with a failure. `Connection.message` holds what it
     /// said, when it was captured.
     TransportProgramFailed,
+    /// The other side said more in one message than the limit on it lets it:
+    /// `max_message_bytes` in the options the remote was reached, or the
+    /// server was made, with. A pack is not counted in it.
+    MessageTooLarge,
 } || Allocator.Error || Io.Cancelable;
 
 /// The last thing said about a failure, kept by the caller of an operation,
@@ -76,6 +80,10 @@ pub const Message = struct {
     }
 };
 
+/// What a message of a server's may come to unless the caller says
+/// otherwise: a listing of some ten million refs.
+pub const default_max_message_bytes: aegis.units.Bytes(u64) = .literal("1GiB");
+
 /// A conversation, open.
 pub const Connection = struct {
     pub const Error = ErrorNamespace.Error;
@@ -90,6 +98,10 @@ pub const Connection = struct {
     message_len: usize = 0,
     /// Where the caller keeps the same words past the conversation's end.
     message_to: ?*Message = null,
+    /// What one message of the server's may come to, its first or an answer,
+    /// up to the pack where it has one: `limitMessages` sets it. `null` for
+    /// a protocol that keeps limits of its own.
+    message_limit: ?pkt_line.Budget = .{ .most = default_max_message_bytes },
     /// This connection, as `requestEnd`'s end reaches it to ask for the
     /// cause of a failed write: set by `requestEnd` each time it hands one
     /// out, so it is the connection where the end is used.
@@ -140,8 +152,14 @@ pub const Connection = struct {
         to.len = c.message_len;
     }
 
+    /// Take at most `most` bytes of each message.
+    pub fn limitMessages(c: *Connection, most: ?aegis.units.Bytes(u64)) void {
+        c.message_limit = if (most) |bytes| .{ .most = bytes } else null;
+    }
+
     /// The reader for the server's first message.
     pub fn advertisement(c: *Connection) Self.Error!*Io.Reader {
+        if (c.message_limit) |*budget| budget.taken = 0;
         return c.vtable.advertisement(c.context, c);
     }
 
@@ -168,6 +186,7 @@ pub const Connection = struct {
 
     /// Send the request and hand back the reader for its response.
     pub fn response(c: *Connection) Self.Error!*Io.Reader {
+        if (c.message_limit) |*budget| budget.taken = 0;
         return c.vtable.response(c.context, c);
     }
 
@@ -187,13 +206,23 @@ pub const Connection = struct {
     }
 
     /// Read one pkt-line, turning a transport failure into its own error
-    /// and the end of the stream into `error.RemoteHungUp`.
+    /// and the end of the stream into `error.RemoteHungUp`. It counts toward
+    /// the message's limit.
     pub fn readPacket(c: *Connection, r: *Io.Reader) Self.Error!pkt_line.Packet {
-        return pkt_line.read(r) catch |err| switch (err) {
+        const read: pkt_line.BudgetError!pkt_line.Packet = if (c.message_limit) |*budget| budget.read(r) else pkt_line.read(r);
+        return read catch |err| switch (err) {
             error.BadPacket => error.ProtocolError,
             error.EndOfStream => error.RemoteHungUp,
             error.ReadFailed => c.failure(),
+            error.MessageTooLarge => c.tooLarge(),
         };
+    }
+
+    /// The server's message went past its limit, which is named.
+    pub fn tooLarge(c: *Connection) error{MessageTooLarge} {
+        var buf: [96]u8 = undefined;
+        if (c.message_limit) |budget| c.setMessage(std.mem.print(&buf, "the server said more than {d} bytes in one message", .{budget.most.raw()}) catch aegis.assert.never("a sentence and twenty digits fit"));
+        return error.MessageTooLarge;
     }
 
     /// Map a writer's failure to the connection's own error.

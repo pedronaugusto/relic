@@ -18,6 +18,8 @@ const hash = @import("../hash/hash.zig");
 const repo_mod = @import("../repo/repo.zig");
 const clone_mod = @import("clone.zig");
 const fetch_mod = @import("fetch.zig");
+const push_mod = @import("push.zig");
+const connection = @import("../wire.zig").connection;
 const warning = @import("../report.zig").warning;
 const testgit = @import("../testing/git.zig");
 const testremote = @import("../testing/remote.zig");
@@ -477,6 +479,90 @@ test "a v2 command with no arguments needs no delimiter before its flush, as git
         defer ours.deinit();
         try request.ours(gpa, io, &ours.writer);
         try testing.expectEqualStrings(theirs, ours.written());
+    }
+}
+
+test "an argument a command does not have is refused, as git's upload-pack refuses it, and so is a second command" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    for ([_][]const u8{ "ls-refs", "fetch" }) |command| for ([_]bool{ false, true }) |twice| {
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try pkt_line.print(&text.writer, "command={s}\n", .{command});
+        if (twice) try pkt_line.print(&text.writer, "command={s}\n", .{command});
+        try pkt_line.delim(&text.writer);
+        if (!twice) try pkt_line.write(&text.writer, "no-such-argument\n");
+        try pkt_line.flush(&text.writer);
+        const request: Request = .{ .remote_path = bare, .version = .v2, .text = text.written() };
+        try expect.failure(error.GitFailed, request.theirs(gpa, io));
+        var answer: Io.Writer.Allocating = .init(gpa);
+        defer answer.deinit();
+        try expect.failure(error.ProtocolError, request.ours(gpa, io, &answer.writer));
+        if (!twice) try testing.expect(std.mem.find(u8, answer.written(), "unexpected line: 'no-such-argument'") != null);
+    };
+}
+
+test "a client that names 65536 prefixes is sent every ref, as git's upload-pack sends them, and one that names fewer those that match" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    for ([_]usize{ 65535, 65536 }) |count| {
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try pkt_line.write(&text.writer, "command=ls-refs\n");
+        try pkt_line.delim(&text.writer);
+        for (0..count) |i| try pkt_line.print(&text.writer, "ref-prefix no/{d}\n", .{i});
+        try pkt_line.flush(&text.writer);
+        const request: Request = .{ .remote_path = bare, .version = .v2, .text = text.written() };
+        const theirs = try request.theirs(gpa, io);
+        defer gpa.free(theirs);
+        var answer: Io.Writer.Allocating = .init(gpa);
+        defer answer.deinit();
+        try request.ours(gpa, io, &answer.writer);
+        try testing.expectEqualStrings(theirs, answer.written());
+        try testing.expect((count == 65536) == (answer.written().len > "0000".len));
+    }
+}
+
+test "a clone, a fetch and a push hold the other side to max_message_bytes, and the message names it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const bare = try served(gpa, io, root.dir);
+    defer gpa.free(bare);
+    const url = try gpa.print("file://{s}", .{bare});
+    defer gpa.free(url);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    const means: transport.Means = .{ .programs = .{ .environ = &env }, .network = &testnet.network };
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var message: connection.Message = .{};
+    try tmp.dir.createDirPath(io, "refused");
+    var refused = try tmp.dir.openDir(io, "refused", .{ .iterate = true });
+    defer refused.close(io);
+    try expect.failure(error.MessageTooLarge, clone_mod.clone(gpa, io, url, refused, .{ .means = means, .hooks = null, .who = test_who, .max_message_bytes = .fromRaw(100), .message = &message }));
+    const words = "the server said more than 100 bytes in one message";
+    try testing.expectEqualStrings(words, message.text());
+    try tmp.dir.createDirPath(io, "taken");
+    var taken = try tmp.dir.openDir(io, "taken", .{ .iterate = true });
+    defer taken.close(io);
+    var repo = try clone_mod.clone(gpa, io, url, taken, .{ .means = means, .hooks = null, .who = test_who });
+    defer repo.deinit(io);
+    for ([_]bool{ false, true }) |push| {
+        message = .{};
+        if (push) {
+            try expect.failure(error.MessageTooLarge, push_mod.push(gpa, io, &repo, "origin", .{ .means = means, .hooks = null, .who = test_who, .refspecs = &.{"main:refs/heads/more"}, .max_message_bytes = .fromRaw(100), .message = &message }));
+        } else try expect.failure(error.MessageTooLarge, fetch_mod.fetch(gpa, io, &repo, "origin", .{ .means = means, .hooks = null, .who = test_who, .max_message_bytes = .fromRaw(100), .message = &message }));
+        try testing.expectEqualStrings(words, message.text());
     }
 }
 

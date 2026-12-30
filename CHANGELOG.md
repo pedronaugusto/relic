@@ -34,6 +34,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `repo.Repository.ConfigEdit` gains `replace`. Migration: none where you make one; add the name to a switch without an `else`.
 - `relic_lfs.api.Exchange.decompress` is optional, null for a body that is not zstd. Migration: unwrap it where you read it.
 - `relic_lfs.api.stripQuery` is gone. Migration: print `transport.url.forMessage(url)` with `{f}`, which leaves out the user part too.
+- `transport.connection.Error` gains `MessageTooLarge`, what a side says before a pack being held to a limit (Added, below). Migration: add the name to a switch without an `else`.
+  - The sets that gain it: `relic_lfs.api.DownloadRefError`, `relic_lfs.api.Error`, `relic_lfs.custom.Error`, `relic_lfs.server.Transfer.Error`, `relic_lfs.ssh.Error`, `relic_lfs.transfer.Error`, `transport.connection.Process.StartError`, `transport.fetch_pack.Error`, `transport.pkt_line.Error`, `transport.protocol.Error`, `transport.send_pack.Error`, `transport.smart_http.Error` and `transport.ssh.Error`.
+  - The functions that name theirs: `relic_lfs.api.Engine.exchange`, `relic_lfs.api.downloadRef`, `relic_lfs.api.lockRef`, `relic_lfs.server.Transfer.serve`, `relic_lfs.server.Transfer.Session.answer`, `relic_lfs.server.Transfer.Session.greet`, `relic_lfs.server.Transfer.Session.next`, `relic_lfs.server.Transfer.Session.status`, `transport.Network.connect`, `transport.Network.dial`, `transport.Network.download`, `transport.Network.openFiles`, `transport.Session.fromConnection` and `transport.connection.Process.start`.
+- `transport.upload_pack.Server` gains the field `max_message_bytes`. Migration: none for one from `transport.upload_pack.Server.init`.
 - `refs.LogPolicy.parse` is gone: `repo.Repository.reflogPolicy` says what `core.logAllRefUpdates` asks for. Migration: call that.
 - `repo.Settings` gains `log_refs`. Migration: none for one from `repo.Repository.settings`.
 - `refs.Transaction.Edit` gains `follows`. Migration: none where the transaction makes the edits; every field added has a default.
@@ -81,10 +85,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.url.forMessage` writes a URL for a message, by `{f}`: with neither its user part nor its query. What it returns is a `transport.url.ForMessage`.
 - `wire.credential.basicHeader` makes an `Authorization` value of the `Basic` scheme from a user and a password, and `wire.credential.basicHeaderFromUrl` from those a URL has, which it decodes.
 - `commit.head.readToLeave` reads `HEAD` for a checkout that is to leave it, as `git checkout` does: on a broken branch, no branch and no commit.
+- `max_message_bytes` is the most one side takes of what the other says in one message, the pack not counted: `transport.Options`, `transport.fetch.Options`, `transport.push.Options` and `transport.clone.Options` hold a server to 1 GiB unless set, `transport.upload_pack.Options` and `transport.receive_pack.Options` a client to 256 MiB, and `relic_lfs.server.Transfer.Options` a request to 64 MiB. Past it is `error.MessageTooLarge`, and the message names the limit.
+- `relic_net.http_backend.Options.max_message_bytes` is that limit over HTTP. Unset, a fetch's request is held to `http.maxRequestBuffer`, 64 MiB where there is none, counted once its gzip is undone.
+- `relic_lfs.locks.Options.max_message_bytes` is the most the pages of a listing of locks may come to together, 1 GiB unless set. A listing ends too, with `error.MalformedResponse`, after 100 pages running that bring no lock.
+- `transport.pkt_line.Budget` reads lines up to a number of bytes, and `transport.connection.Connection.limitMessages` sets a conversation's.
 
 ### Changed
 
 - `worktree.addAll` in a sparse checkout stages nothing the patterns leave out, as `git add` does: no new file, change, removal or resolved conflict. `AddOptions.sparse` stages it all the same.
+- `transport.upload_pack` takes a v2 command's arguments as they come: one said again adds nothing, one the command does not have is refused in git's words, and a client that names 65,536 prefixes is sent every ref, as git sends them.
 - A `worktree.snapshot.Store` with `.durability = .none`, the default, syncs nothing: its packs are no longer synced. Set `.durability = .durable` to have them, and everything else a snapshot needs, synced. `OpenOptions.odb.fsync` is not read.
 - Pins aegis 0.7.0, airlock 0.11.0, almanac 0.3.0, cloak 0.27.0, conduit 0.14.0, ladar 0.2.0, parallax 0.6.0, reactor 0.13.0, strand 0.19.0, sweep 0.6.1, uplink 0.16.0, warp 0.8.0 and xenoglyph 0.8.0.
 - For development: `-Dref-formats` is `files` in ReleaseFast and `reftable` in the hardened run where it is not given; the hardened run sweeps the crashes of five operations, and ReleaseFast and the coverage build stop a merge or a rebase at one step in eleven.

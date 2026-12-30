@@ -150,6 +150,12 @@ pub const Options = struct {
     /// beside the error: an HTTP status, the server's words, what TLS found
     /// wrong. Borrowed for the session's life.
     message: ?*connection.Message = null,
+    /// The most either side may say in one message, its framing counted: a
+    /// server's listing of its refs, an answer up to its pack, a push's
+    /// report. One that says more is `error.MessageTooLarge`, and `message`
+    /// names the limit. A pack is not counted. A listing of a million refs
+    /// comes to about 100 MB.
+    max_message_bytes: aegis.units.Bytes(u64) = connection.default_max_message_bytes,
     /// The caller's time, for a credential's expiry: `credential.Options.now`.
     now: ?std.Io.Timestamp = null,
     /// Read a repository on this machine directly, as git's local clone
@@ -425,11 +431,10 @@ pub const Session = struct {
                 errdefer if (owned) here.deinit(io);
                 if (kind) |k| if (k != here.repo.objectFormat()) return error.ObjectFormatMismatch;
                 const v2 = options.protocol_v2 orelse wantsV2(options.config);
-                const conn = try upload_pack.connect(gpa, io, here, if (v2) .v2 else .v0, .{ .programs = options.means.programs });
+                const conn = try upload_pack.connect(gpa, io, here, if (v2) .v2 else .v0, .{ .programs = options.means.programs, .max_message_bytes = options.max_message_bytes });
                 owned = false;
                 errdefer conn.deinit(io);
-                conn.message_to = options.message;
-                return fromConnection(gpa, conn, service, kind);
+                return converse(gpa, conn, .{ .service = service, .kind = kind }, options);
             } else if (service == .receive_pack) {
                 // A push to this machine goes through receive-pack, as
                 // git's does — relic's own, in this process, which runs the
@@ -446,11 +451,11 @@ pub const Session = struct {
                     .filters = options.receive_filters,
                     // The path git's receive-pack would be started on.
                     .service_dir = parsed.path,
+                    .max_message_bytes = options.max_message_bytes,
                 });
                 owned = false;
                 errdefer conn.deinit(io);
-                conn.message_to = options.message;
-                return fromConnection(gpa, conn, service, kind);
+                return converse(gpa, conn, .{ .service = service, .kind = kind }, options);
             } else {
                 const here = try gpa.create(local.Remote);
                 errdefer gpa.destroy(here);
@@ -470,8 +475,7 @@ pub const Session = struct {
                     .warnings = options.warnings,
                 });
                 errdefer conn.deinit(io);
-                conn.message_to = options.message;
-                return fromConnection(gpa, conn, service, kind) catch |err| switch (err) {
+                return converse(gpa, conn, .{ .service = service, .kind = kind }, options) catch |err| switch (err) {
                     error.RemoteHungUp, error.ConnectionFailed, error.ProtocolError => return ssh.explain(gpa, io, conn, err, .{ .url = identity.url, .failure = options.auth_failure }),
                     else => |e| return e,
                 };
@@ -489,8 +493,7 @@ pub const Session = struct {
         switch (try network.connect(gpa, io, parsed, service, httpOptions(options))) {
             .smart => |conn| {
                 errdefer conn.deinit(io);
-                conn.message_to = options.message;
-                return fromConnection(gpa, conn, service, kind);
+                return converse(gpa, conn, .{ .service = service, .kind = kind }, options);
             },
             .dumb => |files| {
                 const environ = if (options.means.programs) |p| p.environ else null;
@@ -518,8 +521,7 @@ pub const Session = struct {
             .protocol_v2 = options.protocol_v2 orelse wantsV2(options.config),
         });
         errdefer conn.deinit(io);
-        conn.message_to = options.message;
-        return fromConnection(gpa, conn, service, kind);
+        return converse(gpa, conn, .{ .service = service, .kind = kind }, options);
     }
 
     /// What a conversation over HTTP is made with.
@@ -576,8 +578,7 @@ pub const Session = struct {
         if (try h.connect(service, options.service_program)) {
             const conn = h.takeOver(io);
             errdefer conn.deinit(io);
-            const session = try fromConnection(gpa, conn, service, kind);
-            return session;
+            return try converse(gpa, conn, .{ .service = service, .kind = kind }, options);
         }
         switch (service) {
             .upload_pack => if (!h.caps.fetch and !h.caps.import) return error.HelperCannotFetch,
@@ -592,6 +593,14 @@ pub const Session = struct {
             .hooks = options.hooks,
             .cloning = options.cloning,
         } } };
+    }
+
+    /// A session over the connection an opener made, which keeps what
+    /// `options` says of its messages.
+    fn converse(gpa: Allocator, conn: *Connection, asked: OpenInputs, options: Options) protocol.Error!Session {
+        conn.message_to = options.message;
+        conn.limitMessages(options.max_message_bytes);
+        return fromConnection(gpa, conn, asked.service, asked.kind);
     }
 
     /// A session over a connection already made, which it takes. The

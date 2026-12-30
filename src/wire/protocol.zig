@@ -626,6 +626,37 @@ test "an empty v0 repository advertises capabilities and no refs" {
     try testing.expect(adv.has("delete-refs"));
 }
 
+test "each message is held to the connection's limit by itself, and one past it is refused with the limit named" {
+    const gpa = testing.allocator;
+    var wire: Io.Writer.Allocating = .init(gpa);
+    defer wire.deinit();
+    for (0..2) |message| {
+        for (0..20) |i| try pkt_line.print(&wire.writer, "{f} refs/heads/{d:0>2}{s}\n", .{ Oid.zero(.sha1), i, if (i == 0 and message == 0) "\x00ofs-delta" else "" });
+        try pkt_line.flush(&wire.writer);
+    }
+    const len = wire.written().len;
+    const first = (len + "\x00ofs-delta".len) / 2;
+    for ([_]u64{ first, first - 1 }) |most| {
+        var fake: Fake = .init(wire.written());
+        var said: connection.Message = .{};
+        fake.connection.message_to = &said;
+        fake.connection.limitMessages(.fromRaw(most));
+        var adv = readAdvertisement(gpa, &fake.connection, .sha1) catch |err| {
+            try testing.expect(most < first);
+            try testing.expectEqual(error.MessageTooLarge, err);
+            var buf: [80]u8 = undefined;
+            try testing.expectEqualStrings(try std.mem.print(&buf, "the server said more than {d} bytes in one message", .{most}), said.text());
+            continue;
+        };
+        defer adv.deinit();
+        try testing.expect(most == first);
+        try testing.expectEqual(20, adv.refs.len);
+        // The next is counted from nothing.
+        const in = try fake.connection.response();
+        while (try fake.connection.readPacket(in) != .flush) {}
+    }
+}
+
 test "a server's error and a mismatched hash are refused by name" {
     const gpa = testing.allocator;
     {

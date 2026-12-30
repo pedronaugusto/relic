@@ -19,6 +19,8 @@ const fetch_mod = @import("fetch.zig");
 const push_mod = @import("push.zig");
 const object = @import("../object.zig");
 const testnet = @import("../testing/net.zig");
+const transport = @import("transport.zig");
+const connection = @import("../wire.zig").connection;
 
 /// The backend, with what the requests it saw were sent as.
 const Served = struct {
@@ -412,4 +414,75 @@ test "git clones and fetches over the dumb protocol from relic's server, its pac
     // Nor with it malformed, which git's http-backend dies on.
     try git(gpa, io, served_dir, &env, &.{ "config", "http.getanyfile", "maybe" });
     try expect.failure(error.GitFailed, testremote.gitInputEnv(gpa, io, root.dir, &env, &.{ "clone", "-q", url, refused_path }, "", false));
+}
+
+test "a fetch over HTTP is held to http.maxRequestBuffer or max_message_bytes, and a push's words to max_message_bytes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var root = testing.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    const root_path = try testremote.absolutePath(gpa, io, root.dir);
+    defer gpa.free(root_path);
+    var env = try testremote.environ(gpa);
+    defer env.deinit();
+    var source = try testremote.historyRepo(gpa, io, 2);
+    defer source.deinit();
+    const source_path = try testremote.absolutePath(gpa, io, source.dir);
+    defer gpa.free(source_path);
+    try git(gpa, io, root.dir, &env, &.{ "clone", "-q", "--bare", source_path, "served.git" });
+    var served_dir = try root.dir.openDir(io, "served.git", .{});
+    defer served_dir.close(io);
+    try git(gpa, io, served_dir, &env, &.{ "config", "http.receivepack", "true" });
+    try served_dir.writeFile(io, .{ .sub_path = "git-daemon-export-ok", .data = "" });
+
+    const Case = struct { configured: []const u8, option: ?u64, fetch: bool, push: bool };
+    for ([_]Case{
+        .{ .configured = "1m", .option = null, .fetch = true, .push = true },
+        // The configuration bounds a fetch alone, and the option both.
+        .{ .configured = "100", .option = null, .fetch = false, .push = true },
+        .{ .configured = "100", .option = 1 << 20, .fetch = true, .push = true },
+        .{ .configured = "1m", .option = 100, .fetch = false, .push = false },
+    }, 0..) |case, i| {
+        try git(gpa, io, served_dir, &env, &.{ "config", "http.maxRequestBuffer", case.configured });
+        var caller: http_backend.Caller = .{ .vtable = &Served.calls };
+        var served: Served = .{ .backend = .init(gpa, root_path, .{ .programs = null, .caller = &caller, .max_message_bytes = if (case.option) |most| .fromRaw(most) else null }) };
+        var server = uplink.Server.init(gpa, &served.answers, .{});
+        defer server.deinit(io);
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try address.listen(io, .{});
+        defer listener.deinit(io);
+        var task = try io.concurrent(runServer, .{ &server, io, &listener });
+        defer {
+            server.shutdown(io);
+            task.await(io);
+        }
+        const url = try gpa.print("http://127.0.0.1:{d}/served.git", .{listener.socket.address.getPort()});
+        defer gpa.free(url);
+        const means: transport.Means = .{ .programs = .{ .environ = &env }, .network = &testnet.network };
+
+        var target = try testgit.Repo.init(gpa, io, &.{});
+        defer target.deinit();
+        var into = try repo_mod.Repository.open(gpa, io, target.dir, .{});
+        defer into.deinit(io);
+        var said: connection.Message = .{};
+        if (fetch_mod.fetch(gpa, io, &into, url, .{ .hooks = null, .who = test_who, .refspecs = &.{"refs/heads/main"}, .means = means, .message = &said })) |outcome| {
+            var done = outcome;
+            done.deinit();
+            try testing.expect(case.fetch);
+        } else |err| {
+            try testing.expect(!case.fetch and err == error.RemoteError);
+            try testing.expect(std.mem.find(u8, said.text(), "the request is larger than 100 bytes") != null);
+        }
+
+        var from = try repo_mod.Repository.open(gpa, io, source.dir, .{});
+        defer from.deinit(io);
+        const spec = try gpa.print("main:refs/heads/new{d}", .{i});
+        defer gpa.free(spec);
+        said = .{};
+        if (push_mod.push(gpa, io, &from, url, .{ .hooks = null, .who = test_who, .refspecs = &.{spec}, .means = means, .message = &said })) |outcome| {
+            var done = outcome;
+            done.deinit();
+            try testing.expect(case.push);
+        } else |err| try testing.expect(!case.push and err != error.OutOfMemory);
+    }
 }

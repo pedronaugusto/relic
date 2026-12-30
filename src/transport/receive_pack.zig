@@ -94,6 +94,9 @@ pub const Error = error{
     ProtocolError,
     /// The client named an object format this repository is not in.
     ObjectFormatMismatch,
+    /// The client said more before its pack than `Options.max_message_bytes`.
+    /// It was told.
+    MessageTooLarge,
     /// Writing to the client failed.
     WriteFailed,
 } || Io.Reader.Error || local.Error || rev_walk.Error || quarantine_mod.Error || hooks.Error || hooks.InitError || config_mod.ValueError || Allocator.Error || Io.Cancelable;
@@ -118,6 +121,12 @@ pub const Options = struct {
     /// The largest object, or delta, of a push held in memory: a push with
     /// one longer that must be held is refused.
     max_object_bytes: aegis.units.Bytes(u64) = .literal("2GiB"),
+    /// The most taken of a push before its pack, its framing counted: its
+    /// shallow lines, its commands, its certificate and its push options.
+    /// One that says more is refused with `error.MessageTooLarge`. A push of
+    /// a million refs says about 130 MB. The pack is held to
+    /// `receive.maxInputSize` alone.
+    max_message_bytes: aegis.units.Bytes(u64) = .literal("256MiB"),
     /// `GIT_ALTERNATE_OBJECT_DIRECTORIES` as the server was started with
     /// it, which a hook reading the quarantine is handed after the
     /// repository's own.
@@ -459,7 +468,8 @@ pub const Server = struct {
         }
 
         var shallow: std.ArrayList(Oid) = .empty;
-        const commands = try s.readCommands(arena, in, &shallow);
+        var words: Words = .{ .in = in, .budget = .{ .most = s.options.max_message_bytes } };
+        const commands = try s.readCommands(arena, &words, &shallow);
         if (commands.len == 0) {
             out.flush() catch return error.WriteFailed;
             return;
@@ -477,7 +487,7 @@ pub const Server = struct {
             keeper = s.io.concurrent(keepAlive, .{s}) catch null;
         }
         var push_options: std.ArrayList([]const u8) = .empty;
-        if (s.asked.push_options) try readPushOptions(arena, in, &push_options);
+        if (s.asked.push_options) try s.readPushOptions(arena, &words, &push_options);
         if (s.certificate) |cert| if (!certificateOptionsMatch(cert, push_options.items)) {
             for (commands) |*cmd| cmd.error_string = "inconsistent push options";
         };
@@ -676,21 +686,55 @@ pub const Server = struct {
         channel.last = Io.Clock.awake.now(s.io);
     }
 
+    /// What the client says before its pack, read up to
+    /// `Options.max_message_bytes`.
+    const Words = struct { in: *Io.Reader, budget: pkt_line.Budget };
+
+    /// The client's next line. One past the limit ends the push, the client
+    /// told of it.
+    fn hear(s: *Server, words: *Words) Self.Error!pkt_line.Packet {
+        return words.budget.read(words.in) catch |err| switch (err) {
+            error.ReadFailed => error.ReadFailed,
+            error.BadPacket, error.EndOfStream => error.ProtocolError,
+            error.MessageTooLarge => s.tooLarge(words.budget.most),
+        };
+    }
+
+    /// Say that the push went past `most`: on the side band where the client
+    /// asked for one, as git's servers say an error elsewhere.
+    fn tooLarge(s: *Server, most: aegis.units.Bytes(u64)) Self.Error {
+        const words = "the push says more than {d} bytes before its pack";
+        if (s.asked.band != .none) {
+            {
+                var guard = s.channel.acquireUncancelable(s.io);
+                defer guard.deinit(s.io);
+                guard.value().band = s.asked.band;
+            }
+            try s.rpErrorPlain(words, .{most.raw()});
+            try s.send(.raw, "0000");
+        } else {
+            var buf: [128]u8 = undefined;
+            var line: Io.Writer = .fixed(&buf);
+            pkt_line.print(&line, "ERR " ++ words ++ "\n", .{most.raw()}) catch aegis.assert.never("a sentence and twenty digits fit");
+            try s.send(.raw, line.buffered());
+        }
+        return error.MessageTooLarge;
+    }
+
     /// git's `read_head_info`: shallow lines and commands to a flush, the
     /// capabilities after a NUL. A client that pushes nothing hangs up
     /// after the advertisement, or sends a flush; an end anywhere before
     /// the flush is a request cut short, and none of it is carried out.
-    fn readCommands(s: *Server, arena: Allocator, in: *Io.Reader, shallow: *std.ArrayList(Oid)) Self.Error![]Command {
+    fn readCommands(s: *Server, arena: Allocator, words: *Words, shallow: *std.ArrayList(Oid)) Self.Error![]Command {
         var commands: std.ArrayList(Command) = .empty;
-        _ = in.peekByte() catch |err| switch (err) {
+        // Every `push-cert` adds to one certificate.
+        var cert: std.ArrayList(u8) = .empty;
+        _ = words.in.peekByte() catch |err| switch (err) {
             error.EndOfStream => return commands.items,
             error.ReadFailed => return error.ReadFailed,
         };
         while (true) {
-            const packet = pkt_line.read(in) catch |err| switch (err) {
-                error.ReadFailed => return error.ReadFailed,
-                else => return error.ProtocolError,
-            };
+            const packet = try s.hear(words);
             const raw = switch (packet) {
                 .data => |d| d.readForParse(),
                 else => break,
@@ -707,13 +751,8 @@ pub const Server = struct {
             if (std.mem.eql(u8, line, "push-cert")) {
                 // A signed push: the certificate's lines, newlines kept, to
                 // `push-cert-end`, or to a flush that ends the commands too.
-                var cert: std.ArrayList(u8) = .empty;
-                if (s.certificate) |earlier| try cert.appendSlice(arena, earlier);
                 const ended = while (true) {
-                    const part = pkt_line.read(in) catch |err| switch (err) {
-                        error.ReadFailed => return error.ReadFailed,
-                        else => return error.ProtocolError,
-                    };
+                    const part = try s.hear(words);
                     const text = switch (part) {
                         .data => |d| d.readForParse(),
                         .flush => break true,
@@ -723,7 +762,7 @@ pub const Server = struct {
                     // As git's `strbuf_addstr`, to a NUL.
                     try cert.appendSlice(arena, text[0 .. std.mem.findScalar(u8, text, 0) orelse text.len]);
                 };
-                s.certificate = try cert.toOwnedSlice(arena);
+                s.certificate = cert.items;
                 if (ended) break;
                 continue;
             }
@@ -731,18 +770,30 @@ pub const Server = struct {
         }
         // git's `queue_commands_from_cert`: the lines after the header's
         // blank line, up to the signature.
-        if (s.certificate) |cert| if (cert.len != 0) {
+        if (cert.items.len != 0) {
             if (commands.items.len != 0) return error.ProtocolError;
-            const body = (std.mem.find(u8, cert, "\n\n") orelse return error.ProtocolError) + 2;
-            const end = signing.signedOffset(cert);
+            const body = (std.mem.find(u8, cert.items, "\n\n") orelse return error.ProtocolError) + 2;
+            const end = signing.signedOffset(cert.items);
             var at = body;
             while (at < end) {
-                const eol = std.mem.findScalarPos(u8, cert[0..end], at, '\n');
-                try commands.append(arena, try s.parseCommand(arena, cert[at .. eol orelse end]));
+                const eol = std.mem.findScalarPos(u8, cert.items[0..end], at, '\n');
+                try commands.append(arena, try s.parseCommand(arena, cert.items[at .. eol orelse end]));
                 at = if (eol) |e| e + 1 else end;
             }
-        };
+        }
         return commands.items;
+    }
+
+    /// git's `read_push_options`: lines to a flush.
+    fn readPushOptions(s: *Server, arena: Allocator, words: *Words, out: *std.ArrayList([]const u8)) Self.Error!void {
+        while (true) {
+            const raw = switch (try s.hear(words)) {
+                .data => |d| d.readForParse(),
+                else => return,
+            };
+            const line = if (raw.len != 0 and raw[raw.len - 1] == '\n') raw[0 .. raw.len - 1] else raw;
+            try out.append(arena, try arena.dupe(u8, line));
+        }
     }
 
     fn takeCapabilities(s: *Server, list: []const u8) Self.Error!void {
@@ -2240,22 +2291,6 @@ fn shallowRoots(arena: Allocator, io: Io, db: *odb_mod.Odb, tip: Oid, ends: *con
         }
     }
     return out.items;
-}
-
-/// git's `read_push_options`: lines to a flush.
-fn readPushOptions(arena: Allocator, in: *Io.Reader, out: *std.ArrayList([]const u8)) Self.Error!void {
-    while (true) {
-        const packet = pkt_line.read(in) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
-            else => return error.ProtocolError,
-        };
-        const raw = switch (packet) {
-            .data => |d| d.readForParse(),
-            else => return,
-        };
-        const line = if (raw.len != 0 and raw[raw.len - 1] == '\n') raw[0 .. raw.len - 1] else raw;
-        try out.append(arena, try arena.dupe(u8, line));
-    }
 }
 
 /// The absolute path of `dir`, as git writes one, in `arena`.

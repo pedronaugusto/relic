@@ -44,6 +44,9 @@ const server = @import("store.zig");
 pub const Error = error{
     /// The client sent something that is not the protocol.
     ProtocolError,
+    /// A request says more than `Options.max_message_bytes`. The client was
+    /// told, with a 413.
+    MessageTooLarge,
     /// Writing to the client failed.
     WriteFailed,
 } || pkt_line.ReadError || server.Store.Error || lock_store.Error;
@@ -118,6 +121,10 @@ pub const Options = struct {
     /// The most locks a page of a listing holds when the client names no
     /// limit.
     lock_page: u32 = 100,
+    /// The most taken of one request, its framing counted: its command, its
+    /// arguments and its lines. An object's bytes are not counted. A batch
+    /// of a hundred objects, git-lfs's own, says about 8 kB.
+    max_message_bytes: aegis.units.Bytes(u64) = .literal("64MiB"),
 };
 
 /// What the connection was started for: `git-lfs-transfer`'s second
@@ -178,10 +185,25 @@ pub const Session = struct {
         wrote catch return error.WriteFailed;
     }
 
+    /// The next line of a request, or the end of one that says too much, the
+    /// client told of it.
+    fn hear(s: *Session, budget: *pkt_line.Budget) Error!pkt_line.Packet {
+        return budget.read(s.in) catch |err| switch (err) {
+            error.MessageTooLarge => {
+                var buf: [96]u8 = undefined;
+                const text = std.mem.print(&buf, "the request is larger than {d} bytes", .{budget.most.raw()}) catch aegis.assert.never("a sentence and twenty digits fit");
+                try s.status(413, &.{}, &.{text});
+                return error.MessageTooLarge;
+            },
+            else => |e| return e,
+        };
+    }
+
     /// The next request, its strings in `arena`; `null` when the client
     /// has hung up.
     pub fn next(s: *Session, arena: Allocator) Error!?Request {
-        const first = pkt_line.read(s.in) catch |err| switch (err) {
+        var budget: pkt_line.Budget = .{ .most = s.options.max_message_bytes };
+        const first = s.hear(&budget) catch |err| switch (err) {
             error.EndOfStream => return null,
             else => |e| return e,
         };
@@ -191,7 +213,7 @@ pub const Session = struct {
         };
         var args: std.ArrayList([]const u8) = .empty;
         while (true) {
-            switch (try pkt_line.read(s.in)) {
+            switch (try s.hear(&budget)) {
                 .flush => return .{ .command = command, .args = args.items },
                 .delim => break,
                 .data => |d| try args.append(arena, try arena.dupe(u8, chomp(d.readForParse()))),
@@ -201,7 +223,7 @@ pub const Session = struct {
         if (std.mem.startsWith(u8, command, "put-object ")) return .{ .command = command, .args = args.items, .data = true };
         var lines: std.ArrayList([]const u8) = .empty;
         while (true) {
-            switch (try pkt_line.read(s.in)) {
+            switch (try s.hear(&budget)) {
                 .flush => break,
                 .data => |d| try lines.append(arena, try arena.dupe(u8, chomp(d.readForParse()))),
                 else => return error.ProtocolError,

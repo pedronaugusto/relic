@@ -11,6 +11,7 @@ const testremote = @import("../testing/remote.zig");
 const core = @import("relic_core");
 const object_walk = core.walk.object.walk;
 const std = @import("std");
+const aegis = @import("aegis");
 const expect = @import("shakedown").expect;
 const build_options_mod = @import("build_options");
 const lfs_mod = @import("lfs.zig");
@@ -747,6 +748,35 @@ test "against a real git-lfs-transfer server, what git-lfs puts there relic gets
         var none = try lfslocks.list(io, server, &repo, .{}, .{});
         defer none.deinit();
         try expect.equal(@as(usize, 0), none.locks.len);
+    }
+}
+
+test "a listing over ssh ends after a hundred pages running that bring no lock, and past max_message_bytes; an object's bytes are not counted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var extra: std.ArrayList(u8) = .empty;
+    defer extra.deinit(gpa);
+    try extra.appendSlice(gpa, "--lock-cursors=0");
+    for (1..150) |i| try extra.print(gpa, ",{d}", .{i});
+    var s = try Ssh.init(extra.items);
+    defer s.deinit();
+    var d = try s.repo("ours", &.{});
+    defer d.close(io);
+    var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+    defer repo.deinit(io);
+    for ([_]aegis.units.Bytes(u64){ .literal("1MiB"), .fromRaw(1) }, [_]anyerror{ error.MalformedResponse, error.MessageTooLarge }) |most, failure| {
+        for ([_]bool{ false, true }) |verify| {
+            const server = try t.openServer(s.fx, &repo);
+            defer server.deinit(io);
+            const options: lfslocks.Options = .{ .ref = "refs/heads/main", .max_message_bytes = most };
+            if (verify) {
+                try testing.expectError(failure, lfslocks.verify(io, server, &repo, options));
+            } else try testing.expectError(failure, lfslocks.list(io, server, &repo, .{}, options));
+            const transfer = (try server.client.sshTransfer(io, .download)).?;
+            var line = try transfer.connection(io, 0);
+            defer line.deinit(io);
+            try testing.expect(line.value().conn.message_limit == null);
+        }
     }
 }
 

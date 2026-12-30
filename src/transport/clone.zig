@@ -293,6 +293,9 @@ pub const Options = struct {
     /// Where the last thing said about a failure to reach the remote is kept,
     /// for a message beside the error: see `transport.Options.message`.
     message: ?*connection.Message = null,
+    /// The most the remote may say in one message:
+    /// `transport.Options.max_message_bytes`.
+    max_message_bytes: aegis.units.Bytes(u64) = connection.default_max_message_bytes,
     /// Where what git would print as a warning goes, as values: see
     /// `warning.Warnings`.
     warnings: ?*warning.Warnings = null,
@@ -863,6 +866,7 @@ fn transferOptions(local_copy: bool, settings: ?*const config_mod.Config, repo: 
         .prompt = options.prompt,
         .auth_failure = options.auth_failure,
         .message = options.message,
+        .max_message_bytes = options.max_message_bytes,
         .warnings = options.warnings,
         // A credential's expiry is checked against the caller's time.
         .now = gitdate.timestamp(options.who.when_secs),

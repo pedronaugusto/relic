@@ -70,6 +70,8 @@ pub const Error = error{
     LockRefused,
     /// A path that is not inside the working tree, or is a directory.
     InvalidLockPath,
+    /// A listing came to more than `Options.max_message_bytes`.
+    MessageTooLarge,
 } || attributes.Error || lfsapi.Error || fs.AtomicWriteError || fs.LockFile.OpenError || Io.Dir.CreateDirPathError || Io.Dir.StatFileError ||
     Io.Dir.SetFilePermissionsError || Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.DeleteFileError || repo_mod.Error || index_mod.ReadError ||
     lfs_settings.Settings.LoadRepoError || lfs.Lfs.LoadError;
@@ -376,6 +378,9 @@ pub const Options = struct {
     /// `null` takes the one git-lfs would: the branch at the remote that the
     /// current one pushes to, or `HEAD` when it is detached.
     ref: ?[]const u8 = null,
+    /// The most a listing's pages may come to together; past it the listing
+    /// is `error.MessageTooLarge`. A million locks come to about 150 MB.
+    max_message_bytes: aegis.units.Bytes(u64) = .literal("1GiB"),
 };
 
 /// What taking a lock came to.
@@ -600,14 +605,41 @@ pub fn unlockPath(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repos
     return unlockAsked(arena, io, server, repo, id, path, force, options);
 }
 
-/// Progress is shared by HTTP and SSH listings and verification. A repeated
-/// opaque cursor is a malformed response, including cycles longer than one.
+/// How far a listing has come, over HTTP or ssh, asked for or verified. It
+/// ends: at a cursor seen before, a cycle longer than one included, or
+/// `max_idle` pages running with no lock not listed yet, which are malformed
+/// responses, and past `most`.
 const Pagination = struct {
+    /// What the pages may come to together, and what they have.
+    most: aegis.units.Bytes(u64),
+    taken: u64 = 0,
     seen: std.StringHashMapUnmanaged(void) = .empty,
+    /// The ids listed, borrowed from the pages.
+    ids: std.StringHashMapUnmanaged(void) = .empty,
+    /// The ids before this page's, and the pages running that added none.
+    known: usize = 0,
+    idle: usize = 0,
+
+    /// A server that leaves locks out once a page is cut may send an empty
+    /// one with more to come, but not so many running.
+    const max_idle = 100;
+
+    /// Count a page of `len` bytes, before it is read.
+    fn took(p: *Pagination, len: u64) error{MessageTooLarge}!void {
+        if (len > p.most.raw() -| p.taken) return error.MessageTooLarge;
+        p.taken += len;
+    }
+
+    fn saw(p: *Pagination, arena: Allocator, locks: []const Lock) Allocator.Error!void {
+        for (locks) |l| try p.ids.put(arena, l.id, {});
+    }
 
     fn next(p: *Pagination, arena: Allocator, cursor: ?[]const u8) Self.Error!?[]const u8 {
         const value = cursor orelse return null;
         if (value.len == 0) return null;
+        p.idle = if (p.ids.count() == p.known) p.idle + 1 else 0;
+        p.known = p.ids.count();
+        if (p.idle == max_idle) return error.MalformedResponse;
         const entry = try p.seen.getOrPut(arena, value);
         if (entry.found_existing) return error.MalformedResponse;
         entry.key_ptr.* = try arena.dupe(u8, value);
@@ -635,12 +667,14 @@ pub fn list(io: Io, server: *lfsapi.Server, repo: *Repository, filter: Filter, o
     const before: Cache = if (whole) try .load(arena, io, server, ref) else .{};
     var locks: std.ArrayList(Lock) = .empty;
     var cursor: ?[]const u8 = null;
-    var pages: Pagination = .{};
+    var pages: Pagination = .{ .most = options.max_message_bytes };
     const ssh = try server.client.sshTransfer(io, .download);
     while (true) {
         if (ssh) |t| {
             const page = try sshListPage(arena, io, server, t, .{ .path = filter.path, .id = filter.id, .cursor = cursor, .limit = filter.limit, .refspec = ref, .verify = false });
+            try pages.took(page.bytes);
             for (page.locks) |l| {
+                try pages.saw(arena, &.{l.lock});
                 try locks.append(arena, l.lock);
                 if (filter.limit != 0 and locks.items.len >= filter.limit) break;
             }
@@ -672,11 +706,14 @@ pub fn list(io: Io, server: *lfsapi.Server, repo: *Repository, filter: Filter, o
             return error.LockingUnsupported;
         }
         if (status != .ok) return server.client.failStatus(io, ex, "locks");
-        const page = try parseListPage(arena, try ex.readJson(io, 64 << 20));
+        const json = try ex.readJson(io, 64 << 20);
+        try pages.took(json.readForParse().len);
+        const page = try parseListPage(arena, json);
         if (page.message) |m| {
             try server.client.noteStatus(io, ex, m);
             return error.LockRefused;
         }
+        try pages.saw(arena, page.locks);
         for (page.locks) |l| {
             try locks.append(arena, l);
             if (filter.limit != 0 and locks.items.len >= filter.limit) break;
@@ -710,16 +747,20 @@ pub fn verify(io: Io, server: *lfsapi.Server, repo: *Repository, options: Option
     var ours: std.ArrayList(Lock) = .empty;
     var theirs: std.ArrayList(Lock) = .empty;
     var cursor: ?[]const u8 = null;
-    var pages: Pagination = .{};
+    var pages: Pagination = .{ .most = options.max_message_bytes };
     const ssh = try server.client.sshTransfer(io, .upload);
     while (true) {
         if (ssh) |t| {
             const page = try sshListPage(arena, io, server, t, .{ .cursor = cursor, .refspec = ref, .verify = true });
-            for (page.locks) |l| switch (l.who) {
-                .ours => try ours.append(arena, l.lock),
-                .theirs => try theirs.append(arena, l.lock),
-                .unknown => {},
-            };
+            try pages.took(page.bytes);
+            for (page.locks) |l| {
+                try pages.saw(arena, &.{l.lock});
+                switch (l.who) {
+                    .ours => try ours.append(arena, l.lock),
+                    .theirs => try theirs.append(arena, l.lock),
+                    .unknown => {},
+                }
+            }
             cursor = try pages.next(arena, page.next_cursor) orelse break;
             continue;
         }
@@ -742,11 +783,15 @@ pub fn verify(io: Io, server: *lfsapi.Server, repo: *Repository, options: Option
             return error.LockingUnsupported;
         }
         if (status != .ok) return server.client.failStatus(io, ex, "locks/verify");
-        const page = try parseVerifyPage(arena, try ex.readJson(io, 64 << 20));
+        const json = try ex.readJson(io, 64 << 20);
+        try pages.took(json.readForParse().len);
+        const page = try parseVerifyPage(arena, json);
         if (page.message) |m| {
             try server.client.noteStatus(io, ex, m);
             return error.LockRefused;
         }
+        try pages.saw(arena, page.ours);
+        try pages.saw(arena, page.theirs);
         try ours.appendSlice(arena, page.ours);
         try theirs.appendSlice(arena, page.theirs);
         cursor = try pages.next(arena, page.next_cursor) orelse break;
@@ -859,10 +904,13 @@ const SshQuery = struct {
     verify: bool,
 };
 
+/// A page of `list-lock`, and what its lines came to.
+const SshPage = struct { locks: []const SshListed, next_cursor: ?[]const u8, bytes: u64 };
+
 /// One page of `list-lock`: the locks, each declared by a `lock <id>` line
 /// and described by `path`, `locked-at`, `ownername` and `owner` lines
 /// naming the same id.
-fn sshListPage(arena: Allocator, io: Io, server: *lfsapi.Server, t: *lfsssh.Transfer, q: SshQuery) Error!struct { locks: []const SshListed, next_cursor: ?[]const u8 } {
+fn sshListPage(arena: Allocator, io: Io, server: *lfsapi.Server, t: *lfsssh.Transfer, q: SshQuery) Error!SshPage {
     var held = try t.connection(io, 0);
     defer held.deinit(io);
     const conn = held.value();
@@ -880,7 +928,10 @@ fn sshListPage(arena: Allocator, io: Io, server: *lfsapi.Server, t: *lfsssh.Tran
     try conn.send(io, "list-lock", args.items);
     const status = try conn.readAnswer(arena, io);
     if (!status.ok()) return sshFailed(io, server, status, if (q.verify) "locks/verify" else "locks");
-    return .{ .locks = try parseSshLocks(arena, status.lines), .next_cursor = status.arg("next-cursor") };
+    var bytes: u64 = 0;
+    for (status.lines.readForParse()) |line| bytes += line.len;
+    for (status.args) |arg| bytes += arg.len;
+    return .{ .locks = try parseSshLocks(arena, status.lines), .next_cursor = status.arg("next-cursor"), .bytes = bytes };
 }
 
 /// Errors from `parseSshLocks`.

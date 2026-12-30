@@ -10,6 +10,7 @@
 //! suite is reached.
 
 const std = @import("std");
+const aegis = @import("aegis");
 const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -507,6 +508,40 @@ test "LFS HTTP pagination ends or fails without publishing partial caches" {
             }
 
             try expect.equal(cursors.len, fx.server.lock_page);
+        }
+    }
+}
+
+test "a listing ends after a hundred pages running that bring no lock, and past max_message_bytes over HTTP" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // One lock, on every page; each cursor new.
+    var names: [150][3]u8 = undefined;
+    var cursors: [names.len]?[]const u8 = undefined;
+    for (&names, &cursors, 0..) |*name, *cursor, i| cursor.* = std.mem.print(name, "{d:0>3}", .{i}) catch unreachable;
+    for ([_]bool{ false, true }) |verify| {
+        const fx = try Fixture.init(gpa, io, .{ .lock_cursors = &cursors });
+        defer fx.deinit();
+        const helper = try testlfs.credentialHelper(gpa, io, fx.tools, "nobody", "no", "no");
+        defer gpa.free(helper);
+        var d = try fx.workRepo("ours", helper);
+        defer d.close(io);
+        var repo = try repo_mod.Repository.open(gpa, io, d, .{});
+        defer repo.deinit(io);
+        const server = try lfsapi.Server.open(gpa, io, &repo, "origin", .{ .means = .{ .programs = fx.programs(), .network = &testlfs.network } });
+        defer server.deinit(io);
+        try fx.server.addLock("a.bin", "anonymous");
+        const Asked = struct { most: aegis.units.Bytes(u64), failure: anyerror, pages: usize };
+        for ([_]Asked{
+            .{ .most = .literal("1MiB"), .failure = error.MalformedResponse, .pages = 101 },
+            .{ .most = .fromRaw(1), .failure = error.MessageTooLarge, .pages = 1 },
+        }) |asked| {
+            fx.server.lock_page = 0;
+            const options: lfslocks.Options = .{ .ref = "refs/heads/main", .max_message_bytes = asked.most };
+            if (verify) {
+                try testing.expectError(asked.failure, lfslocks.verify(io, server, &repo, options));
+            } else try testing.expectError(asked.failure, lfslocks.list(io, server, &repo, .{}, options));
+            try testing.expectEqual(asked.pages, fx.server.lock_page);
         }
     }
 }

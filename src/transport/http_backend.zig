@@ -88,6 +88,14 @@ pub const Options = struct {
     filters: submodule.FilterSource = .configured,
     /// `receive_pack.Options.max_object_bytes`, for every push served.
     max_object_bytes: aegis.units.Bytes(u64) = .literal("2GiB"),
+    /// The most taken of a fetch's request, and of a push before its pack:
+    /// the two servers' `max_message_bytes`. `null` takes, for a fetch, the
+    /// repository's `http.maxRequestBuffer`, 64 MiB where it says none, and
+    /// for a push `receive_pack.Options`' own. A clone of a million refs
+    /// asks for about 50 MB. It is counted once a request's gzip is undone,
+    /// where git's http-backend counts `http.maxRequestBuffer` as sent, so
+    /// one number lets less through here than there.
+    max_message_bytes: ?aegis.units.Bytes(u64) = null,
     caller: *Caller,
 };
 
@@ -251,14 +259,22 @@ pub const Backend = struct {
 
     const Step = enum { advertise, request };
 
+    /// `Options.max_message_bytes` for a fetch.
+    fn fetchLimit(b: *const Backend, config: *const config_mod.Config) config_mod.ValueError!aegis.units.Bytes(u64) {
+        if (b.options.max_message_bytes) |most| return most;
+        const unset: aegis.units.Bytes(u64) = .literal("64MiB");
+        return .fromRaw(try config.getInt(c_ulong, "http.maxrequestbuffer", @intCast(unset.raw())));
+    }
+
     fn run(b: *Backend, io: Io, remote: *local.Remote, service: Service, version: protocol.Version, user: ?[]const u8, request: *Request, w: *Io.Writer, step: Step) ErrorNamespace.Error!void {
         // The servers read whole packets out of their reader's buffer.
         const buffer = try b.gpa.alloc(u8, pkt_line.max_line);
         defer b.gpa.free(buffer);
+        // How much of the body is taken is each server's to say.
         var body = request.reader(io).limited(.unlimited, buffer);
         switch (service) {
             .upload_pack => {
-                var server: upload_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .programs = null });
+                var server: upload_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .programs = null, .max_message_bytes = try b.fetchLimit(remote.repo.configuration()) });
                 switch (step) {
                     .advertise => try server.advertise(w),
                     .request => try server.serveRequest(w, &body.interface),
@@ -275,7 +291,9 @@ pub const Backend = struct {
                     const host = if (std.mem.findScalarLast(u8, address, ':')) |colon| address[0..colon] else address;
                     who.email = std.mem.print(&email_buf, "{s}@http.{s}", .{ name, std.mem.trim(u8, host, "[]") }) catch name;
                 }
-                var server: receive_pack.Server = try .init(b.gpa, io, remote, version, .{ .stateless = true, .who = who, .programs = b.options.programs, .filters = b.options.filters, .max_object_bytes = b.options.max_object_bytes });
+                var options: receive_pack.Options = .{ .stateless = true, .who = who, .programs = b.options.programs, .filters = b.options.filters, .max_object_bytes = b.options.max_object_bytes };
+                if (b.options.max_message_bytes) |most| options.max_message_bytes = most;
+                var server: receive_pack.Server = try .init(b.gpa, io, remote, version, options);
                 defer server.deinit();
                 switch (step) {
                     .advertise => try server.advertise(w),

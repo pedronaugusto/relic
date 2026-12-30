@@ -121,6 +121,63 @@ test "a connection is served whole: an object up, checked and down, a lock taken
     try testing.expect(std.mem.endsWith(u8, text, "status 200\n==\n"));
 }
 
+test "a request that says more than max_message_bytes is answered 413 with the limit, and one that says as much is served" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: server.Directory = .{ .dir = .of(tmp.dir) };
+    const Who = struct {
+        fn authorize(_: *Caller, _: []const u8, _: server.Access) Verdict {
+            return .{ .allow = "ada" };
+        }
+        fn now(_: *Caller) i64 {
+            return 1790244000;
+        }
+    };
+    var caller: Caller = .{ .vtable = &.{ .authorize = Who.authorize, .now = Who.now } };
+    // The arguments past it, and then the lines.
+    for ([_]bool{ false, true }) |in_lines| {
+        var asked: Io.Writer.Allocating = .init(gpa);
+        defer asked.deinit();
+        try pkt_line.write(&asked.writer, "batch\n");
+        if (in_lines) try pkt_line.delim(&asked.writer);
+        for (0..100) |i| try pkt_line.print(&asked.writer, "{d:0>64} 1\n", .{i});
+        try pkt_line.flush(&asked.writer);
+        const len = asked.written().len;
+        for ([_]u64{ len, len - 1 }) |most| {
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            var in: Io.Reader = .fixed(asked.written());
+            var buffer: [pkt_line.max_line]u8 = undefined;
+            var limited = in.limited(.unlimited, &buffer);
+            var answered: Io.Writer.Allocating = .init(gpa);
+            defer answered.deinit();
+            var session: transfer.Session = .{
+                .gpa = gpa,
+                .io = io,
+                .git_dir = .of(tmp.dir),
+                .shared = .umask,
+                .repository = "repo.git",
+                .operation = .upload,
+                .options = .{ .store = directory.store(), .caller = &caller, .max_message_bytes = .fromRaw(most) },
+                .in = &limited.interface,
+                .out = &answered.writer,
+            };
+            const next = session.next(arena_state.allocator());
+            if (most == len) {
+                const request = (try next).?;
+                try testing.expectEqual(100, if (in_lines) request.lines.len else request.args.len);
+                continue;
+            }
+            try testing.expectError(error.MessageTooLarge, next);
+            var said: [64]u8 = undefined;
+            try testing.expect(std.mem.find(u8, answered.written(), "status 413\n") != null);
+            try testing.expect(std.mem.find(u8, answered.written(), try std.mem.print(&said, "the request is larger than {d} bytes", .{most})) != null);
+        }
+    }
+}
+
 test "a cancel that stops a read of an object coming up is its reader's to say, not a protocol error" {
     const gpa = testing.allocator;
     const io = testing.io;

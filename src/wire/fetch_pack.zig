@@ -250,6 +250,9 @@ pub fn negotiateOnly(gpa: Allocator, io: Io, conn: *Connection, inputs: Inputs) 
     for (request.tips) |tip| try negotiator.addTip(tip);
     var acked: std.ArrayList(Oid) = .empty;
     errdefer acked.deinit(gpa);
+    // What the server was offered, and whether it said it has it.
+    var offered: Oid.Map(bool) = .empty;
+    defer offered.deinit(gpa);
     var haves_to_send: usize = 16;
     var in_vain: usize = 0;
     var seen_ack = false;
@@ -261,11 +264,13 @@ pub fn negotiateOnly(gpa: Allocator, io: Io, conn: *Connection, inputs: Inputs) 
             pkt_line.write(w, "wait-for-done") catch |e| break :write e;
             for (request.include_haves) |oid| {
                 if (!try negotiator.haveSent(oid)) continue;
+                _ = try offered.getOrPutValue(gpa, oid, false);
                 pkt_line.print(w, "have {f}\n", .{oid}) catch |e| break :write e;
             }
             var added: usize = 0;
             while (added < haves_to_send) {
                 const oid = (try negotiator.next()) orelse break;
+                _ = try offered.getOrPutValue(gpa, oid, false);
                 pkt_line.print(w, "have {f}\n", .{oid}) catch |e| break :write e;
                 added += 1;
             }
@@ -292,12 +297,14 @@ pub fn negotiateOnly(gpa: Allocator, io: Io, conn: *Connection, inputs: Inputs) 
             // A pack is never asked for here: git's "unexpected 'ready'".
             if (!std.mem.startsWith(u8, line, "ACK ")) return error.ProtocolError;
             const oid = Oid.parse(adv.kind, line[4..]) catch return error.ProtocolError;
+            // One never offered tells the client nothing.
+            const said = offered.getPtr(oid) orelse continue;
             _ = try negotiator.ack(oid);
             in_vain = 0;
             seen_ack = true;
-            var known = false;
-            for (acked.items) |c| known = known or c.eql(oid);
-            if (!known) try acked.append(gpa, oid);
+            if (said.*) continue;
+            said.* = true;
+            try acked.append(gpa, oid);
         }
         if (try negotiator.everyTipCommon(request.tips)) last = true;
     }
@@ -1368,6 +1375,30 @@ test "a server that gives up among its acknowledgments is heard, and its words k
         .request = .{ .wants = &.{}, .tips = &.{} },
     }));
     try testing.expectEqualStrings("out of memory", fake.connection.message());
+}
+
+test "negotiate-only takes for common what it offered, and nothing else the server names" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // With nothing to offer, no object is looked for.
+    var db: Odb = undefined;
+    var wire: Io.Writer.Allocating = .init(gpa);
+    defer wire.deinit();
+    for ([_][]const u8{ "version 2\n", "fetch=wait-for-done\n" }) |line| try pkt_line.write(&wire.writer, line);
+    try pkt_line.flush(&wire.writer);
+    try pkt_line.write(&wire.writer, "acknowledgments\n");
+    for (0..3) |i| try pkt_line.print(&wire.writer, "ACK {d:0>40}\n", .{i});
+    try pkt_line.flush(&wire.writer);
+    var fake: protocol.Fake = .init(wire.written());
+    var advertisement = try protocol.readAdvertisement(gpa, &fake.connection, .sha1);
+    defer advertisement.deinit();
+    const common = try negotiateOnly(gpa, io, &fake.connection, .{
+        .advertisement = &advertisement,
+        .db = &db,
+        .request = .{ .wants = &.{}, .tips = &.{}, .negotiation = .noop },
+    });
+    defer gpa.free(common);
+    try testing.expectEqual(0, common.len);
 }
 
 test "fuzz: a shallow-info line is a boundary commit or a named failure" {

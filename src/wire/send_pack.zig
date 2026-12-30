@@ -238,13 +238,14 @@ pub fn send(
         const buffer = try gpa.alloc(u8, pkt_line.max_line + 4);
         defer gpa.free(buffer);
         var demux: side_band.Demux = .init(in, buffer, request.progress);
-        readReport(gpa, &report, &demux.interface, .{ .commands = request.commands, .kind = adv.kind }) catch |err| return mapBand(conn, &demux, err);
+        readReport(gpa, &report, &demux.interface, .{ .commands = request.commands, .kind = adv.kind, .limit = conn.message_limit }) catch |err| return mapBand(conn, &demux, err);
         // Whatever follows on the side-band — progress — runs to its flush.
         _ = demux.interface.discardRemaining() catch |err| return mapBand(conn, &demux, err);
     } else {
-        readReport(gpa, &report, in, .{ .commands = request.commands, .kind = adv.kind }) catch |err| switch (err) {
+        readReport(gpa, &report, in, .{ .commands = request.commands, .kind = adv.kind, .limit = conn.message_limit }) catch |err| switch (err) {
             error.ReadFailed => return conn.failure(),
             error.EndOfStream => return error.RemoteHungUp,
+            error.MessageTooLarge => return conn.tooLarge(),
             else => |e| return e,
         };
     }
@@ -296,11 +297,12 @@ fn writeCommands(
     }
 }
 
-const ReportError = error{ ProtocolError, ReadFailed, EndOfStream } || Allocator.Error;
+const ReportError = error{ ProtocolError, ReadFailed, EndOfStream, MessageTooLarge } || Allocator.Error;
 
 /// What a report is read against: the commands sent, whose refs alone it
-/// may speak of, and the object format its names are in.
-const Against = struct { commands: []const Command, kind: hash.Kind };
+/// may speak of, the object format its names are in, and what it may come
+/// to, the connection's `message_limit`.
+const Against = struct { commands: []const Command, kind: hash.Kind, limit: ?pkt_line.Budget = null };
 
 /// git's `receive_status`: `unpack`, then an `ok` or `ng` per ref, each
 /// line about a ref sent (another is passed over, as git warns of it), a
@@ -320,11 +322,12 @@ fn readReport(gpa: Allocator, report: *Report, r: *Io.Reader, against: Against) 
     var new_update = false;
     var update_open = false;
     var first = true;
+    var limit = against.limit;
     while (true) {
-        const packet = pkt_line.read(r) catch |err| switch (err) {
+        const read: pkt_line.BudgetError!pkt_line.Packet = if (limit) |*budget| budget.read(r) else pkt_line.read(r);
+        const packet = read catch |err| switch (err) {
             error.BadPacket => return error.ProtocolError,
-            error.ReadFailed => return error.ReadFailed,
-            error.EndOfStream => return error.EndOfStream,
+            error.ReadFailed, error.EndOfStream, error.MessageTooLarge => |e| return e,
         };
         const line = switch (packet) {
             .flush => break,
@@ -391,6 +394,7 @@ fn mapBand(conn: *Connection, demux: *side_band.Demux, err: ReportError) Error {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ProtocolError => return error.ProtocolError,
+        error.MessageTooLarge => return conn.tooLarge(),
         else => {},
     }
     const why = demux.err orelse return if (err == error.EndOfStream) error.RemoteHungUp else conn.failure();
@@ -429,6 +433,33 @@ test "a report reads its refs, their reasons and a failed unpack" {
     try testing.expect(report.stray_option);
     try testing.expect(report.find("refs/heads/main").?.ok());
     try testing.expectEqualStrings("non-fast-forward", report.find("refs/heads/side").?.message.?);
+}
+
+test "a report that goes on past its limit is refused, and one within it is read" {
+    const gpa = testing.allocator;
+    const commands = [_]Command{.{ .name = "refs/heads/main", .old = .zero(.sha1), .new = .zero(.sha1) }};
+    var wire: Io.Writer.Allocating = .init(gpa);
+    defer wire.deinit();
+    try pkt_line.write(&wire.writer, "unpack ok\n");
+    // Each pair is one more update of the one ref.
+    for (0..64) |_| {
+        try pkt_line.write(&wire.writer, "ok refs/heads/main\n");
+        try pkt_line.write(&wire.writer, "option refname refs/heads/main\n");
+    }
+    try pkt_line.flush(&wire.writer);
+    const len = wire.written().len;
+    for ([_]u64{ len, len - 1 }) |most| {
+        var buffer: [pkt_line.max_line]u8 = undefined;
+        var fixed: Io.Reader = .fixed(wire.written());
+        var in = fixed.limited(.unlimited, &buffer);
+        var report: Report = .{ .arena = .init(gpa), .unpack_ok = true, .unpack_message = null, .refs = &.{} };
+        defer report.deinit();
+        const read = readReport(gpa, &report, &in.interface, .{ .commands = &commands, .kind = .sha1, .limit = .{ .most = .fromRaw(most) } });
+        if (most == len) {
+            try read;
+            try testing.expectEqual(64, report.refs[0].updates.len);
+        } else try testing.expectError(error.MessageTooLarge, read);
+    }
 }
 
 test "a report names its refs in any order, a ref twice or one not sent, and options follow the last" {

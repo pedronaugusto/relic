@@ -71,6 +71,34 @@ pub fn read(r: *Io.Reader) Self.ReadError!Packet {
     };
 }
 
+/// Errors from `Budget.read`.
+pub const BudgetError = error{
+    /// The lines come to more than the budget's `most`.
+    MessageTooLarge,
+} || Self.ReadError;
+
+/// How much is taken of a message that only the other side ends: each line
+/// counted with its four digits, and the message refused once it comes to
+/// more than `most`. What is kept of the lines has a bound then, whatever
+/// the other side sends.
+pub const Budget = struct {
+    most: aegis.units.Bytes(u64),
+    /// What the lines read so far come to.
+    taken: u64 = 0,
+
+    /// Read one line as `read` does, or refuse the one that goes past `most`.
+    pub fn read(b: *Budget, r: *Io.Reader) Self.BudgetError!Packet {
+        const packet = try Self.read(r);
+        const len: u64 = 4 + switch (packet) {
+            .flush, .delim, .response_end => 0,
+            .data => |data| data.readForParse().len,
+        };
+        if (len > b.most.raw() -| b.taken) return error.MessageTooLarge;
+        b.taken += len;
+        return packet;
+    }
+};
+
 /// The length four digits say, or null when they are not hexadecimal or
 /// say more than `max_line`. Either case of digit is read, as git reads.
 pub fn parseLength(head: *const [4]u8) ?usize {
@@ -172,6 +200,20 @@ test "a length that is not a line is refused by name" {
     try expect.equal(@as(?usize, max_line), parseLength("fff0"));
 }
 
+test "a budget takes lines up to its limit, their digits counted, and refuses the one past it" {
+    // Eight bytes, four and nine.
+    const sent = "0008abcd" ++ "0000" ++ "0009abcde";
+    for ([_]u64{ 21, 20, 12, 11, 8, 7, 0 }, [_]usize{ 3, 2, 2, 1, 1, 0, 0 }) |most, taken| {
+        var buffer: [max_line]u8 = undefined;
+        var fixed: Io.Reader = .fixed(sent);
+        var in = fixed.limited(.unlimited, &buffer);
+        var budget: Budget = .{ .most = .fromRaw(most) };
+        for (0..taken) |_| _ = try budget.read(&in.interface);
+        const past = budget.read(&in.interface);
+        if (taken == 3) try expect.failure(error.EndOfStream, past) else try expect.failure(error.MessageTooLarge, past);
+    }
+}
+
 test "data past the longest line is refused before a byte is written" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -249,4 +291,4 @@ fn fuzzRead(_: void, case: *shakedown.Case) anyerror!void {
 }
 
 /// All errors reported by this namespace.
-pub const Error = ReadError || WriteError || Self.ReadError || Self.WriteError || Io.Writer.Error;
+pub const Error = BudgetError || WriteError || Self.ReadError || Self.WriteError || Io.Writer.Error;

@@ -508,6 +508,12 @@ objects in a store the caller gives (a directory, or S3-compatible storage the
 client reaches through signed URLs) and every request put to the caller's
 hook, and git-lfs pushes, clones, pulls and locks against it.
 
+**What the other side says has a limit.** `max_message_bytes` bounds one message
+before its pack: 1 GiB of a server's words, where a listing of a million refs
+comes to about 100 MB, and 256 MiB of a client's, where a clone of them asks for
+about 50 MB. Past it is `error.MessageTooLarge`. The pack has limits of its own,
+`receive.maxInputSize` and `max_object_bytes`.
+
 **The hash is the floor under a repository whose files have size.** Both
 architectures carry SHA-1 instructions, and this package uses them: aarch64's
 `sha1c`, `sha1p`, `sha1m`, `sha1h`, `sha1su0` and `sha1su1`, x86-64's
