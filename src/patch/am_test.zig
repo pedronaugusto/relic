@@ -791,6 +791,7 @@ test "am canceled at any step has a patch in HEAD and is past its mail, or neith
     try baseFiles(io, &fixture);
     try fixture.exec(io, &.{ "add", "-A" });
     try fixture.exec(io, &.{ "commit", "-q", "-m", "base" });
+    try fixture.slim(io);
     const Apply = struct {
         fixture: *testgit.Repo,
         mbox: []const u8,

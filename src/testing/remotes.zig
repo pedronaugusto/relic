@@ -658,6 +658,7 @@ const Canceled = struct {
             try Pair.init(gpa, io, &pair, format, script);
             defer pair.deinit();
             try pair.ours.exec(io, &.{ "pack-refs", "--all" });
+            try pair.ours.slim(io);
             const before = try stateOf(gpa, io, pair.ours.dir);
             defer gpa.free(before);
             var change: Canceled = .{ .source = &pair.ours, .do = do, .before = before };

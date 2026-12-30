@@ -808,6 +808,7 @@ test "a rename of the checked-out branch canceled at any step leaves the branch,
             try fixture.exec(io, &.{ "add", "a" });
             try fixture.exec(io, &.{ "commit", "-q", "-m", "one" });
             try fixture.exec(io, &.{ "config", "branch.main.remote", "origin" });
+            try fixture.slim(io);
             var canceled: CanceledRename = .{ .fixture = &fixture };
             try testing_io.everyCancel(gpa, io, &canceled);
         }
@@ -867,6 +868,7 @@ test "a delete canceled at any step takes every branch with its section of the c
                 defer gpa.free(setting);
                 try fixture.exec(io, &.{ "config", setting, "origin" });
             }
+            try fixture.slim(io);
             var canceled: CanceledDelete = .{ .fixture = &fixture };
             try testing_io.everyCancel(gpa, io, &canceled);
         }

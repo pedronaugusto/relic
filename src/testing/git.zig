@@ -195,6 +195,14 @@ pub const Repo = struct {
         return copied(gpa, io, source, &nested);
     }
 
+    /// Make this repository small to copy, for a test that copies it for each
+    /// run: its objects in one pack, and git's sample hooks gone.
+    pub fn slim(repo: *Repo, io: Io) !void {
+        try repo.exec(io, &.{ "repack", "-adq" });
+        try repo.dir.deleteTree(io, ".git/hooks");
+        try repo.dir.createDir(io, ".git/hooks", .default_dir);
+    }
+
     /// `source` copied to the byte with an isolated environment of its
     /// own, and how many `.git`s below the top it copied.
     fn copied(gpa: Allocator, io: Io, source: *const Repo, nested: *usize) !Repo {

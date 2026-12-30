@@ -277,6 +277,7 @@ test "a commit that ends a merge, a pick or a rebase's stop, canceled at any ste
                     try stopped.writeFile(io, "f", "both\n");
                     try stopped.exec(io, &.{ "add", "f" });
                 }
+                try stopped.slim(io);
                 var canceled: CanceledCommit = .{ .stopped = &stopped, .op = op, .before = try history.oidOf(gpa, io, &stopped, "HEAD") };
                 testing_io.everyCancel(gpa, io, &canceled) catch |err| {
                     std.debug.print("in a {t}\n", .{op});
