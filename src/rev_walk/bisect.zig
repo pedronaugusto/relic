@@ -39,6 +39,7 @@ const decimal = @import("../text.zig").decimal;
 const state_file = @import("../repo/state.zig");
 const undo = @import("../refs/undo.zig");
 const shakedown = @import("shakedown");
+const testing_io = @import("../testing/io.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -2134,50 +2135,67 @@ fn takeBackStart(io: Io, t: *Twin) !void {
     return undo.takeBack(io, null, Unstart{ .c = &c });
 }
 
-test "a cancel at any step of taking back a bisect start leaves none of it, and is not dropped" {
-    try testgit.eachRefFormat(struct {
-        fn inFormat(format: testgit.RefFormat) !void {
-            const gpa = std.testing.allocator;
-            const io = std.testing.io;
-            var t: Twin = undefined;
-            try Twin.init(gpa, io, &t, format, 0);
-            defer t.deinit(io);
-            const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
-            defer faults.deinit();
-            const canceled = faults.io();
-            var step: u32 = 1;
-            var landed: usize = 0;
-            while (true) : (step += 1) {
-                errdefer std.log.err("canceled at step {d}", .{step});
-                try begun(io, &t);
-                const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .n = step } }, .fault = .cancel, .times = 1 }};
-                try faults.setPlan(&plan);
-                faults.reset();
-                try takeBackStart(canceled, &t);
-                const fired = faults.fired();
-                if (fired.len == 0) {
-                    // Past the undo's last step: the next call, this test's
-                    // own, would meet the cancel.
-                    try expectNoBisection(io, &t);
-                    break;
-                }
-                // One planned where cancels are blocked never lands.
-                const lands = for (faults.trace().records()) |record| {
-                    if (record.step == fired[0].step) break switch (record.event.outcome) {
-                        .err => |err| err == error.Canceled,
-                        .ok => false,
-                    };
-                } else false;
-                const waits = if (canceled.checkCancel()) |_| false else |_| true;
-                try expect.equal(lands, waits);
+/// Cancels one step in `every.count` of the undo, from step `every.index`,
+/// until one lies past its last: the tests of one count have every step.
+fn cancelUndo(every: shakedown.Shard) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (try testgit.refFormats(gpa, io)) |format| {
+        errdefer std.log.err("in the {t} ref format", .{format});
+        var t: Twin = undefined;
+        try Twin.init(gpa, io, &t, format, 0);
+        defer t.deinit(io);
+        const faults = try shakedown.FaultIo.init(gpa, io, .{ .trace = .all });
+        defer faults.deinit();
+        const canceled = faults.io();
+        var step: u32 = every.index + 1;
+        var landed: usize = 0;
+        while (true) : (step += every.count) {
+            errdefer std.log.err("canceled at step {d}", .{step});
+            try begun(io, &t);
+            const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .n = step } }, .fault = .cancel, .times = 1 }};
+            try faults.setPlan(&plan);
+            faults.reset();
+            try takeBackStart(canceled, &t);
+            const fired = faults.fired();
+            if (fired.len == 0) {
+                // Past the undo's last step: the next call, this test's
+                // own, would meet the cancel.
                 try expectNoBisection(io, &t);
-                landed += @intFromBool(lands);
+                break;
             }
-            // The refs' step and each of the files' was canceled.
-            try std.testing.expect(landed > 8);
-            if (format == .reftable) try testgit.expectTablesListed(io, t.ours.dir);
+            // One planned where cancels are blocked never lands.
+            const lands = for (faults.trace().records()) |record| {
+                if (record.step == fired[0].step) break switch (record.event.outcome) {
+                    .err => |err| err == error.Canceled,
+                    .ok => false,
+                };
+            } else false;
+            const waits = if (canceled.checkCancel()) |_| false else |_| true;
+            try expect.equal(lands, waits);
+            try expectNoBisection(io, &t);
+            landed += @intFromBool(lands);
         }
-    }.inFormat);
+        // The refs' step and each of the files' was canceled.
+        try std.testing.expect(landed > 8 / every.count);
+        if (format == .reftable) try testgit.expectTablesListed(io, t.ours.dir);
+    }
+}
+
+test "a cancel at any step of taking back a bisect start leaves none of it, and is not dropped, 1 of 4" {
+    try cancelUndo(try testing_io.rangeOf(@src(), @embedFile("bisect.zig")));
+}
+
+test "a cancel at any step of taking back a bisect start leaves none of it, and is not dropped, 2 of 4" {
+    try cancelUndo(try testing_io.rangeOf(@src(), @embedFile("bisect.zig")));
+}
+
+test "a cancel at any step of taking back a bisect start leaves none of it, and is not dropped, 3 of 4" {
+    try cancelUndo(try testing_io.rangeOf(@src(), @embedFile("bisect.zig")));
+}
+
+test "a cancel at any step of taking back a bisect start leaves none of it, and is not dropped, 4 of 4" {
+    try cancelUndo(try testing_io.rangeOf(@src(), @embedFile("bisect.zig")));
 }
 
 test "a bisect start whose commit cannot be checked out is taken back though the task is canceled" {

@@ -649,8 +649,9 @@ const Canceled = struct {
         if (!std.mem.eql(u8, r.after, now)) try std.testing.expectEqualStrings(r.before, now);
     }
 
-    /// `do` canceled everywhere in `script`'s repository, its refs packed.
-    fn everywhere(do: *const fn (std.mem.Allocator, Io, *Repository) anyerror!void) !void {
+    /// `do` canceled at each step of `range` in `script`'s repository, its
+    /// refs packed.
+    fn everywhere(do: *const fn (std.mem.Allocator, Io, *Repository) anyerror!void, range: shakedown.Shard) !void {
         const io = std.testing.io;
         for (try testgit.refFormats(gpa, io)) |format| {
             errdefer std.debug.print("in the {t} ref format\n", .{format});
@@ -673,17 +674,29 @@ const Canceled = struct {
             defer gpa.free(after);
             try std.testing.expect(!std.mem.eql(u8, before, after));
             change.after = after;
-            try testing_io.everyCancel(gpa, io, &change);
+            try testing_io.everyCancelIn(gpa, io, &change, range);
         }
     }
 };
 
-test "a rename canceled anywhere is made whole or not at all, packed refs and logs with it" {
-    try Canceled.everywhere(renames("origin", "other", 3, &.{}));
+test "a rename canceled anywhere is made whole or not at all, packed refs and logs with it, 1 of 4" {
+    try Canceled.everywhere(renames("origin", "other", 3, &.{}), try testing_io.rangeOf(@src(), @embedFile("remotes.zig")));
+}
+
+test "a rename canceled anywhere is made whole or not at all, packed refs and logs with it, 2 of 4" {
+    try Canceled.everywhere(renames("origin", "other", 3, &.{}), try testing_io.rangeOf(@src(), @embedFile("remotes.zig")));
+}
+
+test "a rename canceled anywhere is made whole or not at all, packed refs and logs with it, 3 of 4" {
+    try Canceled.everywhere(renames("origin", "other", 3, &.{}), try testing_io.rangeOf(@src(), @embedFile("remotes.zig")));
+}
+
+test "a rename canceled anywhere is made whole or not at all, packed refs and logs with it, 4 of 4" {
+    try Canceled.everywhere(renames("origin", "other", 3, &.{}), try testing_io.rangeOf(@src(), @embedFile("remotes.zig")));
 }
 
 test "a removal canceled anywhere is made whole or not at all, packed refs and logs with it" {
-    try Canceled.everywhere(removes("origin", 3, &.{}));
+    try Canceled.everywhere(removes("origin", 3, &.{}), .{});
 }
 
 test "a rename whose refs cannot be moved once the configuration is written keeps every log" {

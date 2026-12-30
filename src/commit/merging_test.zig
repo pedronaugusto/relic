@@ -255,37 +255,97 @@ fn stopAtFixup(gpa: std.mem.Allocator, io: Io, repo: *testgit.Repo) !void {
     try repo.exec(io, &.{ "checkout", "-q", "HEAD", "--", "f" });
 }
 
-test "a commit that ends a merge, a pick or a rebase's stop, canceled at any step, leaves nothing to commit once HEAD has moved" {
-    try testgit.eachRefFormat(struct {
-        fn f(format: testgit.RefFormat) !void {
-            const gpa = std.testing.allocator;
-            const io = std.testing.io;
-            for (std.enums.values(CanceledCommit.Op)) |op| {
-                // The longest two, and the same commits in either format.
-                if ((op == .rebase or op == .fixup) and format == .reftable) continue;
-                var stopped = try testgit.Repo.init(gpa, io, format.initArgs());
-                defer stopped.deinit();
-                try conflictScript(io, &stopped);
-                if (op == .rebase) try stopped.exec(io, &.{ "checkout", "-q", "topic" });
-                switch (op) {
-                    .merge => try history.gitMayFail(io, &stopped, &.{ "merge", "topic" }),
-                    .pick => try history.gitMayFail(io, &stopped, &.{ "cherry-pick", "topic" }),
-                    .rebase => try history.gitMayFail(io, &stopped, &.{ "rebase", "main" }),
-                    .fixup => try stopAtFixup(gpa, io, &stopped),
-                }
-                if (op != .fixup) {
-                    try stopped.writeFile(io, "f", "both\n");
-                    try stopped.exec(io, &.{ "add", "f" });
-                }
-                try stopped.slim(io);
-                var canceled: CanceledCommit = .{ .stopped = &stopped, .op = op, .before = try history.oidOf(gpa, io, &stopped, "HEAD") };
-                testing_io.everyCancel(gpa, io, &canceled) catch |err| {
-                    std.debug.print("in a {t}\n", .{op});
-                    return err;
-                };
-            }
+/// `op`'s stop, resolved, gone on with and canceled at each step of `range`,
+/// in each ref format.
+fn cancelCommit(comptime op: CanceledCommit.Op, range: shakedown.Shard) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (try testgit.refFormats(gpa, io)) |format| {
+        // The longest two, and the same commits in either format.
+        if ((op == .rebase or op == .fixup) and format == .reftable) continue;
+        errdefer std.debug.print("in the {t} ref format\n", .{format});
+        var stopped = try testgit.Repo.init(gpa, io, format.initArgs());
+        defer stopped.deinit();
+        try conflictScript(io, &stopped);
+        if (op == .rebase) try stopped.exec(io, &.{ "checkout", "-q", "topic" });
+        switch (op) {
+            .merge => try history.gitMayFail(io, &stopped, &.{ "merge", "topic" }),
+            .pick => try history.gitMayFail(io, &stopped, &.{ "cherry-pick", "topic" }),
+            .rebase => try history.gitMayFail(io, &stopped, &.{ "rebase", "main" }),
+            .fixup => try stopAtFixup(gpa, io, &stopped),
         }
-    }.f);
+        if (op != .fixup) {
+            try stopped.writeFile(io, "f", "both\n");
+            try stopped.exec(io, &.{ "add", "f" });
+        }
+        try stopped.slim(io);
+        var canceled: CanceledCommit = .{ .stopped = &stopped, .op = op, .before = try history.oidOf(gpa, io, &stopped, "HEAD") };
+        try testing_io.everyCancelIn(gpa, io, &canceled, range);
+    }
+}
+
+test "a commit that ends a merge, canceled at any step, leaves nothing to commit once HEAD has moved, 1 of 4" {
+    try cancelCommit(.merge, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a merge, canceled at any step, leaves nothing to commit once HEAD has moved, 2 of 4" {
+    try cancelCommit(.merge, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a merge, canceled at any step, leaves nothing to commit once HEAD has moved, 3 of 4" {
+    try cancelCommit(.merge, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a merge, canceled at any step, leaves nothing to commit once HEAD has moved, 4 of 4" {
+    try cancelCommit(.merge, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a pick, canceled at any step, leaves nothing to commit once HEAD has moved, 1 of 6" {
+    try cancelCommit(.pick, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a pick, canceled at any step, leaves nothing to commit once HEAD has moved, 2 of 6" {
+    try cancelCommit(.pick, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a pick, canceled at any step, leaves nothing to commit once HEAD has moved, 3 of 6" {
+    try cancelCommit(.pick, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a pick, canceled at any step, leaves nothing to commit once HEAD has moved, 4 of 6" {
+    try cancelCommit(.pick, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a pick, canceled at any step, leaves nothing to commit once HEAD has moved, 5 of 6" {
+    try cancelCommit(.pick, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a pick, canceled at any step, leaves nothing to commit once HEAD has moved, 6 of 6" {
+    try cancelCommit(.pick, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a rebase's stop, canceled at any step, leaves nothing to commit once HEAD has moved, 1 of 3" {
+    try cancelCommit(.rebase, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a rebase's stop, canceled at any step, leaves nothing to commit once HEAD has moved, 2 of 3" {
+    try cancelCommit(.rebase, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit that ends a rebase's stop, canceled at any step, leaves nothing to commit once HEAD has moved, 3 of 3" {
+    try cancelCommit(.rebase, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit made again at a rebase's skipped fixup, canceled at any step, leaves nothing to commit once HEAD has moved, 1 of 3" {
+    try cancelCommit(.fixup, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit made again at a rebase's skipped fixup, canceled at any step, leaves nothing to commit once HEAD has moved, 2 of 3" {
+    try cancelCommit(.fixup, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
+}
+
+test "a commit made again at a rebase's skipped fixup, canceled at any step, leaves nothing to commit once HEAD has moved, 3 of 3" {
+    try cancelCommit(.fixup, try testing_io.rangeOf(@src(), @embedFile("merging_test.zig")));
 }
 
 /// What a stash finds under way.

@@ -368,13 +368,41 @@ pub fn objectOpens(faults: *shakedown.FaultIo, oid: Oid) usize {
 /// operation `ctx` describes, and no other fault: each run's `check` can
 /// hand its result to `cancelKept`.
 pub fn everyCancel(gpa: std.mem.Allocator, io: Io, ctx: anytype) !void {
+    return everyCancelIn(gpa, io, ctx, .{});
+}
+
+/// `everyCancel` at the steps of one range of the run, for a sweep too long
+/// for one test (`rangeOf`). The ranges are together every step.
+pub fn everyCancelIn(gpa: std.mem.Allocator, io: Io, ctx: anytype, range: shakedown.Shard) !void {
     var failed: shakedown.EveryFaultReport = .{};
     defer failed.deinit();
-    var report = shakedown.everyFault(gpa, io, ctx, .{ .errors = &.{}, .short = false, .alloc = false, .trace = .all, .diagnostics = &failed }) catch |err| {
+    var report = shakedown.everyFault(gpa, io, ctx, .{ .errors = &.{}, .short = false, .alloc = false, .shard = range, .trace = .all, .diagnostics = &failed }) catch |err| {
         if (failed.failure) |f| std.debug.print("{t} at {?any} (first difference {?d}):\n{s}\n", .{ f.err, f.injected, f.difference, f.trace });
         return err;
     };
-    report.deinit();
+    defer report.deinit();
+    // More tests than steps would leave one with nothing to try.
+    const tried = range.range(report.steps);
+    try std.testing.expect(tried.first < tried.end);
+}
+
+/// The range of a sweep that the test at `at` makes, which its own name ends
+/// in: `2 of 4`. The file's text, `source`, has to hold a test for each of
+/// the others, so that none can be taken out and its steps go untried.
+pub fn rangeOf(at: std.lang.SourceLocation, source: []const u8) !shakedown.Shard {
+    const name = std.mem.cutPrefix(u8, at.fn_name, "test.") orelse at.fn_name;
+    const stem_end = std.mem.findScalarLast(u8, name, ',') orelse return error.NoRange;
+    const stem = name[0..stem_end];
+    const index, const count = std.mem.cut(u8, name[stem_end + 2 ..], " of ") orelse return error.NoRange;
+    const range: shakedown.Shard = .{ .index = try std.fmt.parseInt(u32, index, 10) - 1, .count = try std.fmt.parseInt(u32, count, 10) };
+    try std.testing.expect(range.valid());
+    for (1..range.count + 1) |other| {
+        const line = try std.testing.allocator.print("\ntest \"{s}, {d} of {d}\" {{\n", .{ stem, other, range.count });
+        defer std.testing.allocator.free(line);
+        errdefer std.debug.print("no{s}", .{line});
+        try std.testing.expectEqual(1, std.mem.count(u8, source, line));
+    }
+    return range;
 }
 
 /// For `everyFault`'s `check`: a cancel that landed comes back as

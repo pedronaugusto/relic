@@ -774,9 +774,57 @@ test "a cancel that lands in looking for a stray am directory is returned, not t
     try testing_io.everyCancel(gpa, std.testing.io, &q);
 }
 
-test "am canceled at any step has a patch in HEAD and is past its mail, or neither" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+/// Two mails applied to a copy of `fixture` for each run.
+const Apply = struct {
+    fixture: *testgit.Repo,
+    mbox: []const u8,
+    before: usize,
+    /// Where hooks may run; there is none in the repository.
+    hooked: ?*const std.process.Environ.Map = null,
+    copy: ?testgit.Repo = null,
+
+    /// The lines of `HEAD`'s log, one for each commit.
+    fn commits(git: *testgit.Repo) !usize {
+        const log = try git.readFile(std.testing.io, ".git/logs/HEAD");
+        defer std.testing.allocator.free(log);
+        return std.mem.countScalar(u8, log, '\n');
+    }
+    pub fn setUp(a: *@This(), _: *shakedown.FaultIo) !void {
+        a.copy = try testgit.Repo.copyOfUnrefreshed(std.testing.allocator, std.testing.io, a.fixture);
+        try settle(std.testing.io, &a.copy.?);
+    }
+    pub fn run(a: *@This(), run_io: Io) !void {
+        var repo = try repo_mod.Repository.open(std.testing.allocator, run_io, a.copy.?.dir, .{});
+        defer repo.deinit(run_io);
+        var unwritable: testing_io.Unwritable = .init(std.testing.io, .{});
+        _ = try repo.timestampResolution(unwritable.io());
+        const environ = a.hooked orelse {
+            var outcome = try am.start(std.testing.allocator, run_io, &repo, &.{a.mbox}, .{ .committer = committer, .grants = .none });
+            return outcome.deinit();
+        };
+        var runner = try repo.hookRunner(run_io, .{ .environ = environ }, .{ .output = .ignore });
+        defer runner.deinit();
+        var outcome = try am.start(std.testing.allocator, run_io, &repo, &.{a.mbox}, .{ .committer = committer, .grants = .{ .programs = null, .hooks = &runner, .filters = .none } });
+        outcome.deinit();
+    }
+    pub fn check(a: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+        try testing_io.cancelKept(run_io, result, injected);
+        const made = try commits(&a.copy.?) - a.before;
+        const next = a.copy.?.readFile(std.testing.io, ".git/rebase-apply/next") catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => |e| return e,
+        };
+        defer std.testing.allocator.free(next);
+        try expect.equal(made + 1, try std.fmt.parseInt(usize, std.mem.trim(u8, next, "\n"), 10));
+    }
+    pub fn tearDown(a: *@This()) void {
+        if (a.copy) |*copy| copy.deinit();
+        a.copy = null;
+    }
+};
+
+/// The mails, and the repository they go to.
+fn twoMails(gpa: std.mem.Allocator, io: Io) !struct { []const u8, testgit.Repo } {
     const mbox = try makeMailbox(gpa, io, &.{}, struct {
         fn build(build_io: Io, r: *testgit.Repo) !void {
             for ([_][]const u8{ "delta\n", "epsilon\n" }) |text| {
@@ -785,67 +833,55 @@ test "am canceled at any step has a patch in HEAD and is past its mail, or neith
             }
         }
     }.build);
-    defer gpa.free(mbox);
+    errdefer gpa.free(mbox);
     var fixture = try testgit.Repo.init(gpa, io, &.{});
-    defer fixture.deinit();
+    errdefer fixture.deinit();
     try baseFiles(io, &fixture);
     try fixture.exec(io, &.{ "add", "-A" });
     try fixture.exec(io, &.{ "commit", "-q", "-m", "base" });
     try fixture.slim(io);
-    const Apply = struct {
-        fixture: *testgit.Repo,
-        mbox: []const u8,
-        before: usize,
-        /// Where hooks may run; there is none in the repository.
-        hooked: ?*const std.process.Environ.Map = null,
-        copy: ?testgit.Repo = null,
+    return .{ mbox, fixture };
+}
 
-        /// The lines of `HEAD`'s log, one for each commit.
-        fn commits(git: *testgit.Repo) !usize {
-            const log = try git.readFile(std.testing.io, ".git/logs/HEAD");
-            defer std.testing.allocator.free(log);
-            return std.mem.countScalar(u8, log, '\n');
-        }
-        pub fn setUp(a: *@This(), _: *shakedown.FaultIo) !void {
-            a.copy = try testgit.Repo.copyOfUnrefreshed(std.testing.allocator, std.testing.io, a.fixture);
-            try settle(std.testing.io, &a.copy.?);
-        }
-        pub fn run(a: *@This(), run_io: Io) !void {
-            var repo = try repo_mod.Repository.open(std.testing.allocator, run_io, a.copy.?.dir, .{});
-            defer repo.deinit(run_io);
-            var unwritable: testing_io.Unwritable = .init(std.testing.io, .{});
-            _ = try repo.timestampResolution(unwritable.io());
-            const environ = a.hooked orelse {
-                var outcome = try am.start(std.testing.allocator, run_io, &repo, &.{a.mbox}, .{ .committer = committer, .grants = .none });
-                return outcome.deinit();
-            };
-            var runner = try repo.hookRunner(run_io, .{ .environ = environ }, .{ .output = .ignore });
-            defer runner.deinit();
-            var outcome = try am.start(std.testing.allocator, run_io, &repo, &.{a.mbox}, .{ .committer = committer, .grants = .{ .programs = null, .hooks = &runner, .filters = .none } });
-            outcome.deinit();
-        }
-        pub fn check(a: *@This(), run_io: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
-            try testing_io.cancelKept(run_io, result, injected);
-            const made = try commits(&a.copy.?) - a.before;
-            const next = a.copy.?.readFile(std.testing.io, ".git/rebase-apply/next") catch |err| switch (err) {
-                error.FileNotFound => return,
-                else => |e| return e,
-            };
-            defer std.testing.allocator.free(next);
-            try expect.equal(made + 1, try std.fmt.parseInt(usize, std.mem.trim(u8, next, "\n"), 10));
-        }
-        pub fn tearDown(a: *@This()) void {
-            if (a.copy) |*copy| copy.deinit();
-            a.copy = null;
-        }
-    };
+fn cancelAm(range: shakedown.Shard) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mbox, var fixture = try twoMails(gpa, io);
+    defer gpa.free(mbox);
+    defer fixture.deinit();
     var apply: Apply = .{ .fixture = &fixture, .mbox = mbox, .before = try Apply.commits(&fixture) };
-    try testing_io.everyCancel(gpa, io, &apply);
+    try testing_io.everyCancelIn(gpa, io, &apply, range);
+}
 
-    // As the hook that follows the commit is looked for.
+test "am canceled at any step has a patch in HEAD and is past its mail, or neither, 1 of 5" {
+    try cancelAm(try testing_io.rangeOf(@src(), @embedFile("am_test.zig")));
+}
+
+test "am canceled at any step has a patch in HEAD and is past its mail, or neither, 2 of 5" {
+    try cancelAm(try testing_io.rangeOf(@src(), @embedFile("am_test.zig")));
+}
+
+test "am canceled at any step has a patch in HEAD and is past its mail, or neither, 3 of 5" {
+    try cancelAm(try testing_io.rangeOf(@src(), @embedFile("am_test.zig")));
+}
+
+test "am canceled at any step has a patch in HEAD and is past its mail, or neither, 4 of 5" {
+    try cancelAm(try testing_io.rangeOf(@src(), @embedFile("am_test.zig")));
+}
+
+test "am canceled at any step has a patch in HEAD and is past its mail, or neither, 5 of 5" {
+    try cancelAm(try testing_io.rangeOf(@src(), @embedFile("am_test.zig")));
+}
+
+test "am canceled as it looks for the hook that follows a commit is past its mail" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mbox, var fixture = try twoMails(gpa, io);
+    defer gpa.free(mbox);
+    defer fixture.deinit();
     var environ = try testgit.programEnviron(gpa);
     defer environ.deinit();
-    apply.hooked = &environ;
+    var apply: Apply = .{ .fixture = &fixture, .mbox = mbox, .before = try Apply.commits(&fixture), .hooked = &environ };
     const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirAccess, .n = 1, .path = .{ .contains = "post-applypatch" } } }, .fault = .cancel, .times = 1 }};
     const faults = try shakedown.FaultIo.init(gpa, io, .{ .plan = &plan });
     defer faults.deinit();

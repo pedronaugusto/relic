@@ -797,22 +797,33 @@ const CanceledRename = struct {
     }
 };
 
-test "a rename of the checked-out branch canceled at any step leaves the branch, HEAD and the configuration on one name" {
-    try testgit.eachRefFormat(struct {
-        fn f(format: testgit.RefFormat) !void {
-            const gpa = std.testing.allocator;
-            const io = std.testing.io;
-            var fixture = try testgit.Repo.init(gpa, io, format.initArgs());
-            defer fixture.deinit();
-            try fixture.writeFile(io, "a", "a\n");
-            try fixture.exec(io, &.{ "add", "a" });
-            try fixture.exec(io, &.{ "commit", "-q", "-m", "one" });
-            try fixture.exec(io, &.{ "config", "branch.main.remote", "origin" });
-            try fixture.slim(io);
-            var canceled: CanceledRename = .{ .fixture = &fixture };
-            try testing_io.everyCancel(gpa, io, &canceled);
-        }
-    }.f);
+fn cancelRename(range: shakedown.Shard) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (try testgit.refFormats(gpa, io)) |format| {
+        errdefer std.debug.print("in the {t} ref format\n", .{format});
+        var fixture = try testgit.Repo.init(gpa, io, format.initArgs());
+        defer fixture.deinit();
+        try fixture.writeFile(io, "a", "a\n");
+        try fixture.exec(io, &.{ "add", "a" });
+        try fixture.exec(io, &.{ "commit", "-q", "-m", "one" });
+        try fixture.exec(io, &.{ "config", "branch.main.remote", "origin" });
+        try fixture.slim(io);
+        var canceled: CanceledRename = .{ .fixture = &fixture };
+        try testing_io.everyCancelIn(gpa, io, &canceled, range);
+    }
+}
+
+test "a rename of the checked-out branch canceled at any step leaves the branch, HEAD and the configuration on one name, 1 of 3" {
+    try cancelRename(try testing_io.rangeOf(@src(), @embedFile("branch.zig")));
+}
+
+test "a rename of the checked-out branch canceled at any step leaves the branch, HEAD and the configuration on one name, 2 of 3" {
+    try cancelRename(try testing_io.rangeOf(@src(), @embedFile("branch.zig")));
+}
+
+test "a rename of the checked-out branch canceled at any step leaves the branch, HEAD and the configuration on one name, 3 of 3" {
+    try cancelRename(try testing_io.rangeOf(@src(), @embedFile("branch.zig")));
 }
 
 /// `topic` and `side` deleted, each with a section of the configuration its

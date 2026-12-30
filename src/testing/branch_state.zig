@@ -124,6 +124,18 @@ const Mover = enum {
     rebase_apply_skip,
     rebase_apply_abort,
 
+    /// What each is one of: a test's worth of them.
+    const Family = enum { bisect, am, merge, rebase };
+
+    fn family(mover: Mover) Family {
+        return switch (mover) {
+            .bisect_start, .bisect_good, .bisect_reset, .bisect_start_no_checkout => .bisect,
+            .am_skip, .am_abort, .am_quit => .am,
+            .reset_merge, .merge_abort => .merge,
+            .rebase_skip, .rebase_abort, .rebase_quit, .rebase_apply_skip, .rebase_apply_abort => .rebase,
+        };
+    }
+
     /// What git does in both copies before anything is planted. It may
     /// stop: at a conflict, for the most part.
     fn before(mover: Mover) []const []const []const u8 {
@@ -204,16 +216,33 @@ fn expectSameEnd(format: testgit.RefFormat, mover: Mover, op: UnderWay) !void {
     try history.expectSameState(&pair, io, &state, &.{ "HEAD", "refs/heads/main", "refs/stash" });
 }
 
-test "a command that moves the whole working tree ends the pick, revert or merge under way, and any other leaves it, as git's does" {
+fn expectSameEnds(comptime family: Mover.Family) !void {
     try testgit.inRefFormat(.files, struct {
         fn inFormat(format: testgit.RefFormat) !void {
             for (std.enums.values(Mover)) |mover| for (std.enums.values(UnderWay)) |op| {
+                if (mover.family() != family) continue;
                 // `merge --abort` is refused without a merge.
                 if (mover == .merge_abort and op != .merge) continue;
                 try expectSameEnd(format, mover, op);
             };
         }
     }.inFormat);
+}
+
+test "a bisection that moves the whole working tree ends the pick, revert or merge under way, and one that moves none leaves it, as git's does" {
+    try expectSameEnds(.bisect);
+}
+
+test "an am that moves the whole working tree ends the pick, revert or merge under way, and one that moves none leaves it, as git's does" {
+    try expectSameEnds(.am);
+}
+
+test "a reset or a merge taken back that moves the whole working tree ends the pick, revert or merge under way, as git's does" {
+    try expectSameEnds(.merge);
+}
+
+test "a rebase that moves the whole working tree ends the pick, revert or merge under way, and one that moves none leaves it, as git's does" {
+    try expectSameEnds(.rebase);
 }
 
 test "a command that moves the whole working tree ends the pick or merge under way in a reftable repository, as git's does" {
