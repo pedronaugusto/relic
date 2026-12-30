@@ -1850,7 +1850,7 @@ pub const Server = struct {
     /// The repository opened at the working tree `wt`: this server's own
     /// where it was opened there, else one opened into `opened`, under the
     /// configuration this server was opened with. `null` when there is none
-    /// to be had: no working tree there, or one not to be trusted.
+    /// to be had: no working tree there, or one that cannot be opened.
     fn openedAt(s: *Server, arena: Allocator, wt: CheckedOut, opened: *?repo_mod.Repository) Self.Error!?*repo_mod.Repository {
         const own = &s.remote.repo;
         if (own.workDirectory() != null and std.mem.eql(u8, wt.git_dir, try realPath(arena, s.io, own.gitDirectory()))) return own;
@@ -1859,7 +1859,7 @@ pub const Server = struct {
             else => return null,
         };
         defer dir.close(s.io);
-        opened.* = repo_mod.Repository.open(s.gpa, s.io, dir, .{ .user_config = own.configuration().sources, .discover = false }) catch |err| switch (err) {
+        opened.* = own.openReached(s.gpa, s.io, dir, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => return null,

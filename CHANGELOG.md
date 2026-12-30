@@ -86,6 +86,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.url.forMessage` writes a URL for a message, by `{f}`: with neither its user part nor its query. What it returns is a `transport.url.ForMessage`.
 - `wire.credential.basicHeader` makes an `Authorization` value of the `Basic` scheme from a user and a password, and `wire.credential.basicHeaderFromUrl` from those a URL has, which it decodes.
 - `commit.head.readToLeave` reads `HEAD` for a checkout that is to leave it, as `git checkout` does: on a broken branch, no branch and no commit.
+- `repo.Repository.openReached` opens a repository that an open one leads to, a submodule or another working tree, without asking again whose it is, as git does.
 - `max_message_bytes` is the most one side takes of what the other says in one message, the pack not counted: `transport.Options`, `transport.fetch.Options`, `transport.push.Options` and `transport.clone.Options` hold a server to 1 GiB unless set, `transport.upload_pack.Options` and `transport.receive_pack.Options` a client to 256 MiB, and `relic_lfs.server.Transfer.Options` a request to 64 MiB. Past it is `error.MessageTooLarge`, and the message names the limit.
 - `relic_net.http_backend.Options.max_message_bytes` is that limit over HTTP. Unset, a fetch's request is held to `http.maxRequestBuffer`, 64 MiB where there is none, counted once its gzip is undone.
 - `relic_lfs.locks.Options.max_message_bytes` is the most the pages of a listing of locks may come to together, 1 GiB unless set. A listing ends too, with `error.MalformedResponse`, after 100 pages running that bring no lock.
@@ -102,6 +103,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- In a repository opened with `.ownership = .trust`, or one `safe.directory` names, its submodules and its other working trees are used as it is: a merge moves a submodule forward, and a push under `updateInstead` brings the working tree of its branch along.
 - A line of a `.gitignore` or an excludes file longer than 8192 bytes leaves the file's other lines in force, and is a pattern itself, as in git.
 - The directory of an LFS transfer's shared ssh session is removed when memory runs out before the session starts.
 - An LFS object longer than its pointer says is refused over git-lfs-transfer after one byte too many, as over HTTP, and the conversation ends there.

@@ -931,6 +931,8 @@ fn updateIndex(arena: Allocator, index: *Index, inputs: IndexUpdate) Error!void 
 const SubmoduleOpener = struct {
     gpa: Allocator,
     io: Io,
+    /// The repository merged in, lent while this is used.
+    repo: *const Repository,
     wt: WorkTree,
     opened: std.ArrayList(*Opened) = .empty,
     interface: ort.Submodules = .{ .vtable = &.{ .open = open } },
@@ -972,7 +974,7 @@ const SubmoduleOpener = struct {
         try s.opened.ensureUnusedCapacity(s.gpa, 1);
         const opened = try s.gpa.create(Opened);
         errdefer s.gpa.destroy(opened);
-        opened.repo = try Repository.open(s.gpa, s.io, dir, .{});
+        opened.repo = try s.repo.openReached(s.gpa, s.io, dir, null);
         errdefer opened.repo.deinit(s.io);
         var tips: std.ArrayList(Oid) = .empty;
         errdefer tips.deinit(s.gpa);
@@ -1088,7 +1090,7 @@ const Machinery = struct {
             .programs = options.grants.programs,
         });
         errdefer m.normalizer.deinit(io);
-        m.submodules = if (wt) |dir| .{ .gpa = gpa, .io = io, .wt = .of(dir) } else null;
+        m.submodules = if (wt) |dir| .{ .gpa = gpa, .io = io, .repo = repo, .wt = .of(dir) } else null;
         const db = repo.objectDatabase();
         const drivers: blob_merge.Drivers = try .read(arena, repo.configuration());
         m.ort = .{
@@ -1820,10 +1822,12 @@ test "a submodule that runs out of memory being opened is not one that is not ch
     try git.exec(io, &.{ "-C", "sub", "add", "-A" });
     try git.exec(io, &.{ "-C", "sub", "commit", "-q", "-m", "one" });
     try git.exec(io, &.{ "-C", "sub", "branch", "other" });
+    var repo = try Repository.open(std.testing.allocator, io, git.dir, .{});
+    defer repo.deinit(io);
     var at: usize = 0;
     while (true) : (at += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = at });
-        var opener: SubmoduleOpener = .{ .gpa = failing.allocator(), .io = io, .wt = .of(git.dir) };
+        var opener: SubmoduleOpener = .{ .gpa = failing.allocator(), .io = io, .repo = &repo, .wt = .of(git.dir) };
         defer opener.deinit();
         if (opener.interface.open("sub")) |found| {
             // An allocation it can do without may fail; the submodule is

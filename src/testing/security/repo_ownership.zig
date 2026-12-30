@@ -163,3 +163,34 @@ test "CVE-2024-32004, t0033-safe-directory 'local clone of unowned repo refused 
     var plain = try local.Remote.open(gpa, io, path, .{});
     plain.deinit(io);
 }
+
+test "a submodule's own repository opens from the one it is in, whoever's it is and whatever safe.bareRepository says, as git goes on to it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.exec(io, &.{ "init", "-q", "--bare", "module.git" });
+    var module = try git.dir.openDir(io, "module.git", .{ .iterate = true });
+    defer module.close(io);
+    var home = try Home.init(gpa, io);
+    defer home.deinit(gpa);
+    const named = try safeDirectory(gpa, io, git.dir);
+    defer gpa.free(named);
+    const global = try gpa.print("{s}\tbareRepository = explicit\n", .{named});
+    defer gpa.free(global);
+    try home.global(io, global);
+    const options = home.options(.assume_different);
+    try std.testing.expect(!try uses(gpa, io, module, options));
+    var repo = try Repository.open(gpa, io, git.dir, options);
+    defer repo.deinit(io);
+    // With what the first was opened with said again, and unsaid.
+    for ([_]?Repository.OpenOptions{ options, null }) |given| {
+        var reached = try repo.openReached(gpa, io, module, given);
+        reached.deinit(io);
+    }
+    // One that is not there is not looked for above.
+    try git.dir.createDirPath(io, "plain");
+    var plain = try git.dir.openDir(io, "plain", .{});
+    defer plain.close(io);
+    try expect.failure(error.NotARepository, repo.openReached(gpa, io, plain, null));
+}

@@ -702,6 +702,20 @@ pub const Repository = struct {
         });
     }
 
+    /// Open the repository at `dir` without asking whose it is: for one
+    /// reached from this repository, which is accepted already -- a
+    /// submodule, or another working tree. A path from anywhere else goes to
+    /// `open`, which asks. git asks where it finds a repository, and not of
+    /// one it goes on to from there; `safe.bareRepository` is not asked
+    /// about either, whatever `options` say. Nothing is looked for above
+    /// `dir`, and `null` options are this handle's `user_config`.
+    pub fn openReached(repo: *const Repository, gpa: Allocator, io: Io, dir: Io.Dir, options: ?OpenOptions) Self.Error!Repository {
+        var reached = options orelse OpenOptions{ .user_config = repo.configuration().sources };
+        reached.discover = false;
+        reached.explicit = true;
+        return open(gpa, io, dir, reached);
+    }
+
     /// This handle's directories, each opened again, and what it has
     /// settled of them.
     fn discoveredAgain(repo: *const Repository, io: Io) ErrorNamespace.Error!Discovered {
@@ -766,7 +780,8 @@ pub const Repository = struct {
         /// What is checked of who owns the repository found: git's own
         /// check unless asked otherwise. `safe.directory` is read from the
         /// system, global and command-line settings for a repository that is
-        /// not the current user's.
+        /// not the current user's. One reached from a repository that is
+        /// open is not asked about (`openReached`).
         ownership: safe.Ownership = .check,
         /// `false` is git's `GIT_NO_REPLACE_OBJECTS` (`--no-replace-objects`):
         /// every object is read as stored, whatever `core.useReplaceRefs`

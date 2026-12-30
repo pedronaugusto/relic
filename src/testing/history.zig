@@ -21,6 +21,7 @@ const testgit = @import("git.zig");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
+const safe = @import("../repo/safe.zig");
 const merging = @import("../commit/merging.zig");
 const rerere = @import("../merge/rerere.zig");
 const worktree = @import("../checkout/checkout.zig");
@@ -3637,6 +3638,37 @@ test "a submodule both sides moved forward is fast-forwarded as git's merge does
             try expectSameState(&pair, io, &merge_state, &main_logs);
         }
     }.inFormat);
+}
+
+test "a merge moves a submodule forward in a repository only safe.directory lets open, the submodule not named there" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try submoduleScript(io, &git);
+    const top = try git.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(top);
+    const normal = try safe.normalize(gpa, top);
+    defer gpa.free(normal);
+    const named = try gpa.print("safe.directory={s}", .{normal});
+    defer gpa.free(named);
+    const options: repo_mod.Repository.OpenOptions = .{ .discover = false, .ownership = .assume_different, .user_config = .{ .command = &.{named} } };
+    {
+        var sub = try git.dir.openDir(io, "sub", .{});
+        defer sub.close(io);
+        try std.testing.expectError(error.DubiousOwnership, repo_mod.Repository.open(gpa, io, sub, options));
+    }
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, options);
+    defer repo.deinit(io);
+    const target = try merging.resolve(gpa, io, &repo, "topic");
+    var outcome = try merging.start(gpa, io, &repo, target, .{ .who = who, .grants = .none });
+    defer outcome.deinit();
+    try expect.equal(merging.Outcome.Result.merged, outcome.result);
+    const merged = try git.line(io, &.{ "rev-parse", "HEAD:sub" });
+    defer gpa.free(merged);
+    const forward = try git.line(io, &.{ "rev-parse", "topic:sub" });
+    defer gpa.free(forward);
+    try std.testing.expectEqualStrings(forward, merged);
 }
 
 /// The submodule's two sides diverge, and a merge of them exists in it.

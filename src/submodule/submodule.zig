@@ -620,30 +620,21 @@ fn validateGitDir(arena: Allocator, io: Io, git_dir: Io.Dir, name: []const u8, d
     }
 }
 
-/// What a submodule of `repo` is opened with where its directory is known:
-/// `given`, or the person's configuration `repo` was opened with, which
-/// every git command run in a submodule reads again.
-fn openOptions(repo: *const Repository, given: ?Repository.OpenOptions) Repository.OpenOptions {
-    var options = given orelse Repository.OpenOptions{ .user_config = repo.configuration().sources };
-    options.discover = false;
-    return options;
-}
-
 /// Open the repository whose working tree is `path` in `repo`'s.
 fn openSubmodule(gpa: Allocator, io: Io, repo: *Repository, path: []const u8, given: ?Repository.OpenOptions) Error!Repository {
     const wt = repo.workDirectory() orelse return error.BareRepository;
     var dir = try disk_names.openDir(io, wt, path, .{});
     defer dir.close(io);
-    return Repository.open(gpa, io, dir, openOptions(repo, given));
+    return repo.openReached(gpa, io, dir, given);
 }
 
 /// Open the repository of a submodule of `repo` in its own directory
 /// `module_dir`, with no working tree: the `core.worktree` it carries names
 /// one that need not be there yet, or any more.
 fn openModule(gpa: Allocator, io: Io, repo: *const Repository, module_dir: Io.Dir, given: ?Repository.OpenOptions) Error!Repository {
-    var options = openOptions(repo, given);
+    var options = given orelse Repository.OpenOptions{ .user_config = repo.configuration().sources };
     options.core_worktree = .ignored;
-    return Repository.open(gpa, io, module_dir, options);
+    return repo.openReached(gpa, io, module_dir, options);
 }
 
 /// The repository of the submodule `name` at `path`, as git's

@@ -18,6 +18,7 @@ const testremote = @import("../testing/remote.zig");
 const program = @import("../process.zig").program;
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
+const safe = @import("../repo/safe.zig");
 const push_mod = @import("push.zig");
 const fetch_mod = @import("fetch.zig");
 const testnet = @import("../testing/net.zig");
@@ -875,6 +876,50 @@ test "a branch a working tree holds is guarded whichever way the repository is r
     try p.expectSameWorktrees("");
     try p.bothAt("", &.{"main:refs/heads/side"});
     try p.expectSameWorktrees("-linked");
+}
+
+test "updateInstead reaches the working tree that has the branch, in a repository only safe.directory lets open, that tree not named there" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var target = try testremote.commitsRepo(gpa, io, 0, 2);
+    defer target.deinit();
+    try target.setConfig(io, "receive.denyCurrentBranch", "updateInstead");
+    try target.exec(io, &.{ "worktree", "add", "-q", "-b", "side", "linked", "HEAD~1" });
+    const old = try target.line(io, &.{ "rev-parse", "HEAD~1" });
+    defer gpa.free(old);
+    const new = try target.line(io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(new);
+    const path = try target.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const normal = try safe.normalize(gpa, path);
+    defer gpa.free(normal);
+    const named = try gpa.print("safe.directory={s}", .{normal});
+    defer gpa.free(named);
+    const options: repo_mod.Repository.OpenOptions = .{ .discover = false, .ownership = .assume_different, .user_config = .{ .command = &.{named} } };
+    {
+        var linked = try target.dir.openDir(io, "linked", .{});
+        defer linked.close(io);
+        try testing.expectError(error.DubiousOwnership, repo_mod.Repository.open(gpa, io, linked, options));
+    }
+    var remote = try local.Remote.open(gpa, io, path, options);
+    defer remote.deinit(io);
+    var request: Io.Writer.Allocating = .init(gpa);
+    defer request.deinit();
+    try pkt_line.print(&request.writer, "{s} {s} refs/heads/side\x00report-status\n", .{ old, new });
+    try pkt_line.flush(&request.writer);
+    // A pack of nothing: the server has the commit.
+    const none = try testremote.gitInput(gpa, io, target.dir, &.{ "pack-objects", "--stdout", "-q" }, "");
+    defer gpa.free(none);
+    try request.writer.writeAll(none);
+    const report = try answered(gpa, io, &remote, request.written());
+    defer gpa.free(report);
+    try testing.expect(std.mem.find(u8, report, "ok refs/heads/side\n") != null);
+    const at = try target.line(io, &.{ "-C", "linked", "rev-parse", "HEAD" });
+    defer gpa.free(at);
+    try testing.expectEqualStrings(new, at);
+    const changed = try testremote.gitInput(gpa, io, target.dir, &.{ "-C", "linked", "status", "--porcelain" }, "");
+    defer gpa.free(changed);
+    try testing.expectEqualStrings("", changed);
 }
 
 test "denyCurrentBranch=updateInstead compares and writes the working tree through its filters, as git does" {
