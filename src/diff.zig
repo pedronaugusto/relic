@@ -6,6 +6,7 @@ pub const driver = @import("diff/driver.zig");
 pub const external = @import("diff/external.zig");
 pub const hunks = @import("diff/hunks.zig");
 pub const patch_id = @import("diff/patch_id.zig");
+pub const pickaxe = @import("diff/pickaxe.zig");
 pub const rename = @import("diff/rename.zig");
 pub const similarity = @import("diff/similarity.zig");
 pub const stat = @import("diff/stat.zig");

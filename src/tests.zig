@@ -171,6 +171,7 @@ test {
         _ = @import("wire/guarantees_test.zig");
         _ = @import("diff/diff_test.zig");
         _ = @import("diff/blame_test.zig");
+        _ = @import("diff/pickaxe_test.zig");
         _ = @import("diff/blame/ignore.zig");
         _ = @import("submodule/submodule.zig");
         _ = @import("submodule/submodule_test.zig");
@@ -327,6 +328,7 @@ test {
     _ = @import("text/glob_test.zig");
     _ = @import("text/urlmatch_test.zig");
     _ = @import("diff/patch_id.zig");
+    _ = @import("diff/pickaxe.zig");
     _ = @import("diff/similarity.zig");
     _ = @import("diff/moved.zig");
     _ = @import("checkout/filter.zig");

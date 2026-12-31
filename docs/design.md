@@ -103,6 +103,10 @@ goes through the mailmap, which reads a repository, and the walk below it reads
 objects alone. The walk itself decides what the commit graph can answer: dates, paths
 and the number of parents.
 
+A search in a diff's contents and a filter by status each take the changes a
+comparison made and leave fewer, so any comparison can be searched: two trees, the
+index, the working tree. The caller keeps git's order: renames, search, status.
+
 Each ignore, attribute and sparse rule level owns one Sweep Set and its cache.
 Results preserve rule order and negation. Matching a level collects matching
 indices under that level's lock. This makes matching proportional to candidates

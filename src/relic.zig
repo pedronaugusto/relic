@@ -73,6 +73,7 @@
 //! | `diff.external` | `External` — an external diff program (`diff.external`, a driver's `command`) run for a file pair in place of its patch, as `git diff` runs it. |
 //! | `diff.hunks` | `FileDiff`, `Hunk`, `Line`, `Chosen`: a file's diff as values, and the text a choice of its lines makes, for a view that stages or takes back hunks and single lines. |
 //! | `diff.patch_id` | Patch ids: a name for what a commit changes. |
+//! | `diff.pickaxe` | `Pickaxe`, `StatusFilter` — the changes of a diff that `-S`, `-G` and `--find-object` find, with `--pickaxe-regex`, `--pickaxe-all`, `-i` and `--text`, and the ones `--diff-filter` keeps. |
 //! | `diff.rename` | Pairing deleted paths with added ones: git's `diffcore-rename`, for `git diff -M` and `-C` and for the merge. |
 //! | `diff.similarity` | How much of one blob another is made of, scored exactly as git's rename detection scores it. |
 //! | `diff.stat` | `files`, `write`, `writeSummary`, `Widths.configured` — `--stat` and `--summary` as git writes them, the widths from `diff.statNameWidth` and `diff.statGraphWidth`. |
