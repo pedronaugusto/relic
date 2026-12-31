@@ -993,7 +993,8 @@ fn reduceParents(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, ou
     var oids: std.ArrayList(Oid) = .empty;
     try oids.append(arena, ours);
     for (targets) |target| try oids.append(arena, target.oid);
-    const kept_oids = try reduceHeads(gpa, arena, io, repo, oids.items);
+    const kept_oids = try rev_walk.independent(gpa, io, repo.objectDatabase(), oids.items, .{});
+    defer gpa.free(kept_oids);
     var kept: std.ArrayList(Target) = .empty;
     var head_subsumed = true;
     for (kept_oids) |oid| {
@@ -1006,25 +1007,6 @@ fn reduceParents(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, ou
         }
     }
     return .{ .heads = kept.items, .head_subsumed = head_subsumed };
-}
-
-/// git's `reduce_heads`: `oids` in order, each only once, without any one
-/// another reaches. The result lives in `arena`.
-fn reduceHeads(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository, oids: []const Oid) Error![]const Oid {
-    var unique: std.ArrayList(Oid) = .empty;
-    for (oids) |oid| {
-        for (unique.items) |seen| {
-            if (seen.eql(oid)) break;
-        } else try unique.append(arena, oid);
-    }
-    var kept: std.ArrayList(Oid) = .empty;
-    for (unique.items, 0..) |one, i| {
-        const redundant = for (unique.items, 0..) |other, j| {
-            if (i != j and try rev_walk.isAncestor(gpa, io, repo.objectDatabase(), .{ .ancestor = one, .descendant = other }, .{})) break true;
-        } else false;
-        if (!redundant) try kept.append(arena, one);
-    }
-    return kept.items;
 }
 
 /// What `octopus` merges, and how.
@@ -1370,7 +1352,9 @@ fn concludeSteps(gpa: Allocator, io: Io, repo: *Repository, options: ConcludeOpt
     // `git commit` drops a parent another reaches unless the merge was
     // asked not to fast-forward: an octopus that went past `HEAD`.
     const mode = (try state_file.read(arena, io, repo.gitDirectory(), "MERGE_MODE")) orelse "";
-    const kept: []const Oid = if (std.mem.eql(u8, mode, "no-ff")) parents.items else try reduceHeads(gpa, arena, io, repo, parents.items);
+    const reduced: ?[]Oid = if (std.mem.eql(u8, mode, "no-ff")) null else try rev_walk.independent(gpa, io, repo.objectDatabase(), parents.items, .{});
+    defer if (reduced) |oids| gpa.free(oids);
+    const kept: []const Oid = reduced orelse parents.items;
 
     const h = try commit_hooks.Hooks.init(arena, io, repo, .{ .runner = options.grants.hooks, .verify = options.verify });
     const author = options.author orelse options.who;

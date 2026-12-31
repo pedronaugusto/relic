@@ -96,6 +96,54 @@ test "ancestry answers what git merge-base --is-ancestor answers, for every pair
     };
 }
 
+test "the independent of some commits, and what all of them have in common, are git merge-base's, with and without a commit-graph" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try skewedHistory(gpa, io);
+    defer repo.deinit();
+    const oids = try marks(gpa, io, &repo);
+    defer gpa.free(oids);
+    try repo.exec(io, &.{ "commit-graph", "write", "--reachable" });
+    const git_dir = try repo.gitDir(io);
+    defer git_dir.close(io);
+    var db = try odb_mod.Odb.open(gpa, io, git_dir, .sha1, .{});
+    defer db.deinit(io);
+
+    var prng: std.Random.DefaultPrng = .init(0x1d9);
+    const random = prng.random();
+    for (0..testgit.corpusCases(60)) |_| {
+        var some: [5]Oid = undefined;
+        const asked = some[0 .. 1 + random.uintLessThan(usize, some.len)];
+        for (asked) |*oid| oid.* = oids[random.uintLessThan(usize, oids.len)];
+        for ([_][]const []const u8{ &.{ "merge-base", "--independent" }, &.{ "merge-base", "--octopus", "--all" } }, 0..) |command, which| {
+            var hexes: [some.len][hash.max_hex_len]u8 = undefined;
+            var args: std.ArrayList([]const u8) = .empty;
+            defer args.deinit(gpa);
+            try args.appendSlice(gpa, command);
+            for (asked, hexes[0..asked.len]) |oid, *hex| try args.append(gpa, oid.hex(hex));
+            errdefer for (args.items) |arg| std.debug.print("{s} ", .{arg});
+            // git ends with 1 where they have nothing in common.
+            var theirs = try repo.capture(io, args.items);
+            defer theirs.deinit(gpa);
+            try testing.expect(theirs.code <= 1);
+            for (std.enums.values(rev_walk.GraphUse)) |graph| {
+                const ours = if (which == 0)
+                    try rev_walk.independent(gpa, io, &db, asked, .{ .graph = graph })
+                else
+                    try rev_walk.mergeBasesOctopus(gpa, io, &db, asked, .{ .graph = graph });
+                defer gpa.free(ours);
+                var text: std.ArrayList(u8) = .empty;
+                defer text.deinit(gpa);
+                var hex: [hash.max_hex_len]u8 = undefined;
+                for (ours) |oid| try text.print(gpa, "{s}\n", .{oid.hex(&hex)});
+                try testing.expectEqualStrings(theirs.stdout, text.items);
+            }
+        }
+    }
+    for ([_]anyerror![]Oid{ rev_walk.independent(gpa, io, &db, &.{}, .{}), rev_walk.mergeBasesOctopus(gpa, io, &db, &.{}, .{}) }) |none|
+        try testing.expectEqual(@as(usize, 0), (try none).len);
+}
+
 test "a walk with hidden commits lists what git rev-list lists, for every pair" {
     const gpa = testing.allocator;
     const io = testing.io;

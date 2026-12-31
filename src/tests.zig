@@ -144,6 +144,7 @@ test {
         _ = @import("maintenance/maintenance_test.zig");
         _ = @import("maintenance/gc_test.zig");
         _ = @import("maintenance/prune_test.zig");
+        _ = @import("maintenance/unreached_test.zig");
         _ = @import("maintenance/repack_test.zig");
         _ = @import("maintenance/collect_test.zig");
         _ = @import("maintenance/run_test.zig");

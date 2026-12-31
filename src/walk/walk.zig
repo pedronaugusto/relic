@@ -934,37 +934,67 @@ pub fn mergeBasesMany(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Many, op
     if (candidates.items.len <= 1) return candidates.toOwnedSlice(gpa);
 
     // More than one: keep only those no other one reaches.
-    const redundant = try gpa.alloc(bool, candidates.items.len);
+    const redundant = try painter.reachedByOthers(candidates.items);
     defer gpa.free(redundant);
-    @memset(redundant, false);
-    var others: std.ArrayList(Oid) = .empty;
-    defer others.deinit(gpa);
-    var positions: std.ArrayList(usize) = .empty;
-    defer positions.deinit(gpa);
-    for (candidates.items, 0..) |one, i| {
-        if (redundant[i]) continue;
-        others.clearRetainingCapacity();
-        positions.clearRetainingCapacity();
-        for (candidates.items, 0..) |other, j| {
-            if (i == j or redundant[j]) continue;
-            try others.append(gpa, other);
-            try positions.append(gpa, j);
-        }
-        painter.clear();
-        var ignored: std.ArrayList(Oid) = .empty;
-        defer ignored.deinit(gpa);
-        try painter.paint(one, others.items, &ignored);
-        if (painter.flagsOf(one).parent2) redundant[i] = true;
-        for (others.items, positions.items) |other, j| {
-            if (painter.flagsOf(other).parent1) redundant[j] = true;
-        }
-    }
     var kept: std.ArrayList(Oid) = .empty;
     errdefer kept.deinit(gpa);
     for (candidates.items, redundant) |oid, is_redundant| {
         if (!is_redundant) try painter.insertByDate(&kept, oid);
     }
     candidates.deinit(gpa);
+    return kept.toOwnedSlice(gpa);
+}
+
+/// git's `merge-base --octopus --all`: what every one of `commits` has in
+/// common, for a merge of them all at once -- the merge bases of the second
+/// with the first, then of the third with each of those, and so on, without
+/// any one another reaches, in git's order. The result is the caller's:
+/// empty where they share no history, and where none is given.
+pub fn mergeBasesOctopus(gpa: Allocator, io: Io, db: *odb_mod.Odb, commits: []const Oid, options: BaseOptions) Self.Error![]Oid {
+    if (commits.len == 0) return gpa.alloc(Oid, 0);
+    var common: std.ArrayList(Oid) = .empty;
+    defer common.deinit(gpa);
+    try common.append(gpa, commits[0]);
+    for (commits[1..]) |commit| {
+        var next: std.ArrayList(Oid) = .empty;
+        errdefer next.deinit(gpa);
+        for (common.items) |before| {
+            const bases = try mergeBases(gpa, io, db, .{ .a = commit, .b = before }, options);
+            defer gpa.free(bases);
+            try next.appendSlice(gpa, bases);
+        }
+        common.deinit(gpa);
+        common = next;
+    }
+    return independent(gpa, io, db, common.items, options);
+}
+
+/// git's `merge-base --independent`, its `reduce_heads`: the ones of
+/// `commits` that no other of them reaches, each once, in the order given.
+/// The result is the caller's.
+pub fn independent(gpa: Allocator, io: Io, db: *odb_mod.Odb, commits: []const Oid, options: BaseOptions) Self.Error![]Oid {
+    var each: Oid.Set = .empty;
+    defer each.deinit(gpa);
+    var kept: std.ArrayList(Oid) = .empty;
+    errdefer kept.deinit(gpa);
+    for (commits) |oid| {
+        if (!(try each.getOrPut(gpa, oid)).found_existing) try kept.append(gpa, oid);
+    }
+    var reader = try commit_mod.Reader.open(io, db, options.graph);
+    defer reader.deinit();
+    var painter: Painter = .{ .gpa = gpa, .io = io, .reader = &reader, .virtuals = options.virtuals };
+    defer painter.deinit();
+    // One alone is read too: what is no commit is none of the answer.
+    if (kept.items.len == 1) _ = try painter.load(kept.items[0]);
+    const redundant = try painter.reachedByOthers(kept.items);
+    defer gpa.free(redundant);
+    var n: usize = 0;
+    for (redundant, 0..) |is_redundant, i| {
+        if (is_redundant) continue;
+        kept.items[n] = kept.items[i];
+        n += 1;
+    }
+    kept.shrinkRetainingCapacity(n);
     return kept.toOwnedSlice(gpa);
 }
 
@@ -1046,6 +1076,42 @@ const Painter = struct {
         errdefer p.gpa.free(loaded.parents);
         try p.commits.put(p.gpa, OidKey.of(oid), loaded);
         return loaded;
+    }
+
+    /// git's `remove_redundant`: for each of `commits`, no two of them the
+    /// same, whether another of them reaches it. The result is the caller's.
+    fn reachedByOthers(p: *Painter, commits: []const Oid) Error![]bool {
+        const redundant = try p.gpa.alloc(bool, commits.len);
+        errdefer p.gpa.free(redundant);
+        @memset(redundant, false);
+        var others: std.ArrayList(Oid) = .empty;
+        defer others.deinit(p.gpa);
+        var positions: std.ArrayList(usize) = .empty;
+        defer positions.deinit(p.gpa);
+        var ignored: std.ArrayList(Oid) = .empty;
+        defer ignored.deinit(p.gpa);
+        for (commits, 0..) |one, i| {
+            if (redundant[i]) continue;
+            others.clearRetainingCapacity();
+            positions.clearRetainingCapacity();
+            ignored.clearRetainingCapacity();
+            // Below the oldest of them none reaches another.
+            var min_generation: u64 = if (p.byGeneration()) (try p.load(one)).generation else 0;
+            for (commits, 0..) |other, j| {
+                if (i == j or redundant[j]) continue;
+                try others.append(p.gpa, other);
+                try positions.append(p.gpa, j);
+                if (p.byGeneration()) min_generation = @min(min_generation, (try p.load(other)).generation);
+            }
+            if (others.items.len == 0) break;
+            p.clear();
+            try p.paintFrom(one, others.items, &ignored, min_generation);
+            if (p.flagsOf(one).parent2) redundant[i] = true;
+            for (others.items, positions.items) |other, j| {
+                if (p.flagsOf(other).parent1) redundant[j] = true;
+            }
+        }
+        return redundant;
     }
 
     /// `commit_list_insert_by_date`: before the first one that is older, so

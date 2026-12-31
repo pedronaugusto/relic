@@ -716,6 +716,110 @@ test "a hard reset refuses to lose what a file marked assume-unchanged or skip-w
     };
 }
 
+/// Two commits on `main`: `a` changed, `d` gone and `e`, `new/f` new in the
+/// second, `b` and `c` the same in both.
+fn keepScript(io: Io, repo: *testgit.Repo) anyerror!void {
+    for ([_][]const u8{ "a", "b", "c", "d" }) |path| try repo.writeFile(io, path, "1\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-qm", "one" });
+    try repo.exec(io, &.{ "rm", "-q", "d" });
+    for ([_][]const u8{ "a", "e", "new/f" }) |path| try repo.writeFile(io, path, "2\n");
+    try repo.exec(io, &.{ "add", "-A" });
+    try repo.exec(io, &.{ "commit", "-qm", "two" });
+    try repo.exec(io, &.{ "branch", "two" });
+}
+
+test "a keep reset takes the changes made along, and refuses where one is in the way, as git's does" {
+    const Step = union(enum) { write: []const u8, git: []const []const u8, remove: []const u8 };
+    const Case = struct {
+        steps: []const Step = &.{},
+        /// How it is refused, and by which path where one is told.
+        err: ?anyerror = null,
+        blocked: []const u8 = "",
+    };
+    const cases = [_]Case{
+        .{},
+        // changed, staged, removed and new where the two commits agree
+        .{ .steps = &.{ .{ .write = "b" }, .{ .write = "n" }, .{ .git = &.{ "add", "n" } }, .{ .git = &.{ "rm", "-q", "--cached", "c" } }, .{ .write = "c" } } },
+        .{ .steps = &.{ .{ .write = "b" }, .{ .git = &.{ "add", "b" } }, .{ .git = &.{ "rm", "-q", "c" } } } },
+        .{ .steps = &.{.{ .remove = "b" }} },
+        // staged just as the commit gone to has it
+        .{ .steps = &.{.{ .git = &.{ "checkout", "-q", "HEAD~1", "--", "a" } }} },
+        // changed, staged or untracked where they do not
+        .{ .steps = &.{.{ .write = "a" }}, .err = error.LocalChangesWouldBeOverwritten, .blocked = "a" },
+        .{ .steps = &.{ .{ .write = "a" }, .{ .git = &.{ "add", "a" } } }, .err = error.DirtyIndex, .blocked = "a" },
+        .{ .steps = &.{.{ .write = "e" }}, .err = error.LocalChangesWouldBeOverwritten, .blocked = "e" },
+        .{ .steps = &.{.{ .write = "d" }}, .err = error.UntrackedWouldBeOverwritten, .blocked = "d" },
+        // a file of no commit beside one that goes
+        .{ .steps = &.{.{ .write = "new/mine" }} },
+    };
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var pair: Pair = undefined;
+        try Pair.init(gpa, io, &pair, .files, keepScript);
+        defer pair.deinit();
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| for (case.steps) |step| switch (step) {
+            .write => |path| try r.writeFile(io, path, "mine\n"),
+            .git => |args| try r.exec(io, args),
+            .remove => |path| try r.dir.deleteFile(io, path),
+        };
+        var theirs = try pair.git.capture(io, &.{ "reset", "-q", "--keep", "HEAD~1" });
+        defer theirs.deinit(gpa);
+        try expect.equal(case.err != null, theirs.code != 0);
+        const target = try history.oidOf(gpa, io, &pair.ours, "HEAD~1");
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var locked = try repo.lockIndex(io);
+            defer locked.deinit(io);
+            var blocked: three_way.Blocked = .{};
+            const done = reset.keep(gpa, io, &repo, .{ .index = &locked.index, .tree = try repo.commitTree(io, target), .blocked = &blocked, .grants = .none });
+            if (case.err) |err| {
+                try expect.failure(err, done);
+                try std.testing.expectEqualStrings(case.blocked, blocked.path());
+            } else {
+                try done;
+                try locked.commit(io);
+            }
+        }
+        // `HEAD` is the caller's to move.
+        if (case.err == null) try pair.ours.exec(io, &.{ "reset", "-q", "--soft", "HEAD~1" });
+        try expectSameLines(&pair, io, &.{ "ls-files", "-s" });
+        try expectSameLines(&pair, io, &.{ "status", "--porcelain", "-uall" });
+        try expectSameLines(&pair, io, &.{ "diff", "--no-ext-diff" });
+    }
+}
+
+test "a keep reset is refused with a merge in progress and with a conflict left" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var pair: Pair = undefined;
+    try Pair.init(gpa, io, &pair, .files, returningScript);
+    defer pair.deinit();
+    try stopMerge(&pair, io);
+    const target = try history.oidOf(gpa, io, &pair.ours, "HEAD~1");
+    for ([_]anyerror{ error.MergeInProgress, error.UnmergedIndex }) |err| {
+        {
+            var repo = try pair.open(io);
+            defer repo.deinit(io);
+            var locked = try repo.lockIndex(io);
+            defer locked.deinit(io);
+            try expect.failure(err, reset.keep(gpa, io, &repo, .{ .index = &locked.index, .tree = try repo.commitTree(io, target), .grants = .none }));
+        }
+        var theirs = try pair.git.capture(io, &.{ "reset", "-q", "--keep", "HEAD~1" });
+        defer theirs.deinit(gpa);
+        try std.testing.expect(theirs.code != 0);
+        try expectSameLines(&pair, io, &.{ "status", "--porcelain", "-uall" });
+        // The conflict without the merge that made it.
+        for ([_]*testgit.Repo{ &pair.git, &pair.ours }) |r| r.dir.deleteFile(io, ".git/MERGE_HEAD") catch |gone| switch (gone) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+    }
+}
+
 /// How many paths a hard reset to `HEAD` stats with `files` tracked files,
 /// every one as the index has it.
 fn statsOfHardReset(gpa: std.mem.Allocator, io: Io, files: usize) !usize {

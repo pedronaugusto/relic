@@ -104,6 +104,8 @@ pub const StartOptions = struct {
     /// Every rebase's `autostash` and `orig-head`, which `prune` keeps
     /// (`add_rebase_files`) and `pack-objects --all` does not.
     rebase_state: bool,
+    /// Every reflog entry whose object is there.
+    reflogs: bool = true,
 };
 
 /// Every worktree's index, every ref, every worktree's `HEAD`, the rebase
@@ -195,7 +197,8 @@ pub fn collectStarts(gpa: Allocator, arena: Allocator, io: Io, repo: *Repository
 
     // Every reflog entry whose object is there.
     var logged: std.ArrayList(Oid) = .empty;
-    for (try store.logNames(gpa, arena, io, .{ .every_worktree = true })) |name| {
+    const logs = if (options.reflogs) try store.logNames(gpa, arena, io, .{ .every_worktree = true }) else &.{};
+    for (logs) |name| {
         var log = try store.readLog(gpa, io, name);
         defer log.deinit();
         for (log.entries) |entry| for ([_]Oid{ entry.old, entry.new }) |oid| {

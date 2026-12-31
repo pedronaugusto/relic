@@ -1,6 +1,6 @@
 //! Putting the index and the working tree back to a commit's tree: `git
 //! reset --merge` and `git reset --hard`, which is how every history-editing
-//! command is aborted.
+//! command is aborted, and `git reset --keep`.
 //!
 //! `merge` is the careful one, and it is what `git merge --abort` and `git
 //! cherry-pick --abort` run: a path whose index entry already matches the
@@ -12,7 +12,8 @@
 //! something would be lost. `hard` puts everything back, which is what `git
 //! rebase --abort` does, and refuses one thing: to change a path marked
 //! `skip-worktree` or assume-unchanged whose file has changes, which nothing
-//! has shown. Neither moves `HEAD`, and neither
+//! has shown. `keep` is `git reset --keep`, for a person who goes to another
+//! commit with their changes. None moves `HEAD`, and none
 //! removes a submodule's checkout from where a submodule goes back. In a
 //! sparse checkout a path left out of the working tree stays out of it, and once
 //! the tree is there the patterns are applied to every path.
@@ -189,6 +190,52 @@ pub fn toTree(
         .rules = rules,
         .programs = options.grants.programs,
         .obstructions = options.obstructions,
+    });
+}
+
+/// Errors from `keep`.
+pub const KeepError = Error || error{
+    /// A merge is in progress, which this reset would leave half undone.
+    MergeInProgress,
+};
+
+/// Where `keep` goes, and how.
+pub const KeepOptions = struct {
+    index: *Index,
+    tree: Oid,
+    /// Where a refusal writes the path that caused it.
+    blocked: ?*three_way.Blocked = null,
+    /// `Options.grants`.
+    grants: Grants,
+    /// `Options.submodules`, moved as `merge` moves them.
+    submodules: ?*worktree.SubmoduleMover = null,
+};
+
+/// `git reset --keep`: the working tree taken from `HEAD`'s tree to
+/// `options.tree` with every change a person made in it kept, and the index
+/// made that tree, so that what was staged is staged no more. A changed or
+/// staged file the two trees differ in is refused with nothing touched
+/// (`error.LocalChangesWouldBeOverwritten`, `error.DirtyIndex`), unless it is
+/// staged just as the tree has it; so are an unresolved conflict
+/// (`error.UnmergedIndex`) and a merge in progress. An unborn branch's tree
+/// is the empty one, where git refuses to go from it. The caller writes the
+/// index, then moves `HEAD`.
+pub fn keep(gpa: Allocator, io: Io, repo: *Repository, options: KeepOptions) KeepError!void {
+    if (try repo.refStore().special().exists(io, .merge_head)) return error.MergeInProgress;
+    const from = try repo.headTree(io);
+    var moved = try three_way.fastForward(gpa, io, repo, .{ .index = options.index, .old = from, .new = options.tree }, .{
+        .blocked = options.blocked,
+        .grants = options.grants,
+        .submodules = options.submodules,
+    });
+    defer moved.deinit();
+    var left_out: LeftOut = try .read(gpa, io, repo);
+    defer left_out.deinit();
+    _ = try worktree.resetIndex(gpa, io, .{
+        .index = options.index,
+        .db = repo.objectDatabase(),
+        .tree = options.tree,
+        .patterns = if (left_out.patterns) |*patterns| patterns else null,
     });
 }
 

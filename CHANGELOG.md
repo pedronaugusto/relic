@@ -17,6 +17,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `commit.reset.keep`: `git reset --keep`, another commit's tree with every change in the working tree kept.
+- `rev_walk.independent` and `rev_walk.mergeBasesOctopus`: `git merge-base --independent` and `--octopus`.
+- `maintenance.unreached`: the objects nothing reaches, and which of them are dangling, as `git fsck` lists them, with what is missing or damaged on the way told of and passed.
 - `odb.Odb.holdWrites`, `heldSize`, `writeHeld` and `dropHeld`: what is written is kept in memory, where the database reads it, until it goes to the disk as one pack or as loose files, or is dropped. A merge is tried so with nothing written. No ref and no index names an object that is in memory alone.
 - `pretty.filter`: the commits `git log` shows by `--author`, `--committer` and `--grep`, with `--all-match`, `--invert-grep`, `-i`, `-E` and `-F`, under the mailmap and in the log's encoding, and `-P` through the caller's matcher.
 - `diff.pickaxe`: the changes of a diff that `-S`, `-G` and `--find-object` find, with `--pickaxe-regex`, `--pickaxe-all`, `-i` and `--text`, and the ones `--diff-filter` keeps by their status.

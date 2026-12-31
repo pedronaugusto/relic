@@ -81,7 +81,7 @@
 //! | `diff.similarity` | How much of one blob another is made of, scored exactly as git's rename detection scores it. |
 //! | `diff.stat` | `files`, `write`, `writeSummary`, `Widths.configured` — `--stat` and `--summary` as git writes them, the widths from `diff.statNameWidth` and `diff.statGraphWidth`. |
 //! | `diff.textconv` | `Textconv` — a file's text as its diff driver's `textconv` program writes it, for diff, blame, grep and range-diff; a cache for `cachetextconv`. |
-//! | `rev_walk` | `Walk`, `Walk.count`, `Walk.add` of a `Range`, `mergeBase`, `mergeBases`, `mergeBasesMany`, `isAncestor`, `aheadBehind`, `parentsOf` — git's date queue and topological order, commit-graph generation numbers, the shallow boundary, and history simplified by paths (`Walk.paths`) as git simplifies it by default; `min_parents` and `max_parents` for `--merges` and `--no-merges`. |
+//! | `rev_walk` | `Walk`, `Walk.count`, `Walk.add` of a `Range`, `mergeBase`, `mergeBases`, `mergeBasesMany`, `mergeBasesOctopus`, `independent`, `isAncestor`, `aheadBehind`, `parentsOf` — git's date queue and topological order, commit-graph generation numbers, the shallow boundary, and history simplified by paths (`Walk.paths`) as git simplifies it by default; `min_parents` and `max_parents` for `--merges` and `--no-merges`. |
 //! | `rev_walk.bisect` | `start`, `mark`, `nextStep`, `reset`, `log`, `replay`, `run`, `terms`: `git bisect` as git 2.56 does it, with its state files, its choice of commit, skips, `--first-parent`, `--no-checkout`, `--reset-when-found`, terms and pathspecs. |
 //! | `rev_walk.cherry` | `cherry`, `same`: `git cherry`, and the commits of `<a>...<b>` whose change both sides make, as `--cherry-pick` and `--cherry-mark` tell them. |
 //! | `rev_walk.describe` | `describe`, `head`, `Describer`: `git describe` with `--tags`, `--all`, `--long`, `--abbrev`, `--candidates`, `--match`, `--exclude`, `--first-parent`, `--always`, `--dirty`, `--broken`, a blob as `<commit>:<path>`, and `--contains` as `git name-rev` names it. |
@@ -117,7 +117,7 @@
 //! | `commit.trailer` | `process`, `processFile`, `format`, `iterate`, `amend`, `Settings.load` — `git interpret-trailers` byte for byte: the trailer block found as git finds it, `--trailer` added by `--where`, `--if-exists` and `--if-missing`, `--trim-empty`, `--only-trailers`, `--only-input`, `--unfold`, `--parse`, `--no-divider`, `--in-place`; `trailer.separators`, `.where`, `.ifExists`, `.ifMissing` and every `trailer.<name>.key`, `.command` and `.cmd`. `%(trailers)` and `git commit --trailer` go through it. |
 //! | `commit.switching` | `to` — `git switch`: a commit or a branch switched to, local changes kept, or with `merge` merged into what it brings. |
 //! | `commit.head` | HEAD as git's commands move it, and the files a command in progress leaves beside it. |
-//! | `commit.reset` | Putting the index and the working tree back to a commit's tree: `git reset --merge` and `git reset --hard`, which is how every history-editing command is aborted. |
+//! | `commit.reset` | Putting the index and the working tree back to a commit's tree: `git reset --merge` and `git reset --hard`, which is how every history-editing command is aborted; and `keep`, `git reset --keep`. |
 //! | `commit.signing` | Sign and verify commits and tags: OpenPGP, SSH, X.509. |
 //! | `commit.hooks` | The hooks git's history commands run around the commits they make: `git merge`, `git cherry-pick`, `git revert` and `git rebase`, and the `git commit` each of them hands a resolved stop to. |
 //! | `transport` | `Session`: a remote, open — the one thing a fetch, a clone or a push talks to. |
@@ -178,7 +178,7 @@
 //! | `fast` | git's fast-import stream. |
 //! | `fast.importer` | `import`, `Marks` — `git fast-import`: every command, its dates, marks files and notes fanout, branches updated as git updates them. |
 //! | `fast.exporter` | `write` — `git fast-export` byte for byte: marks, renames, tags, signatures, refspecs. |
-//! | `maintenance` | `writeCommitGraph`, `writeMidx`, `repackMidx`, `expireMidx`, `writePackBitmap`, `writeMidxBitmap`, `writeConfiguredCommitGraph`, `repackRepository`, `packRefs`, `expireReflogs`, `prune` and `reachableObjects` (git's `pack-refs`, `reflog expire` and `prune`, with `gc.reflogExpire*` and `gc.pruneExpire`). The format modules own the bytes; these operations gather through the object database, diff and revision walk. Fetch applies `fetch.writeCommitGraph`; configured maintenance applies `gc.writeCommitGraph` and the bitmap settings. |
+//! | `maintenance` | `writeCommitGraph`, `writeMidx`, `repackMidx`, `expireMidx`, `writePackBitmap`, `writeMidxBitmap`, `writeConfiguredCommitGraph`, `repackRepository`, `packRefs`, `expireReflogs`, `prune`, `unreached` (`git fsck`'s dangling objects) and `reachableObjects` (git's `pack-refs`, `reflog expire` and `prune`, with `gc.reflogExpire*` and `gc.pruneExpire`). The format modules own the bytes; these operations gather through the object database, diff and revision walk. Fetch applies `fetch.writeCommitGraph`; configured maintenance applies `gc.writeCommitGraph` and the bitmap settings. |
 
 const core = @import("relic_core");
 

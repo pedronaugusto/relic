@@ -45,6 +45,10 @@ pub const ReachError = @import("maintenance/reach.zig").Error;
 pub const ReachOptions = @import("maintenance/reach.zig").ReachOptions;
 pub const reachableObjects = @import("maintenance/reach.zig").reachableObjects;
 pub const reachableToPack = @import("maintenance/reach.zig").reachableToPack;
+pub const UnreachedError = @import("maintenance/unreached.zig").Error;
+pub const UnreachedOptions = @import("maintenance/unreached.zig").Options;
+pub const Unreached = @import("maintenance/unreached.zig").Unreached;
+pub const unreached = @import("maintenance/unreached.zig").unreached;
 
 pub const RepackError = @import("maintenance/repack.zig").Error;
 pub const RepackMode = @import("maintenance/repack.zig").Mode;
