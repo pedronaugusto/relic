@@ -155,7 +155,9 @@ pub const Walk = struct {
     /// lines that matter comes though the paths are the same in it. In date
     /// order each parent's line is read on to the commit shown before the
     /// next commit is taken, so one with a skewed date may come before a
-    /// child, as in git.
+    /// child, as in git. A merge the paths are the same in that came before
+    /// its child leads that child no further, as git lets go of the parents
+    /// of what it has shown; with `reverse` it does.
     rewrite_parents: bool = false,
     /// `--ancestry-path=<commit>`, each commit given: only these, the
     /// commits that reach one of them and the commits one of them reaches,
@@ -225,6 +227,8 @@ pub const Walk = struct {
         /// git's `SYMMETRIC_LEFT`.
         left: bool = false,
         treesame: bool = false,
+        /// It has come, its parents rewritten.
+        shown: bool = false,
         /// One of `ancestry_path`, or reached from one through commits
         /// walked: git's `ANCESTRY_PATH`.
         ancestry: bool = false,
@@ -854,18 +858,20 @@ pub const Walk = struct {
         const parents = try kept.toOwnedSlice(walk.gpa);
         walk.gpa.free(n.parents);
         n.parents = parents;
+        n.shown = true;
         walk.read_on = 0;
     }
 
     /// git's `rewrite_one`: `null` where the paths are the same back to a
-    /// commit without parents.
+    /// commit without parents, or back to one that has come: git has let go
+    /// of its parents by then, but for a list it turns round.
     fn nearestShown(walk: *Walk, io: Io, from: Oid) ErrorNamespace.Error!?Oid {
         var at = from;
         while (walk.nodes.get(OidKey.of(at))) |n| {
             try io.checkCancel();
             if (!walk.limited) try walk.processParents(io, n, &walk.ahead);
             if (n.uninteresting or !n.treesame) return at;
-            if (n.parents.len == 0) return null;
+            if (n.parents.len == 0 or (n.shown and !walk.reverse)) return null;
             at = walk.oneRelevantParent(n) orelse return at;
         }
         return at;

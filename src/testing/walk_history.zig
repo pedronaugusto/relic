@@ -67,6 +67,7 @@ const Case = struct {
     history: walk_mod.History = .simplified,
     sort: walk_mod.Sort = .date,
     parents: bool = false,
+    reverse: bool = false,
     first_parent: bool = false,
     min_parents: usize = 0,
     /// The second commit given is hidden, and with `ancestry` the path starts
@@ -78,6 +79,7 @@ const Case = struct {
 const cases = [_]Case{
     .{ .words = &.{"--full-history"}, .history = .full },
     .{ .words = &.{ "--full-history", "--parents" }, .history = .full, .parents = true },
+    .{ .words = &.{ "--full-history", "--parents", "--reverse" }, .history = .full, .parents = true, .reverse = true },
     .{ .words = &.{ "--full-history", "--topo-order" }, .history = .full, .sort = .topological },
     .{ .words = &.{ "--full-history", "--first-parent" }, .history = .full, .first_parent = true },
     .{ .words = &.{ "--full-history", "--merges" }, .history = .full, .min_parents = 2 },
@@ -133,6 +135,7 @@ test "the full history of some paths, and that less what its merges need not sho
             walk.history = case.history;
             walk.sort = case.sort;
             walk.rewrite_parents = case.parents;
+            walk.reverse = case.reverse;
             walk.first_parent = case.first_parent;
             walk.min_parents = case.min_parents;
             if (case.ancestry) walk.ancestry_path = &.{hidden};
