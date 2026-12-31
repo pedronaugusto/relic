@@ -105,7 +105,10 @@ pub fn unreached(gpa: Allocator, io: Io, repo: *repo_mod.Repository, options: Op
             continue;
         }
         if (link.blob) continue;
-        if (walk.follow(link.oid)) |_| {} else |err| try broken.append(gpa, .{ .oid = link.oid, .err = try ofTheObject(err) });
+        if (walk.follow(link.oid)) |_| {} else |err| {
+            if (!isOfTheObject(err)) return err;
+            try broken.append(gpa, .{ .oid = link.oid, .err = err });
+        }
     }
 
     var objects: std.ArrayList(Unreached.Object) = .empty;
@@ -115,10 +118,7 @@ pub fn unreached(gpa: Allocator, io: Io, repo: *repo_mod.Repository, options: Op
     var names = walk.all.keyIterator();
     while (names.next()) |oid| {
         if (reached.contains(oid.*)) continue;
-        const found: ?object.Type = walk.follow(oid.*) catch |err| blk: {
-            _ = try ofTheObject(err);
-            break :blk null;
-        };
+        const found: ?object.Type = walk.follow(oid.*) catch |err| if (isOfTheObject(err)) null else return err;
         while (walk.links.pop()) |link| try used.put(gpa, link.oid, {});
         try objects.append(gpa, .{ .oid = oid.*, .type = found, .dangling = false });
     }
@@ -139,12 +139,12 @@ fn byName(comptime T: type) fn (void, T, T) bool {
     }.before;
 }
 
-/// `err` where it says something of the object that was read; returned where
-/// it is the machine's or the caller's, and says nothing of it.
-fn ofTheObject(err: odb_mod.Error) odb_mod.Error!odb_mod.Error {
+/// Whether `err` says something of the object that was read; otherwise it is
+/// the machine's or the caller's, and says nothing of it.
+fn isOfTheObject(err: odb_mod.Error) bool {
     return switch (err) {
-        error.OutOfMemory, error.Canceled, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => |ends| ends,
-        else => |its_own| its_own,
+        error.OutOfMemory, error.Canceled, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => false,
+        else => true,
     };
 }
 
@@ -163,7 +163,7 @@ const Walk = struct {
     const Link = struct { oid: Oid, blob: bool = false };
 
     fn deinit(w: *Walk) void {
-        w.all.deinit(w.gpa);
+        w.all.deinit(w.db.allocator());
         w.bytes.deinit(w.db.allocator());
         w.links.deinit(w.gpa);
         w.* = undefined;
