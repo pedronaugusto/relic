@@ -55,8 +55,9 @@ pub fn write(w: *Io.Writer, found: parallax.Diff, options: parallax.UnifiedOptio
             first = false;
             var buf: [64]u8 = undefined;
             var header: Io.Writer = .fixed(&buf);
-            // Each range has its count, also where it is 1.
-            header.print("@@ -{d},{d} +{d},{d} @@", .{ cut.old_shown, cut.old_len, cut.from + 1, cut.to - cut.from }) catch unreachable; // unreachable: 64 bytes hold the four numbers
+            // Each range has its count, also where it is 1. The buffer holds
+            // four 32-bit numbers.
+            try header.print("@@ -{d},{d} +{d},{d} @@", .{ cut.old_shown, cut.old_len, cut.from + 1, cut.to - cut.from });
             try context.paint(w, .{ .kind = .hunk, .text = header.buffered(), .heading = heading });
             var at = cut.from;
             for (hunk.changes) |change| {

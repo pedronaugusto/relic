@@ -95,9 +95,13 @@ pub fn configuredColors(arena: Allocator, config: *const config_mod.Config) Allo
     while (words.next()) |word| {
         // What follows a last comma is nothing, not the empty colour.
         if (word.len == 0 and words.peek() == null) break;
-        try out.append(arena, color.parse(word) catch continue); // passed over, as git does
+        if (colorNamed(word)) |named| try out.append(arena, named);
     }
     return out.items;
+}
+
+fn colorNamed(word: []const u8) ?Color {
+    return color.parse(word) catch null;
 }
 
 /// `log.graphIndent`.

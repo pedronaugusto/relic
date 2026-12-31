@@ -845,7 +845,8 @@ pub const Walk = struct {
             if (place > walk.read_on) {
                 try walk.queue.ensureUnusedCapacity(walk.gpa, walk.ahead.count());
                 while (walk.ahead.pop()) |met| {
-                    walk.queue.push(walk.gpa, .{ .node = met.node, .seq = walk.seq }) catch unreachable; // unreachable: its room is reserved above
+                    // Its room is reserved: none is lost on the way.
+                    try walk.queue.push(walk.gpa, .{ .node = met.node, .seq = walk.seq });
                     walk.seq += 1;
                 }
                 walk.read_on = place;

@@ -204,14 +204,17 @@ pub const Filter = struct {
         return false;
     }
 
+    /// What the mailmap changes a header's person to; `null` where it changes
+    /// nothing, or the header has no person that can be read.
+    fn mapped(mailmap: *const mailmap_mod.Mailmap, value: []const u8) ?mailmap_mod.Identity {
+        const who = object.Signature.parse(value) catch return null;
+        return mailmap.lookup(who.name, who.email);
+    }
+
     /// `Name <email>` of a header's value, as the mailmap has it: git's
     /// `apply_mailmap_to_header` and `strip_timestamp`.
     fn shown(f: *const Filter, a: Allocator, value: []const u8) Allocator.Error![]const u8 {
-        if (f.options.mailmap) |mailmap| mapped: {
-            const who = object.Signature.parse(value) catch break :mapped; // no person is in it: it is shown as it stands
-            const as = mailmap.lookup(who.name, who.email) orelse break :mapped;
-            return a.print("{s} <{s}>", .{ as.name, as.email });
-        }
+        if (f.options.mailmap) |mailmap| if (mapped(mailmap, value)) |as| return a.print("{s} <{s}>", .{ as.name, as.email });
         const end = std.mem.findScalarLast(u8, value, '>') orelse return value;
         return value[0 .. end + 1];
     }
