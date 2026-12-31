@@ -11,6 +11,8 @@
 //! drawn depends on which of its parents come at all and on the two commits
 //! after it.
 
+const ErrorNamespace = @This();
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -22,6 +24,10 @@ const config_mod = @import("../config/config.zig");
 
 const Oid = hash.Oid;
 const Color = color.Color;
+
+/// Errors from a graph: its memory, the writer it is drawn to and the
+/// configuration it is drawn by.
+pub const Error = Allocator.Error || Io.Writer.Error || config_mod.ValueError;
 
 /// What a commit is drawn as.
 pub const Mark = enum {
@@ -122,6 +128,8 @@ pub const Ending = enum {
 /// A graph being drawn. For each commit in turn: `next`, `entry` with its text,
 /// and `below` with its diff.
 pub const Graph = struct {
+    pub const Error = ErrorNamespace.Error;
+
     gpa: Allocator,
     /// Borrowed.
     commits: []const Commit,

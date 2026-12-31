@@ -28,6 +28,8 @@ pub const Options = struct {
 
 /// What `unreached` found.
 pub const Unreached = struct {
+    pub const Error = Self.Error;
+
     gpa: Allocator,
     /// The objects nothing reaches, by name: `git fsck --unreachable`.
     objects: []const Object,
