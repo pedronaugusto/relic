@@ -11,6 +11,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pretty.filter`: the commits `git log` shows by `--author`, `--committer` and `--grep`, with `--all-match`, `--invert-grep`, `-i`, `-E` and `-F`, under the mailmap and in the log's encoding, and `-P` through the caller's matcher.
 - `diff.pickaxe`: the changes of a diff that `-S`, `-G` and `--find-object` find, with `--pickaxe-regex`, `--pickaxe-all`, `-i` and `--text`, and the ones `--diff-filter` keeps by their status.
 - `rev_walk.Walk.min_parents` and `rev_walk.Walk.max_parents`: `--min-parents`, `--max-parents`, `--merges` and `--no-merges`.
+- `relic_lfs.track`: `git lfs track` and `git lfs untrack`, with `--lockable`, `--not-lockable` and `--filename`, and the patterns the attributes files keep in LFS. Blank lines and what else a line says stay, where git-lfs drops them.
+- `relic_lfs.locks.allowWrites`: files that are lockable no more made writable.
+- `worktree.attributes.Line.parse`, `worktree.attributes.Attrs.expand` and `worktree.attributes.Rule.text`: one line of an attributes file, what it comes to with its macros, and its pattern as written.
 
 ## [0.33.0] - 2026-12-31
 

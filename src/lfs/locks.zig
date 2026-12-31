@@ -1444,6 +1444,18 @@ pub fn fixWriteFlags(gpa: Allocator, io: Io, repo: *Repository, fix: Fix) Self.E
     return fixed;
 }
 
+/// Make the files at `paths`, from the top of the working tree, writable, as
+/// git-lfs does for paths that are lockable no more. Returns how many files
+/// were there.
+pub fn allowWrites(io: Io, repo: *Repository, paths: []const []const u8) Self.Error!usize {
+    const wt = repo.workDirectory() orelse return 0;
+    var count: usize = 0;
+    for (paths) |path| {
+        if (try setWritable(io, wt, path, true)) count += 1;
+    }
+    return count;
+}
+
 /// Give the file at `path` its owner's write bit, or take every write bit
 /// away, as git-lfs does; a file that is not there is left alone, and so is
 /// one behind a symbolic link, which is not the working tree's. Returns

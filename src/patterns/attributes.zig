@@ -175,6 +175,8 @@ const builtin_binary = [_]Assignment{
 
 /// One line of an attributes file.
 pub const Rule = struct {
+    /// The pattern as the line has it, unquoted.
+    text: []const u8,
     /// The glob, with a leading `/` removed.
     glob: []const u8,
     /// The directory the rule is relative to, `/`-separated, empty at the
@@ -660,6 +662,7 @@ pub const Attrs = struct {
             if (assignments.len == 0) continue;
             if (!try sets.add(&builder, parsed.glob, parsed.anchored, parsed.dir_only, attrs.case_fold)) continue;
             try rules.append(a, .{
+                .text = line.rule.text,
                 .glob = parsed.glob,
                 .base = base,
                 .anchored = parsed.anchored,
@@ -728,6 +731,17 @@ pub const Attrs = struct {
             held.appendSliceAssumeCapacity(assignment.state.value);
             assignment.state = .{ .value = held.items[value_at..] };
         }
+        return .{ .items = decided.items.items };
+    }
+
+    /// What `assignments`, one line's, come to by themselves, the macros
+    /// known here expanded, as `lookup` gives them. Borrows them and the
+    /// levels.
+    pub fn expand(attrs: *const Attrs, a: Allocator, assignments: []const Assignment) Allocator.Error!Attributes {
+        var decided: Decided = .{};
+        defer decided.names.deinit(a);
+        errdefer decided.items.deinit(a);
+        try attrs.fill(a, &decided, assignments);
         return .{ .items = decided.items.items };
     }
 
@@ -841,7 +855,9 @@ fn relativeTo(base: []const u8, path: []const u8) ?[]const u8 {
     return path[base.len + 1 ..];
 }
 
-const ParsedPattern = struct {
+/// What the pattern of an attributes line matches.
+pub const Pattern = struct {
+    /// Without a leading or a trailing `/`.
     glob: []const u8,
     anchored: bool,
     dir_only: bool,
@@ -851,9 +867,23 @@ const ParsedPattern = struct {
 const blank = " \t\r\n";
 
 /// One line of an attributes file, as git's `parse_attr_line` reads it.
-const Line = union(enum) {
-    rule: struct { pattern: ParsedPattern, assignments: []Assignment },
+pub const Line = union(enum) {
+    rule: struct {
+        /// The pattern as the line has it, unquoted.
+        text: []const u8,
+        pattern: Pattern,
+        assignments: []Assignment,
+    },
+    /// `[attr]name ...`.
     macro: struct { name: []const u8, assignments: []Assignment },
+
+    /// The line `raw` is, without its ending; `null` where it says nothing
+    /// or git passes it over. `macro_ok`: a macro may be defined here, at
+    /// the top of the tree and in the files outside it. What it returns
+    /// borrows `raw` and `a`.
+    pub fn parse(a: Allocator, raw: []const u8, macro_ok: bool) Allocator.Error!?Line {
+        return parseLine(a, raw, macro_ok);
+    }
 };
 
 /// git's `parse_attr_line`: `null` for a blank line, a comment, and every
@@ -889,10 +919,10 @@ fn parseLine(a: Allocator, raw: []const u8, macro_ok: bool) Allocator.Error!?Lin
     // "Negative patterns are ignored in git attributes".
     if (name.len > 0 and name[0] == '!') return null;
     const pattern = parsePattern(name) orelse return null;
-    return .{ .rule = .{ .pattern = pattern, .assignments = assignments } };
+    return .{ .rule = .{ .text = name, .pattern = pattern, .assignments = assignments } };
 }
 
-fn parsePattern(name: []const u8) ?ParsedPattern {
+fn parsePattern(name: []const u8) ?Pattern {
     var glob = name;
     var anchored = false;
     var dir_only = false;

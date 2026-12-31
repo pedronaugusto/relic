@@ -22,6 +22,7 @@
 //! | `hooks` | The work of the hooks `git lfs install` writes, done in process, so a repository set up by git-lfs works on a machine that has no git-lfs. |
 //! | `push` | What git-lfs's pre-push hook does, done in process by a push: other people's locks checked, and the LFS objects the pushed commits point at uploaded, before any ref is sent. |
 //! | `locks` | Locks on paths, held on a remote's LFS server: git-lfs's locking API, the read-only working files it keeps for paths marked `lockable`, and the check a push makes against other people's locks. |
+//! | `track` | `track`, `untrack` and `list` — `git lfs track` and `git lfs untrack`: which patterns the attributes files keep in LFS, written byte for byte as git-lfs writes them, with every other line of the file left as it is. |
 //! | `transfer` | Moving LFS objects between this repository's store and a remote's, as git-lfs moves them: the batch API and the basic transfer adapter. |
 //! | `custom` | Custom transfer adapters: `lfs.customtransfer.<name>`, the programs git-lfs hands its transfers to, one line of JSON each way. |
 //! | `api` | The Git LFS server a remote has, and how it is reached: where its API is, who the person is to it, and the HTTP requests that carry both. |
@@ -35,6 +36,7 @@ pub const ssh = @import("lfs/ssh.zig");
 pub const hooks = @import("lfs/hooks.zig");
 pub const push = @import("lfs/push.zig");
 pub const locks = @import("lfs/locks.zig");
+pub const track = @import("lfs/track.zig");
 pub const transfer = @import("lfs/transfer.zig");
 pub const custom = @import("lfs/custom.zig");
 pub const api = @import("lfs/api.zig");
