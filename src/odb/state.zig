@@ -14,6 +14,7 @@ const warp = @import("warp");
 const odb = @import("policy.zig");
 const reachability = @import("bitmap/reachability.zig");
 const fs = @import("../fs/fs.zig");
+const Held = @import("held.zig").Held;
 pub const Error = odb.Error;
 const Stats = odb.Stats;
 
@@ -43,6 +44,9 @@ pub const Data = struct {
     /// Whether this database made `objects/pack` and has not synced its name.
     unsynced_pack_dir: bool = false,
     loose_list: LooseList = .{},
+    /// What is written while `Odb.holdWrites` holds it back; `null` while
+    /// writes go to the disk.
+    held: ?Held = null,
     /// The commit-graph read last, held until its files are others.
     commit_graph: ?commit_graph.Held = null,
     /// What reading its files came to.

@@ -83,6 +83,15 @@ one flush of each volume. Object publication is ordered before refs, and a
 file's bytes before its name. Tests inject faults through airlock's seam, which
 sees every raw call a publish makes, and hold a task at one of them with its gate.
 
+`Odb.holdWrites` keeps what is written in memory, as libgit2's mempack does,
+until `writeHeld` puts it on the disk as one pack or as loose files, or
+`dropHeld` lets it go. It is a state of the one database, not another store
+beside it, so everything that writes objects writes there, streams and packs
+being filled among them, and everything that reads finds them. Every ref and
+index is preceded by `Odb.syncBatch`, which refuses while an object is in memory
+alone: none can name one that a crash would lose. After a write that failed
+everything is in memory still, and is written by the next.
+
 LFS pagination treats an absent or empty cursor as termination. Each traversal
 remembers every nonempty cursor and refuses a repeated or cyclic cursor. A failed
 traversal returns an explicit error and preserves the previous lock cache; a

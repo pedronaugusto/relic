@@ -8,12 +8,17 @@ const opening = @import("open.zig");
 const storage = @import("state.zig");
 
 /// Errors from `sync`.
-pub const Error = Io.Dir.OpenError || fs.SyncError;
+pub const Error = error{
+    /// Objects are in memory alone (`Odb.holdWrites`), and a ref or an index
+    /// may be about to name one: they are written out or dropped first.
+    ObjectsHeld,
+} || Io.Dir.OpenError || fs.SyncError;
 
 /// `Odb.syncBatch`, with only the errors it can meet: a ref transaction
 /// makes the objects durable, and its own errors hold these. `dir` is the
 /// database's own `objects`.
 pub fn sync(data: *storage.Data, dir: Io.Dir, io: Io) Error!void {
+    if (data.held) |*held| if (held.objects.count() != 0) return error.ObjectsHeld;
     // What a batch wrote is noted here, so nothing noted is nothing to do,
     // whatever the policy is now.
     if (data.unsynced_fanouts.count() == 0 and !data.unsynced_objects_dir) return;

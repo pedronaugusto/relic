@@ -56,6 +56,10 @@ pub const TransactionError = error{
     /// `main-worktree/<name>` or `worktrees/<id>/<name>`: they are read
     /// from any worktree, and written by a store opened in that one.
     OtherWorktreeRef,
+    /// The repository's database keeps objects in memory alone
+    /// (`Odb.holdWrites`), one of which the ref may name. Nothing has
+    /// changed.
+    ObjectsHeld,
     /// Every ref has moved and every log has its line; the directory of a
     /// reftable could not be synced after it, so only whether that outlasts
     /// a power cut is not known. The operation is done: what follows it is

@@ -173,6 +173,10 @@ pub const Error = error{
     /// The object already there kept vanishing while it was compared: git's
     /// "unable to write repeatedly vanishing file".
     LooseObjectVanishing,
+    /// Objects are in memory alone (`Odb.holdWrites`), and a ref or an index
+    /// may be about to name one: `Odb.writeHeld` or `Odb.dropHeld` comes
+    /// first.
+    ObjectsHeld,
 } || pack.Error || pack.WriteError || object.HeaderParseError ||
     object.ParseError || object.TreeParseError || Allocator.Error ||
     Io.Dir.OpenError || Io.File.OpenError || Io.Writer.Error ||

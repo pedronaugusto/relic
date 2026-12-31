@@ -12,8 +12,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.blame.Error` and `diff.blame.IgnoreError` gain `WalkTooLong`, `LineRangeInvalid`, `LineRangePastEnd` and `NotOnFirstParentChain`. Migration: add the names to a switch without an `else`; none is returned without `diff.blame.Options.lines` or `diff.blame.Options.oldest`.
 - `diff.TextError` gains `PatternTooComplex`, and the errors that hold it: `diff.blobNumStat`, `diff.numstat`, `diff.unifiedBody`, `diff.hunks.FileDiff.of` and what compares texts through them. Migration: add the name to a switch without an `else`; it is returned only with `diff.Options.ignored_lines`.
 
+- `odb.Error` and `refs.TransactionError`, and the errors that hold them, gain `ObjectsHeld`, for a database whose writes `odb.Odb.holdWrites` holds back. Migration: add the name to a switch without an `else`; it is returned only after `holdWrites`.
+- `odb.Odb.Filling` has `file`, which holds its `writer` and `dir`, and is `null` for a pack begun while writes are held back. Migration: `filling.file.?.writer` for `filling.writer`.
+
 ### Added
 
+- `odb.Odb.holdWrites`, `heldSize`, `writeHeld` and `dropHeld`: what is written is kept in memory, where the database reads it, until it goes to the disk as one pack or as loose files, or is dropped. A merge is tried so with nothing written. No ref and no index names an object that is in memory alone.
 - `pretty.filter`: the commits `git log` shows by `--author`, `--committer` and `--grep`, with `--all-match`, `--invert-grep`, `-i`, `-E` and `-F`, under the mailmap and in the log's encoding, and `-P` through the caller's matcher.
 - `diff.pickaxe`: the changes of a diff that `-S`, `-G` and `--find-object` find, with `--pickaxe-regex`, `--pickaxe-all`, `-i` and `--text`, and the ones `--diff-filter` keeps by their status.
 - `rev_walk.Walk.min_parents` and `rev_walk.Walk.max_parents`: `--min-parents`, `--max-parents`, `--merges` and `--no-merges`.

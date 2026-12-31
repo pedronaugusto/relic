@@ -174,6 +174,7 @@ fn appendAlternatePath(gpa: Allocator, out: *std.ArrayList(u8), path: []const u8
 
 const storage = @import("state.zig");
 const unsynced = @import("unsynced.zig");
+const Held = @import("held.zig").Held;
 const LockedAllocator = @import("../locked_allocator.zig").LockedAllocator;
 const Source = storage.Source;
 const DeflateState = storage.DeflateState;
@@ -1082,6 +1083,7 @@ pub const Odb = struct {
         }
         odb.backendData().cache.deinit();
         odb.backendData().loose_list.deinit(odb.backendData().gpa);
+        odb.dropHeld();
         odb.shallow.deinit(odb.backendData().gpa);
         odb.forgetReplacements();
         const owned = odb.backendData();
@@ -1139,6 +1141,7 @@ pub const Odb = struct {
             var location = try odb.find(io, oid);
             switch (location) {
                 .empty_tree => return .{ .type = .tree, .bytes = try odb.backendData().gpa.alloc(u8, 0) },
+                .held => |found| return .{ .type = found.type, .bytes = try odb.backendData().gpa.dupe(u8, found.bytes) },
                 .loose => |*file| {
                     defer file.deinit(io);
                     return odb.readLooseFile(io, file.borrow().*);
@@ -1181,6 +1184,11 @@ pub const Odb = struct {
                 .empty_tree => {
                     buffer.clearRetainingCapacity();
                     return .{ .type = .tree, .bytes = buffer.items };
+                },
+                .held => |found| {
+                    buffer.clearRetainingCapacity();
+                    try buffer.appendSlice(odb.backendData().gpa, found.bytes);
+                    return .{ .type = found.type, .bytes = buffer.items };
                 },
                 .loose => |*file| {
                     defer file.deinit(io);
@@ -1227,7 +1235,8 @@ pub const Odb = struct {
         /// Where the bytes come from; the stream's own, read through
         /// `reader()`.
         pub const Backing = union(enum) {
-            /// Held whole: the empty tree, or a delta resolved.
+            /// Held whole: the empty tree, a delta resolved, or an object
+            /// `holdWrites` keeps in memory.
             memory: struct { bytes: []u8, reader: Io.Reader },
             loose: struct { file: fs.OwnedFile, inflating: LooseInflate, input: [loose_input_bytes]u8, window: [inflate_window_bytes]u8 },
             /// A pack's whole entry, inflated from its data as it is read:
@@ -1399,6 +1408,10 @@ pub const Odb = struct {
     fn readOrStreamAt(odb: *Odb, io: Io, location: *Location, limit: u64) ErrorNamespace.Error!ReadOrStream {
         switch (location.*) {
             .empty_tree => return .{ .whole = .{ .type = .tree, .bytes = try odb.backendData().gpa.alloc(u8, 0) } },
+            .held => |found| {
+                if (found.bytes.len > limit) return .{ .stream = try odb.streamAt(io, location) };
+                return .{ .whole = .{ .type = found.type, .bytes = try odb.backendData().gpa.dupe(u8, found.bytes) } };
+            },
             .loose => |*file| {
                 var close = true;
                 defer if (close) file.deinit(io);
@@ -1452,6 +1465,8 @@ pub const Odb = struct {
         };
         switch (location.*) {
             .empty_tree => s.hold(.tree, try gpa.alloc(u8, 0)),
+            // The stream's own copy: what is held may be dropped before it.
+            .held => |found| s.hold(found.type, try gpa.dupe(u8, found.bytes)),
             .loose => |*file| {
                 s.source = .{ .loose = .{ .file = file.move(), .inflating = undefined, .input = undefined, .window = undefined } };
                 const l = &s.source.loose;
@@ -1587,6 +1602,8 @@ pub const Odb = struct {
     const Location = union(enum) {
         /// The empty tree, which no file need hold.
         empty_tree,
+        /// In memory, where `holdWrites` keeps it.
+        held: Held.Object,
         /// In this pack, its entry at this offset.
         in_pack: PackedObject,
         /// Loose, this file, open: the caller's.
@@ -1610,11 +1627,13 @@ pub const Odb = struct {
         return odb.absence(oid);
     }
 
-    /// The packs first, then the loose objects, as git looks: a name is its
+    /// What is in memory first, which costs nothing to ask, then the packs,
+    /// then the loose objects, as git looks: a name is its
     /// content, so where it is found does not change what is read, and in a
     /// packed repository a loose lookup first is a failed `open` for every
     /// object.
     fn findOnce(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!?Location {
+        if (odb.heldObject(oid)) |found| return .{ .held = found };
         for (odb.backendData().sources.items) |source| {
             const located = (try source.findPack(oid, &odb.stats)) orelse continue;
             return .{ .in_pack = .{ .named = source.packs.items[located.at], .offset = located.offset, .oid = oid } };
@@ -1807,7 +1826,8 @@ pub const Odb = struct {
     /// `%(objectsize:disk)` and `%(deltabase)` report.
     pub const Placement = struct {
         /// The bytes it takes where it is kept: the loose file, or its pack
-        /// entry from its header to the next entry.
+        /// entry from its header to the next entry; none for one that is in
+        /// memory alone.
         disk_size: u64,
         /// The object a packed delta is made against, `null` for a whole
         /// object or a loose one.
@@ -1842,6 +1862,7 @@ pub const Odb = struct {
             };
             return .{ .disk_size = stat.size, .delta_base = null };
         }
+        if (odb.heldObject(oid) != null) return .{ .disk_size = 0, .delta_base = null };
         return odb.absence(oid);
     }
 
@@ -1937,16 +1958,39 @@ pub const Odb = struct {
     };
 
     /// The loose object `oid`'s header, and its body as `want` says, or
-    /// `null` when no source holds it loose.
+    /// `null` when no source holds it loose. One in memory (`holdWrites`)
+    /// is as good as loose: no pack holds it.
     ///
     /// With `.header` and `.into` this allocates nothing and touches nothing
     /// of the database but its sources' directory handles, so pack-writing
     /// tasks call it concurrently; `.cache` and `.list` allocate, and are
     /// the calling task's.
     fn readLooseFor(odb: *const Odb, io: Io, oid: Oid, want: LooseWant) ErrorNamespace.Error!?LooseFound {
+        if (odb.heldObject(oid)) |found| return try odb.readHeldFor(found, want);
         var file = (try odb.openLoose(io, oid)) orelse return null;
         defer file.deinit(io);
         return try odb.readLooseFrom(io, file.borrow().*, want);
+    }
+
+    /// `readLooseFor` of an object in memory.
+    fn readHeldFor(odb: *const Odb, found: Held.Object, want: LooseWant) ErrorNamespace.Error!LooseFound {
+        const gpa = odb.backendData().gpa;
+        const header: object.Header = .{ .type = found.type, .size = found.bytes.len };
+        switch (want) {
+            .header => {},
+            .cache => |available| if (available != 0 and found.bytes.len <= available) {
+                return .{ .header = header, .bytes = try gpa.dupe(u8, found.bytes) };
+            },
+            .into => |buffer| {
+                if (buffer.len != found.bytes.len) return error.CorruptLooseObject;
+                @memcpy(buffer, found.bytes);
+            },
+            .list => |list| {
+                list.clearRetainingCapacity();
+                try list.appendSlice(gpa, found.bytes);
+            },
+        }
+        return .{ .header = header };
     }
 
     /// `readLooseFor` of the loose file `file`.
@@ -2009,7 +2053,7 @@ pub const Odb = struct {
     /// writing it wants an answer, not a directory scan. The empty tree is
     /// there, as `read` reads it.
     pub fn exists(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
-        if (odb.isEmptyTree(oid)) return true;
+        if (odb.isEmptyTree(oid) or odb.heldObject(oid) != null) return true;
         var path_buf: [hash.max_hex_len + 2]u8 = undefined;
         const path = odb.loosePath(oid, &path_buf);
         for (odb.backendData().sources.items) |source| {
@@ -2129,6 +2173,12 @@ pub const Odb = struct {
                 if (!f.eql(oid)) return error.AmbiguousPrefix;
             } else found = oid;
         }
+        for (odb.heldIn(fanOf(prefix))) |oid| {
+            if (!oid.startsWithHex(prefix)) continue;
+            if (found) |f| {
+                if (!f.eql(oid)) return error.AmbiguousPrefix;
+            } else found = oid;
+        }
         for (odb.backendData().sources.items) |source| {
             for (source.packs.items) |named| {
                 const p = &named.pack;
@@ -2182,6 +2232,9 @@ pub const Odb = struct {
         for (try odb.looseIn(io, fanOf(prefix))) |oid| {
             if (oid.startsWithHex(prefix)) try set.put(data.gpa, oid, {});
         }
+        for (odb.heldIn(fanOf(prefix))) |oid| {
+            if (oid.startsWithHex(prefix)) try set.put(data.gpa, oid, {});
+        }
         for (data.sources.items) |source| {
             for (source.packs.items) |named| {
                 var it = (try named.pack.index.iteratePrefix(prefix)) orelse continue;
@@ -2198,17 +2251,145 @@ pub const Odb = struct {
     ///
     /// An object already in the database is not written again, which is what
     /// git does and what keeps `addAll` from rewriting a tree every frame:
-    /// the file that holds it has its time set to now, as git's has.
+    /// the file that holds it has its time set to now, as git's has. While
+    /// `holdWrites` holds writes back the object is kept in memory instead.
     pub fn write(odb: *Odb, io: Io, t: object.Type, bytes: []const u8) ErrorNamespace.Error!Oid {
         const named = hash.Hasher.nameObject(odb.backendData().kind, odb.hashOptions(), t.name(), bytes);
         if (named.collision_attack) return error.CollisionAttack;
         const oid = named.oid;
-        if (try odb.freshen(io, oid)) {
-            odb.stats.loose_present += 1;
+        if (try odb.present(io, oid)) return oid;
+        const data = odb.backendData();
+        if (data.held) |*held| {
+            const kept = try data.gpa.dupe(u8, bytes);
+            errdefer data.gpa.free(kept);
+            try held.add(data.gpa, oid, .{ .type = t, .bytes = kept });
             return oid;
         }
         try odb.writeLoose(io, t, bytes, oid, null);
         return oid;
+    }
+
+    /// Whether `oid` need not be written: it is in memory already, or a file
+    /// holds it (`freshen`).
+    fn present(odb: *Odb, io: Io, oid: Oid) ErrorNamespace.Error!bool {
+        if (odb.heldObject(oid) == null and !try odb.freshen(io, oid)) return false;
+        odb.stats.loose_present += 1;
+        return true;
+    }
+
+    /// The object `oid` that `holdWrites` keeps in memory, lent.
+    fn heldObject(odb: *const Odb, oid: Oid) ?Held.Object {
+        const held = if (odb.backendData().held) |*held| held else return null;
+        return held.objects.get(oid);
+    }
+
+    /// The names in memory whose first byte is `fan`, lent.
+    fn heldIn(odb: *const Odb, fan: u8) []const Oid {
+        return if (odb.backendData().held) |*held| held.names[fan].items else &.{};
+    }
+
+    /// Keep what is written from here on in memory: every reader of this
+    /// database finds it, and nothing of it is on the disk until `writeHeld`
+    /// puts it there, or ever, where `dropHeld` lets it go. A merge or a
+    /// rebase may be tried so and its result read, and many small objects
+    /// written so become one pack.
+    ///
+    /// This is each object of `write`, `writeStream` and of a pack begun with
+    /// `beginPack` from here on, up to `Options.max_object_bytes` long. One a
+    /// file holds already is not kept a second time. A pack received
+    /// (`receivePack`) goes to the disk all the same, and so does what `own`
+    /// and `makeDurable` are asked for by name.
+    ///
+    /// No ref and no index names an object that is in memory alone: while
+    /// some are, `syncBatch`, which comes before either is written, is
+    /// `error.ObjectsHeld`. Other programs, the filters and hooks this one
+    /// runs among them, do not see them.
+    ///
+    /// Called again while writes are held, it changes nothing.
+    pub fn holdWrites(odb: *Odb) void {
+        const data = odb.backendData();
+        if (data.held == null) data.held = .{};
+    }
+
+    /// How many objects are in memory alone, and how long their bodies are
+    /// together: for a caller that writes them out by the megabyte.
+    pub const HeldSize = struct { objects: usize = 0, bytes: u64 = 0 };
+
+    /// What `holdWrites` keeps in memory now.
+    pub fn heldSize(odb: *const Odb) HeldSize {
+        const held = if (odb.backendData().held) |*held| held else return .{};
+        return .{ .objects = held.objects.count(), .bytes = held.bytes };
+    }
+
+    /// Forget what is in memory alone, and hold no write back any more. An
+    /// object read from there stays its reader's, and a stream open on one
+    /// reads on.
+    pub fn dropHeld(odb: *Odb) void {
+        const data = odb.backendData();
+        if (data.held) |*held| held.deinit(data.gpa);
+        data.held = null;
+    }
+
+    /// How `writeHeld` puts objects on the disk.
+    pub const HeldAs = enum {
+        /// All in one pack, whose report comes back.
+        pack,
+        /// Each in a file of its own, as `write` leaves one.
+        loose,
+    };
+
+    /// Put what `holdWrites` keeps in memory on the disk, and hold no write
+    /// back any more. An object a file has come to hold since is left out;
+    /// `null` when that is every one, or `as` is `.loose`. After an error
+    /// everything is in memory still, and this may be called again. For the
+    /// objects some commits reach and no others, `makeDurable` those commits,
+    /// then `dropHeld`.
+    pub fn writeHeld(odb: *Odb, io: Io, as: HeldAs) ErrorNamespace.Error!?pack.WriteReport {
+        const data = odb.backendData();
+        const held = if (data.held) |*held| held else return null;
+        var arena_instance: std.heap.ArenaAllocator = .init(data.gpa);
+        defer arena_instance.deinit();
+        const arena = arena_instance.allocator();
+        var entries: std.ArrayList(PackEntry) = .empty;
+        for (&held.names) |*names| for (names.items) |oid| {
+            if (!try odb.freshen(io, oid)) try entries.append(arena, .{ .oid = oid });
+        };
+        var report: ?pack.WriteReport = null;
+        switch (as) {
+            .loose => for (entries.items) |entry| {
+                const found = held.objects.get(entry.oid) orelse aegis.assert.never("each name held has its object");
+                try odb.writeLoose(io, found.type, found.bytes, entry.oid, null);
+            },
+            .pack => if (entries.items.len != 0) {
+                const hints = try heldHints(arena, data.kind, held);
+                for (entries.items) |*entry| entry.hint_hash = hints.get(entry.oid);
+                var dir = try odb.openPackDirectory(io);
+                defer dir.deinit(io);
+                report = try odb.writePack(io, dir.borrow().*, entries.items, odb.packOptions());
+                odb.stats.packed_written += entries.items.len;
+                try odb.refresh(io);
+            },
+        }
+        odb.dropHeld();
+        return report;
+    }
+
+    /// Under which name each object is in a tree that is held too, as a hint
+    /// of what it is a version of (`PackEntry.hint_hash`). A tree that does
+    /// not parse gives those before the fault.
+    fn heldHints(arena: Allocator, kind: Kind, held: *const Held) Allocator.Error!Oid.Map(u32) {
+        var hints: Oid.Map(u32) = .empty;
+        for (&held.names) |*names| for (names.items) |name| {
+            const tree = held.objects.get(name) orelse continue;
+            if (tree.type != .tree) continue;
+            var entries = object.Tree.parse(kind, tree.bytes).iterate();
+            while (entries.next() catch null) |entry| {
+                if (!held.objects.contains(entry.oid)) continue;
+                const slot = try hints.getOrPut(arena, entry.oid);
+                if (!slot.found_existing) slot.value_ptr.* = nameHash(entry.name);
+            }
+        };
+        return hints;
     }
 
     /// Whether `oid` is in this database's own objects, loose or packed,
@@ -2290,7 +2471,7 @@ pub const Odb = struct {
         const from = try odb.stream(io, oid);
         defer from.close(io);
         var to: ObjectStream = undefined;
-        try odb.writeStream(io, from.type, from.size, &to);
+        try odb.openStream(io, from.type, from.size, &to);
         defer to.deinit(io);
         to.time = time;
         to.copy = true;
@@ -2641,8 +2822,34 @@ pub const Odb = struct {
 
     /// `ObjectStream`, which `writeStream` begins.
     /// Begin writing an object of `size` bytes. The result must be `finish`ed
-    /// or `abort`ed, and lives at a stable address until then.
+    /// or `abort`ed, and lives at a stable address until then. While
+    /// `holdWrites` holds writes back its bytes are kept in memory, and one
+    /// longer than `Options.max_object_bytes` is `error.ObjectTooLarge`.
     pub fn writeStream(odb: *Odb, io: Io, t: object.Type, size: u64, out: *ObjectStream) ErrorNamespace.Error!void {
+        const data = odb.backendData();
+        if (data.held == null) return odb.openStream(io, t, size, out);
+        const bytes = try data.gpa.alloc(u8, try odb.wholeLength(size));
+        out.* = .{
+            .odb = odb,
+            .dir = .of(odb.objectsDirectory()),
+            .temp = undefined,
+            .temp_len = 0,
+            .file = null,
+            .file_writer = undefined,
+            .compress = undefined,
+            .compressed_writer = undefined,
+            .input_writer = .{ .vtable = &.{ .drain = ObjectStream.drain }, .buffer = &.{} },
+            .hasher = .initOptions(data.kind, odb.hashOptions()),
+            .window = &.{},
+            .out_buffer = &.{},
+            .remaining = size,
+            .in_memory = .{ .type = t, .bytes = bytes },
+        };
+        out.hasher.updateHeader(t.name(), size);
+    }
+
+    /// `writeStream` of an object that goes to the disk.
+    fn openStream(odb: *Odb, io: Io, t: object.Type, size: u64, out: *ObjectStream) ErrorNamespace.Error!void {
         const source = odb.writableSource();
         var name_buf: [128]u8 = undefined;
         const temp = fs.tempName(io, &name_buf, "tmp_obj_");
@@ -3408,14 +3615,17 @@ pub const Odb = struct {
         if (!computed.eql(stored) or !stored.eql(p.index.pack_checksum)) return error.ChecksumMismatch;
     }
 
-    /// Every object name the database holds, loose and packed, as a set the
-    /// caller owns.
+    /// Every object name the database holds, loose, packed and in memory, as
+    /// a set the caller owns.
     ///
     /// This is what a fsck-shaped tool walks; nothing inside the package uses
     /// it, so a repository with a million objects pays for it only on demand.
     pub fn listObjects(odb: *Odb, io: Io) ErrorNamespace.Error!Oid.Set {
         var set: Oid.Set = .empty;
         errdefer set.deinit(odb.backendData().gpa);
+        for (0..256) |fan| {
+            for (odb.heldIn(@intCast(fan))) |oid| try set.put(odb.backendData().gpa, oid, {});
+        }
         for (odb.backendData().sources.items) |source| {
             var top = source.directory().iterate();
             while (try top.next(io)) |entry| {
@@ -3820,7 +4030,8 @@ pub const Odb = struct {
     /// that names the object and lose the object's name, so this syncs those
     /// directories too, before whatever names the objects is published.
     /// With nothing written under either it does nothing, so a caller may
-    /// always call it.
+    /// always call it. While objects are in memory alone (`holdWrites`) it is
+    /// `error.ObjectsHeld`, so that whatever it is called before names none.
     pub fn syncBatch(odb: *Odb, io: Io) ErrorNamespace.Error!void {
         return unsynced.sync(odb.backendData(), odb.objectsDirectory(), io);
     }
@@ -3935,7 +4146,8 @@ pub const Odb = struct {
     }
 
     /// What each of `entries` takes in this database: its entry in the
-    /// pack that holds it, else its loose file, else nothing.
+    /// pack that holds it, else its loose file, else its length in memory,
+    /// else nothing.
     fn storedSizes(odb: *Odb, io: Io, entries: []const PackEntry) ErrorNamespace.Error![]u64 {
         const gpa = odb.backendData().gpa;
         const sizes = try gpa.alloc(u64, entries.len);
@@ -3949,7 +4161,7 @@ pub const Odb = struct {
             var path_buf: [hash.max_hex_len + 2]u8 = undefined;
             const stat = odb.writableSource().directory().statFile(io, odb.loosePath(entry.oid, &path_buf), .{}) catch |err| switch (err) {
                 error.FileNotFound => {
-                    size.* = 0;
+                    size.* = if (odb.heldObject(entry.oid)) |found| found.bytes.len else 0;
                     continue;
                 },
                 else => |e| return e,
@@ -5208,11 +5420,15 @@ pub const Odb = struct {
     /// `finishPack` or `abortPack` releases it.
     pub const OpenPack = *Filling;
 
-    /// What an `OpenPack` holds: the pack's writer, and the directory it
-    /// lives in, whose one owner it is.
+    /// What an `OpenPack` holds.
     pub const Filling = struct {
-        writer: *pack.Writer,
-        dir: fs.OwnedDir,
+        /// The pack's file; `null` for one begun while `holdWrites` held
+        /// writes back, whose objects go where `write` puts them.
+        file: ?struct {
+            writer: *pack.Writer,
+            /// The directory the pack is in, whose one owner this is.
+            dir: fs.OwnedDir,
+        },
     };
 
     /// Begin a pack in this database's own `objects/pack`, for a caller
@@ -5223,16 +5439,20 @@ pub const Odb = struct {
     /// `finishPack` is what closes it; `abortPack` leaves nothing behind.
     pub fn beginPack(odb: *Odb, io: Io, options: PackOptions) ErrorNamespace.Error!OpenPack {
         const gpa = odb.backendData().gpa;
-        var dir = try odb.openPackDirectory(io);
-        errdefer dir.deinit(io);
         const filling = try gpa.create(Filling);
         errdefer gpa.destroy(filling);
+        if (odb.backendData().held != null) {
+            filling.* = .{ .file = null };
+            return filling;
+        }
+        var dir = try odb.openPackDirectory(io);
+        errdefer dir.deinit(io);
         const writer = try pack.Writer.open(gpa, io, dir.borrow().*, .{ .kind = odb.backendData().kind }, .{
             .fsync = odb.backendData().options.fsync,
             .compression = options.compression,
             .shared = odb.backendData().options.shared,
         });
-        filling.* = .{ .writer = writer, .dir = dir.move() };
+        filling.* = .{ .file = .{ .writer = writer, .dir = dir.move() } };
         return filling;
     }
 
@@ -5242,14 +5462,15 @@ pub const Odb = struct {
     /// holds, is not written again -- which is the same rule `write`
     /// follows, and what keeps a tree staged twice from being two entries.
     pub fn writeInto(odb: *Odb, io: Io, filling: OpenPack, t: object.Type, bytes: []const u8) ErrorNamespace.Error!Oid {
+        const writer = if (filling.file) |file| file.writer else return odb.write(io, t, bytes);
         const named = hash.Hasher.nameObject(odb.backendData().kind, odb.hashOptions(), t.name(), bytes);
         if (named.collision_attack) return error.CollisionAttack;
         const oid = named.oid;
-        if (filling.writer.holds(oid) or try odb.freshen(io, oid)) {
+        if (writer.holds(oid) or try odb.freshen(io, oid)) {
             odb.stats.loose_present += 1;
             return oid;
         }
-        _ = try filling.writer.add(oid, t, bytes);
+        _ = try writer.add(oid, t, bytes);
         odb.stats.packed_written += 1;
         return oid;
     }
@@ -5263,15 +5484,16 @@ pub const Odb = struct {
     /// saying why, and one that ends early `error.ShortRead`: either leaves
     /// the pack to be aborted.
     pub fn writeIntoFrom(odb: *Odb, io: Io, filling: OpenPack, in: *Io.Reader, from: pack.Writer.From) ErrorNamespace.Error!Oid {
+        const writer = if (filling.file) |file| file.writer else return odb.writeRead(io, in, from);
         var options = from;
         options.hash = odb.hashOptions();
-        const added = try filling.writer.addFrom(io, in, options);
+        const added = try writer.addFrom(io, in, options);
         if (!added.new) {
             odb.stats.loose_present += 1;
             return added.oid;
         }
         if (try odb.freshen(io, added.oid)) {
-            try filling.writer.dropLast(io);
+            try writer.dropLast(io);
             odb.stats.loose_present += 1;
             return added.oid;
         }
@@ -5279,31 +5501,52 @@ pub const Odb = struct {
         return added.oid;
     }
 
+    /// `write` of an object read from `in`, held whole.
+    fn writeRead(odb: *Odb, io: Io, in: *Io.Reader, from: pack.Writer.From) ErrorNamespace.Error!Oid {
+        const gpa = odb.backendData().gpa;
+        const bytes = try gpa.alloc(u8, try odb.wholeLength(from.size));
+        defer gpa.free(bytes);
+        in.readSliceAll(bytes) catch |err| return switch (err) {
+            error.ReadFailed => error.ReadFailed,
+            error.EndOfStream => error.ShortRead,
+        };
+        if (from.expect) |expected| {
+            const named = hash.Hasher.nameObject(odb.backendData().kind, odb.hashOptions(), from.type.name(), bytes);
+            if (!named.oid.eql(expected)) return error.ObjectNameMismatch;
+        }
+        return odb.write(io, from.type, bytes);
+    }
+
     /// Close a pack begun with `beginPack` and make this database able to
     /// read it.
     ///
     /// A pack with nothing in it is not written at all: `null` comes back
-    /// and the directory is as it was.
+    /// and the directory is as it was. So it is with one whose objects are
+    /// in memory (`holdWrites`).
     pub fn finishPack(odb: *Odb, io: Io, filling: OpenPack) ErrorNamespace.Error!?pack.WriteReport {
         defer odb.releasePack(io, filling);
-        if (filling.writer.count() == 0) {
-            filling.writer.abort(io);
+        const writer = if (filling.file) |file| file.writer else return null;
+        if (writer.count() == 0) {
+            writer.abort(io);
             return null;
         }
-        const report = try filling.writer.finish(io);
+        const report = try writer.finish(io);
         try odb.refresh(io);
         return report;
     }
 
-    /// Give up on a pack begun with `beginPack`, leaving nothing behind.
+    /// Give up on a pack begun with `beginPack`, leaving nothing behind but
+    /// what went to memory (`holdWrites`).
     pub fn abortPack(odb: *Odb, io: Io, filling: OpenPack) void {
-        filling.writer.abort(io);
+        if (filling.file) |file| file.writer.abort(io);
         odb.releasePack(io, filling);
     }
 
     fn releasePack(odb: *Odb, io: Io, filling: OpenPack) void {
-        filling.writer.deinit(io);
-        filling.dir.deinit(io);
+        if (filling.file) |*file| {
+            file.writer.deinit(io);
+            file.dir.deinit(io);
+        }
         odb.backendData().gpa.destroy(filling);
     }
 
@@ -5355,6 +5598,9 @@ pub const ObjectStream = struct {
     /// Whether the object is written loose here whatever else holds it, as
     /// `Odb.own` and `Odb.loosen` copy one out of a pack or an alternate.
     copy: bool = false,
+    /// Its bytes, while they are kept in memory (`Odb.holdWrites`) rather
+    /// than written to `file`; `bytes` is `null` once the database has them.
+    in_memory: ?struct { type: object.Type, bytes: ?[]u8 } = null,
     finished: bool = false,
     /// Why `writer` last failed: `error.CorruptLooseObject` for more
     /// bytes than the stated size, else the write's own error.
@@ -5395,7 +5641,13 @@ pub const ObjectStream = struct {
         aegis.assert.invariant(!s.finished, "a finished or aborted stream takes no more bytes");
         if (bytes.len > s.remaining) return error.CorruptLooseObject;
         s.hasher.update(bytes);
+        const left = s.remaining;
         s.remaining -= bytes.len;
+        if (s.in_memory) |body| {
+            const all = body.bytes orelse aegis.assert.never("the bytes are the stream's until it is finished");
+            @memcpy(all[all.len - @as(usize, @intCast(left)) ..][0..bytes.len], bytes);
+            return;
+        }
         // A writer says only that it failed; the file's writer keeps why.
         s.compressed_writer.interface.writeAll(bytes) catch return s.file_writer.err orelse error.WriteFailed;
     }
@@ -5405,6 +5657,7 @@ pub const ObjectStream = struct {
     pub fn finish(s: *ObjectStream, io: Io) ErrorNamespace.Error!Oid {
         aegis.assert.invariant(!s.finished, "a stream is finished once, and never after it is aborted");
         if (s.remaining != 0) return error.CorruptLooseObject;
+        if (s.in_memory != null) return s.finishInMemory(io);
         s.compressed_writer.finish() catch return s.file_writer.err orelse error.WriteFailed;
         s.file_writer.interface.flush() catch return s.file_writer.err orelse error.WriteFailed;
 
@@ -5454,19 +5707,49 @@ pub const ObjectStream = struct {
         return oid;
     }
 
+    /// `finish` of an object kept in memory. Where its database holds no
+    /// writes back any more it is written like any other.
+    fn finishInMemory(s: *ObjectStream, io: Io) ErrorNamespace.Error!Oid {
+        const body = &s.in_memory.?;
+        const bytes = body.bytes orelse aegis.assert.never("the bytes are the stream's until it is finished");
+        const oid = s.hasher.final();
+        if (s.hasher.collisionAttack()) return error.CollisionAttack;
+        if (s.expected) |want| if (!want.eql(oid)) return error.ObjectNameMismatch;
+        const data = s.odb.backendData();
+        if (!try s.odb.present(io, oid)) {
+            if (data.held) |*held| {
+                try held.add(data.gpa, oid, .{ .type = body.type, .bytes = bytes });
+                body.bytes = null;
+            } else try s.odb.writeLoose(io, body.type, bytes, oid, null);
+        }
+        s.finished = true;
+        return oid;
+    }
+
     /// Give up, leaving the database as it was.
     pub fn abort(s: *ObjectStream, io: Io) void {
         if (!s.finished) {
             s.discard(io);
             s.finished = true;
         }
+        s.release();
+    }
+
+    fn release(s: *ObjectStream) void {
+        const gpa = s.odb.backendData().gpa;
+        if (s.in_memory) |*body| {
+            if (body.bytes) |bytes| gpa.free(bytes);
+            body.bytes = null;
+            return;
+        }
         s.compress.deinit();
-        s.odb.backendData().gpa.free(s.window);
-        s.odb.backendData().gpa.free(s.out_buffer);
+        gpa.free(s.window);
+        gpa.free(s.out_buffer);
     }
 
     /// Close the temporary file and remove it.
     fn discard(s: *ObjectStream, io: Io) void {
+        if (s.in_memory != null) return;
         if (s.file) |*file| file.deinit(io);
         s.file = null;
         // Abandoning cannot fail; a temporary object left behind is what `git gc` prunes.
@@ -5477,11 +5760,7 @@ pub const ObjectStream = struct {
     pub fn deinit(s: *ObjectStream, io: Io) void {
         if (!s.finished) {
             s.abort(io);
-        } else {
-            s.compress.deinit();
-            s.odb.backendData().gpa.free(s.window);
-            s.odb.backendData().gpa.free(s.out_buffer);
-        }
+        } else s.release();
         s.* = undefined;
     }
 };
