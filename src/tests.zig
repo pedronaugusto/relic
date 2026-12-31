@@ -205,6 +205,7 @@ test {
         _ = @import("transport/partial_test.zig");
         _ = @import("testing/history.zig");
         _ = @import("testing/autostash.zig");
+        _ = @import("testing/switching.zig");
         _ = @import("testing/pull.zig");
         _ = @import("testing/replay.zig");
         _ = @import("testing/history_command.zig");

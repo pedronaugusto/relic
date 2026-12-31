@@ -180,6 +180,15 @@ every option means for it what it means for a commit. Its own lines name no
 commit rather than a made-up one. worktree.blame reads the file, the index and
 MERGE_HEAD and calls the same function; blame itself reads no working tree.
 
+A switch is one function, commit.switching.to, over parts others use too. The
+move of HEAD with its log line, its hooks and the end of what was under way is
+repo/switched.zig's, which bisect calls after its own move of the tree. Merging
+is no second way through the tree: the changes go into an autostash, the plain
+switch is made again, and the stash is applied with the switch's labels while
+HEAD still names the old commit. So a killed switch leaves the work under a ref,
+and one that fails after the files moved finishes the move of HEAD and lists the
+stash.
+
 What starts a hunk is said once, in Options.grouping, and every reader of a line
 diff takes it from there: the patch, its counts, the lines as values. The counts
 leave out function_context alone, as git's do. diff.check takes none of these

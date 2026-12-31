@@ -179,6 +179,11 @@ pub const ApplyOptions = struct {
     /// `ORIG_HEAD` and `HEAD`'s log record it, `HEAD` staying where it is,
     /// and the cherry-pick, revert or merge under way ends.
     index: ?bool = null,
+    /// `--label-ours`, `--label-base` and `--label-theirs`: what the markers
+    /// of a conflict call its sides. `null` has git's own words.
+    labels: ?merge.Labels = null,
+    /// `null` reads `merge.conflictStyle`.
+    conflict_style: ?merge.ConflictStyle = null,
     refusal: ?*Refusal = null,
     /// As for `push`, its hook told of `AUTO_MERGE` where the stash changed a
     /// file, of `refs/stash` when it goes, and of what a reset by `index`
@@ -1206,7 +1211,7 @@ fn bringBack(io: Io, repo: *Repository, stash: Stash, options: ApplyOptions, bro
     const use_index = options.index orelse (try repo.configuration().getBool("stash.index", false));
     const restored_index = if (use_index) try stagedTree(gpa, io, db, stash, current_tree) else null;
 
-    var result = try mergeStash(&ctx, stash, current_tree, options.refusal);
+    var result = try mergeStash(&ctx, stash, current_tree, options);
     defer result.deinit();
 
     var current_map = try worktree.flatten(arena, io, db, current_tree);
@@ -1298,13 +1303,13 @@ fn followPatterns(ctx: *Ctx, out: Allocator, except: ?*const losses.Updates) Err
 /// `do_apply_stash` merges it: with the merge's own settings, the attributes
 /// of the working tree and `merge.conflictStyle`. A path the merge refuses
 /// goes into `refusal`.
-fn mergeStash(ctx: *Ctx, stash: Stash, current_tree: Oid, refusal: ?*Refusal) Error!merge.Result {
+fn mergeStash(ctx: *Ctx, stash: Stash, current_tree: Oid, options: ApplyOptions) Error!merge.Result {
     var blocked: merge.Blocked = .{};
     var merged = three_way.inCore(ctx.gpa, ctx.io, ctx.repo, .{ .base = stash.base_tree, .ours = current_tree, .theirs = stash.tree }, .{
         .blob = .{
             .algorithm = .histogram,
-            .conflict_style = try merge.configuredStyle(ctx.repo.configuration()),
-            .labels = .{
+            .conflict_style = options.conflict_style orelse try merge.configuredStyle(ctx.repo.configuration()),
+            .labels = options.labels orelse .{
                 .ours = if (stash.base_tree.eql(current_tree)) "Version stash was based on" else "Updated upstream",
                 .base = "Stash base",
                 .theirs = "Stashed changes",
@@ -1313,7 +1318,7 @@ fn mergeStash(ctx: *Ctx, stash: Stash, current_tree: Oid, refusal: ?*Refusal) Er
         .grants = ctx.grants,
         .blocked = &blocked,
     }) catch |err| {
-        if (refusal) |r| if (blocked.len != 0) r.set(blocked.path());
+        if (options.refusal) |r| if (blocked.len != 0) r.set(blocked.path());
         return err;
     };
     defer merged.deinit();
@@ -1694,11 +1699,16 @@ pub const AutostashOptions = struct {
     /// The filters, as for `push`, and the `reference-transaction` hook, told
     /// of the root ref the name is kept at.
     grants: Grants,
+    /// What the stash is called.
+    message: []const u8 = autostash_message,
 };
+
+/// What git calls the stash of a merge or a rebase.
+const autostash_message = "autostash";
 
 /// Put the index's and the working tree's changes aside before an
 /// operation that needs them clean, as git's `create_autostash` does: the
-/// stash `create` makes, with the message `autostash`, its name kept at
+/// stash `create` makes, with `AutostashOptions.message`, its name kept at
 /// `place`, then the index and the working tree reset to `HEAD`. Untracked
 /// files stay where they are. `null`, with nothing done, when nothing
 /// differs from `HEAD`. A path marked `skip-worktree` or assume-unchanged is
@@ -1755,7 +1765,7 @@ fn createAutostashSteps(io: Io, repo: *Repository, place: Autostash, given: Auto
 }
 
 fn autostashPush(options: AutostashOptions) PushOptions {
-    return .{ .who = options.who, .message = "autostash", .grants = .{ .programs = options.grants.programs, .hooks = null, .filters = options.grants.filters } };
+    return .{ .who = options.who, .message = options.message, .grants = .{ .programs = options.grants.programs, .hooks = null, .filters = options.grants.filters } };
 }
 
 /// The index and the working tree back to `HEAD`, once an autostash holds
@@ -1784,7 +1794,7 @@ fn giveUpAutostash(io: Io, repo: *Repository, place: Autostash, made: Oid, optio
         .ref => |root| root.name(),
     });
     if (now == null or !now.?.eql(made)) {
-        store(io, repo, made, .{ .who = options.who, .message = "autostash", .hooks = null }) catch |err|
+        store(io, repo, made, .{ .who = options.who, .message = options.message, .hooks = null }) catch |err|
             return std.log.scoped(.relic).warn("the changes put aside are not on the stash list, and stay at {f}: {t}", .{ at, err });
     }
     forgetAutostash(io, repo, place, .{ .made = made, .hooks = null }) catch |err|
@@ -1839,6 +1849,13 @@ pub const RestoreOptions = struct {
     /// `save_autostash` does when an operation is given up and its work
     /// left as it stands.
     apply: bool = true,
+    /// Whether what was staged is staged again, as `ApplyOptions.index`.
+    index: ?bool = null,
+    /// As `ApplyOptions.labels` and `ApplyOptions.conflict_style`.
+    labels: ?merge.Labels = null,
+    conflict_style: ?merge.ConflictStyle = null,
+    /// What the line in the list says, when it goes there.
+    message: []const u8 = autostash_message,
     /// The filters it is applied through, as for `push`, and the
     /// `reference-transaction` hook, told of `AUTO_MERGE`, `refs/stash` and
     /// the root ref the name was kept at.
@@ -1847,8 +1864,8 @@ pub const RestoreOptions = struct {
 
 /// Bring back the autostash kept at `place`, and forget the place: git's
 /// `apply_autostash`. It is applied as `apply` applies a stash, `--index`
-/// as `stash.index` says; where that conflicts or is refused, or `apply`
-/// is off, it goes on the list with the message `autostash`, and so it does
+/// as `RestoreOptions.index` says; where that conflicts or is refused, or
+/// `apply` is off, it goes on the list with its message, and so it does
 /// where only its index has a content: `Restored.applied_and_stored`. `null`
 /// when there is none.
 pub fn restoreAutostash(io: Io, repo: *Repository, place: Autostash, options: RestoreOptions) Self.Error!?Restored {
@@ -1882,7 +1899,7 @@ pub fn restoreStash(io: Io, repo: *Repository, commit: Oid, options: RestoreOpti
 
 fn restoreStashSteps(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Self.Error!Restored {
     const restored: Restored = if (options.apply) try applyAutostash(io, repo, commit, options) else .stored;
-    if (restored != .applied) try store(io, repo, commit, .{ .who = options.who, .message = "autostash", .hooks = options.grants.hooks });
+    if (restored != .applied) try store(io, repo, commit, .{ .who = options.who, .message = options.message, .hooks = options.grants.hooks });
     return restored;
 }
 
@@ -1891,7 +1908,13 @@ fn restoreStashSteps(io: Io, repo: *Repository, commit: Oid, options: RestoreOpt
 /// and the stash is kept.
 fn applyAutostash(io: Io, repo: *Repository, commit: Oid, options: RestoreOptions) Error!Restored {
     const stash = try inspect(io, repo, commit);
-    var applied = bringBack(io, repo, stash, .{ .who = options.who, .grants = options.grants }, .operation) catch |err| switch (err) {
+    var applied = bringBack(io, repo, stash, .{
+        .who = options.who,
+        .index = options.index,
+        .labels = options.labels,
+        .conflict_style = options.conflict_style,
+        .grants = options.grants,
+    }, .operation) catch |err| switch (err) {
         error.UnmergedIndex,
         error.IndexConflict,
         error.LocalChangesWouldBeOverwritten,

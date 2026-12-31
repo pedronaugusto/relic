@@ -281,6 +281,9 @@ pub const Root = enum {
     /// The stash a merge made of the work in its way, brought back at its
     /// end.
     merge_autostash,
+    /// The stash a switch made of the work in its way, brought back before
+    /// `HEAD` moves.
+    checkout_autostash_head,
 
     /// The ref's name as git spells it.
     pub fn name(root: Root) []const u8 {
@@ -295,6 +298,7 @@ pub const Root = enum {
             .notes_merge_partial => "NOTES_MERGE_PARTIAL",
             .notes_merge_ref => "NOTES_MERGE_REF",
             .merge_autostash => "MERGE_AUTOSTASH",
+            .checkout_autostash_head => "CHECKOUT_AUTOSTASH_HEAD",
         };
     }
 };

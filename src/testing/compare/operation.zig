@@ -23,7 +23,8 @@ const three_way = @import("../../merge/three_way.zig");
 const reset = @import("../../worktree/reset.zig");
 const merging = @import("../../commit/merging.zig");
 const sequencer = @import("../../commit/sequencer.zig");
-const under_way = @import("../../repo/under_way.zig");
+const switched = @import("../../repo/switched.zig");
+const switching = @import("../../commit/switching.zig");
 const commit_mod = @import("../../commit/commit.zig");
 const stash = @import("../../commit/stash.zig");
 const rebase = @import("../../rebase/rebase.zig");
@@ -488,26 +489,21 @@ fn named(gpa: Allocator, io: Io, repo: *Repository, name: []const u8) !Oid {
 /// to the other branch's, what is staged and changed beside them kept, and
 /// `HEAD` moved; what a command in progress left goes.
 fn change(gpa: Allocator, io: Io, repo: *Repository, force: bool, grants: Grants) !void {
+    const topic = try named(gpa, io, repo, "refs/heads/topic");
+    if (!force) {
+        var outcome = try switching.to(gpa, io, repo, .{ .commit = topic, .branch = "refs/heads/topic", .name = "topic" }, .{ .who = who, .grants = grants });
+        return outcome.deinit();
+    }
     var head = try head_mod.read(gpa, io, repo);
     defer head.deinit(gpa);
-    const tree = try repo.commitTree(io, try named(gpa, io, repo, "refs/heads/topic"));
+    const tree = try repo.commitTree(io, topic);
     {
         var locked = try repo.lockIndex(io);
         defer locked.deinit(io);
-        if (force) {
-            try reset.toTree(gpa, io, repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .grants = grants });
-        } else {
-            var moved = try three_way.fastForward(gpa, io, repo, .{ .index = &locked.index, .old = try repo.headTree(io), .new = tree }, .{ .grants = grants });
-            moved.deinit();
-        }
+        try reset.toTree(gpa, io, repo, .{ .index = &locked.index, .tree = tree, .mode = .hard, .grants = grants });
         try locked.commit(io);
     }
-    var hex: [hash.max_hex_len]u8 = undefined;
-    const from = head.shortName() orelse (head.oid orelse return error.UnbornBranch).hex(&hex);
-    var message: [128]u8 = undefined;
-    try head_mod.attach(io, repo, "refs/heads/topic", head.oid, .{ .who = who, .message = try std.mem.print(&message, "checkout: moving from {s} to topic", .{from}), .hooks = null });
-    // What a rebase or a pick before it left.
-    try under_way.endAll(io, repo, .{ .who = who, .hooks = null });
+    _ = try switched.move(gpa, io, repo, &head, .{ .commit = topic, .branch = "refs/heads/topic", .name = "topic" }, .{ .who = who, .hooks = null });
 }
 
 /// `git reset --<mode> <name>`.

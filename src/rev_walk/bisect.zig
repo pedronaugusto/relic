@@ -53,6 +53,7 @@ const gitdate = @import("../text.zig").date;
 const rev_walk = @import("../walk/walk.zig");
 const message = @import("../object/message.zig");
 const head_mod = @import("../repo/head.zig");
+const switched = @import("../repo/switched.zig");
 const under_way = @import("../repo/under_way.zig");
 const three_way = @import("../merge/three_way.zig");
 const Grants = @import("../repo/grants.zig").Grants;
@@ -1018,12 +1019,6 @@ fn checkout(c: *Ctx, rev: Oid, no_checkout: bool) Error!void {
 fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!void {
     var h = try head_mod.readToLeave(c.gpa, c.io, c.repo);
     defer h.deinit(c.gpa);
-    const old_desc: []const u8 = if (h.branch) |b|
-        (if (std.mem.startsWith(u8, b, "refs/heads/")) b["refs/heads/".len..] else b)
-    else if (h.oid) |o|
-        try c.hex(o)
-    else
-        "(invalid)";
     var locked_index = try c.repo.lockIndex(c.io);
     defer locked_index.deinit(c.io);
     const index = &locked_index.index;
@@ -1035,23 +1030,7 @@ fn switchTo(c: *Ctx, target: Oid, branch: ?[]const u8, given: []const u8) Error!
     });
     outcome.deinit();
     try locked_index.commit(c.io);
-    const msg = try c.a.print("checkout: moving from {s} to {s}", .{ old_desc, given });
-    const line: head_mod.Log = .{ .who = c.options.who, .message = msg, .hooks = c.options.grants.hooks };
-    if (branch) |b| {
-        try head_mod.attach(c.io, c.repo, b, h.oid, line);
-    } else if (h.branch != null or h.oid == null or !h.oid.?.eql(target)) {
-        // A detached `HEAD` that stays where it is changes no ref, and git
-        // logs no move.
-        try head_mod.detach(c.io, c.repo, h.oid, target, line);
-    } else if (c.options.grants.hooks) |runner| {
-        // Its hook is told of it all the same.
-        var tx = c.repo.beginRefs(runner);
-        defer tx.deinit(c.io);
-        try tx.change("HEAD", .{ .direct = target }, .any, .{ .no_deref = true });
-        try tx.commit(c.io, null);
-    }
-    try under_way.endAll(c.io, c.repo, .{ .who = c.options.who, .hooks = c.options.grants.hooks });
-    if (c.options.grants.hooks) |runner| _ = try runner.postCheckout(c.io, h.oid orelse Oid.zero(c.repo.objectFormat()), target, .branch);
+    _ = try switched.move(c.gpa, c.io, c.repo, &h, .{ .commit = target, .branch = branch, .name = given }, .{ .who = c.options.who, .hooks = c.options.grants.hooks });
 }
 
 /// `git checkout <name> --` for a name `BISECT_START` holds: a branch is

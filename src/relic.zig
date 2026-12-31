@@ -110,10 +110,11 @@
 //! | `commit.history` | `fixup`, `reword`, `split` — `git history`: one commit rewritten where it stands, its descendants replayed onto it and their branches moved. |
 //! | `commit.sequencer` | Replaying commits: `git cherry-pick` and `git revert`, one commit or a sequence of them. |
 //! | `commit.merging` | Merging commits into the current branch: `git merge`. |
-//! | `commit.stash` | `push`, `create`, `store`, `apply`, `pop`, `list`, `show`, `drop`, `clear`; the autostash a merge or a rebase makes and brings back. |
+//! | `commit.stash` | `push`, `create`, `store`, `apply`, `pop`, `list`, `show`, `drop`, `clear`; the autostash a merge, a rebase or a switch makes and brings back. |
 //! | `commit.in_progress` | `read`: which operations a worktree is in the middle of, as `git status` says. |
 //! | `commit.message` | Commit messages as git's commands shape them. |
 //! | `commit.trailer` | `process`, `processFile`, `format`, `iterate`, `amend`, `Settings.load` — `git interpret-trailers` byte for byte: the trailer block found as git finds it, `--trailer` added by `--where`, `--if-exists` and `--if-missing`, `--trim-empty`, `--only-trailers`, `--only-input`, `--unfold`, `--parse`, `--no-divider`, `--in-place`; `trailer.separators`, `.where`, `.ifExists`, `.ifMissing` and every `trailer.<name>.key`, `.command` and `.cmd`. `%(trailers)` and `git commit --trailer` go through it. |
+//! | `commit.switching` | `to` — `git switch`: a commit or a branch switched to, local changes kept, or with `merge` merged into what it brings. |
 //! | `commit.head` | HEAD as git's commands move it, and the files a command in progress leaves beside it. |
 //! | `commit.reset` | Putting the index and the working tree back to a commit's tree: `git reset --merge` and `git reset --hard`, which is how every history-editing command is aborted. |
 //! | `commit.signing` | Sign and verify commits and tags: OpenPGP, SSH, X.509. |
