@@ -172,6 +172,7 @@ test {
         _ = @import("diff/diff_test.zig");
         _ = @import("diff/blame_test.zig");
         _ = @import("diff/pickaxe_test.zig");
+        _ = @import("diff/line_range.zig");
         _ = @import("diff/blame/ignore.zig");
         _ = @import("submodule/submodule.zig");
         _ = @import("submodule/submodule_test.zig");
@@ -189,6 +190,7 @@ test {
         _ = @import("commit/reset_test.zig");
         _ = @import("commit/merging_test.zig");
         _ = @import("commit/sequencer_test.zig");
+        _ = @import("worktree/blame_test.zig");
         _ = @import("worktree/snapshot_test.zig");
         _ = @import("worktree/sparse_checkout_test.zig");
         _ = @import("worktree/renames_test.zig");

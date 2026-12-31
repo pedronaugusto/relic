@@ -116,6 +116,7 @@ test {
         _ = @import("stage/move.zig");
         // each parser's documented guarantees, as properties
         _ = @import("diff/blame/ignore.zig");
+        _ = @import("diff/line_range.zig");
         _ = @import("commit/commit.zig");
         _ = @import("merge/merge.zig");
         _ = @import("patch/patch.zig");

@@ -505,7 +505,7 @@ test "blame, patch ids, last-modified and tag --contains end at a shallow clone'
     var ours = try blame.file(gpa, io, db, .{ .commit = try Oid.parse(repo.objectFormat(), tip_text), .path = "file" }, .{});
     defer ours.deinit();
     try expect.equal(@as(usize, 1), ours.hunks.len);
-    try testing.expectEqualStrings(blamed[0..boundary_text.len], ours.hunks[0].commit.hex(&hex));
+    try testing.expectEqualStrings(blamed[0..boundary_text.len], ours.hunks[0].commit.?.hex(&hex));
 
     const patch = try git(gpa, io, dir, &.{ "show", "--format=commit %H", boundary_text });
     defer gpa.free(patch);

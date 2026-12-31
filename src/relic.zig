@@ -51,6 +51,7 @@
 //! | `worktree.engine` | `addAll`, `writeTree`, `checkout`, `resetIndex`, `status`, `list`, `applySparse`: over a directory, an index and an object database, under the `Rules` a repository gives. |
 //! | `worktree.sparse_checkout` | `git sparse-checkout` as an operation: `set`, `add`, `reapply`, `disable`, `init` and `list`. |
 //! | `worktree.linked` | `list`, `add`, `remove`, `prune`, `lock`, `unlock`, `move`, `repair`, each worktree's refs in the repository's ref format. |
+//! | `worktree.blame` | `file` — `diff.blame` of the working file as it stands, a merge in progress included. |
 //! | `worktree.partial` | `read`, `stage`, `unstage`, `discard`: hunks and lines of one file's change taken as `git add -p`, `git reset -p` and `git checkout -p` take them, refused where the index or the file is not what was read. |
 //! | `worktree.snapshot` | `Store`, `capture`, `adoptTree`, `restore`, `diff`: working trees whose complete Git object closure belongs to a private store. |
 //! | `worktree.renames` | `find`, `configured`: the renames `git status` finds among the staged changes, through diff's rename detection, and what `status.renames` asks for. |
@@ -67,11 +68,12 @@
 //! | `worktree.dir_scan` | `Scan` — a directory's entries with their stats, from `getattrlistbulk(2)` where the volume has it and a read and a stat per name where it does not. |
 //! | `worktree.safe_path` | What a path from a tree is allowed to be. |
 //! | `diff` | `tree`, `numstat`, `blobNumStat`, `unified`, `unifiedBody`, `isBinary`, `Colors`, `WhitespaceRule` — a file's patch as `git diff` and `git format-patch` write it (git's headers, unique abbreviations, `--binary`, `--full-index`, `--relative`), in colour as `git diff --color` writes it where `Options.colors` is given: `color.diff.<slot>`, whitespace errors by `core.whitespace`, the `whitespace` attribute and `diff.wsErrorHighlight`. |
-//! | `diff.blame` | `file` — which commit each line of a file comes from, as `git blame` says, following renames. |
+//! | `diff.blame` | `file` — which commit each line of a file comes from, as `git blame` says, following renames: of a commit's version or of a text no commit has, the whole file or some of its lines, back to the first commit or to the ones given. |
 //! | `diff.combined` | `paths`, `write` — the combined diff of a merge against all its parents at once, as `git diff-tree -c` and `--cc` and `git show` write it. |
 //! | `diff.driver` | `Drivers` — the diff driver each side of a diff takes by its `diff` attribute and mode, and what the driver says: binary or not, its `textconv`, the lines that start its functions. |
 //! | `diff.external` | `External` — an external diff program (`diff.external`, a driver's `command`) run for a file pair in place of its patch, as `git diff` runs it. |
 //! | `diff.hunks` | `FileDiff`, `Hunk`, `Line`, `Chosen`: a file's diff as values, and the text a choice of its lines makes, for a view that stages or takes back hunks and single lines. |
+//! | `diff.line_range` | `parse`, `LineRange` — the lines `-L` names, by number, by expression or by function, as `git blame` and `git log` read them. |
 //! | `diff.patch_id` | Patch ids: a name for what a commit changes. |
 //! | `diff.pickaxe` | `Pickaxe`, `StatusFilter` — the changes of a diff that `-S`, `-G` and `--find-object` find, with `--pickaxe-regex`, `--pickaxe-all`, `-i` and `--text`, and the ones `--diff-filter` keeps. |
 //! | `diff.rename` | Pairing deleted paths with added ones: git's `diffcore-rename`, for `git diff -M` and `-C` and for the merge. |

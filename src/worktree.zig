@@ -2,6 +2,7 @@
 
 pub const sparse_checkout = @import("worktree/sparse_checkout.zig");
 pub const linked = @import("checkout.zig").worktrees;
+pub const blame = @import("worktree/blame.zig");
 pub const partial = @import("worktree/partial.zig");
 pub const snapshot = @import("worktree/snapshot.zig");
 pub const renames = @import("worktree/renames.zig");

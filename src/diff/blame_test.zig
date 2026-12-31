@@ -18,71 +18,59 @@ const driver = @import("driver.zig");
 const attributes = @import("../patterns.zig").attributes;
 const suite = @import("../testing/helpers.zig");
 const like_ends = @import("../testing/like_ends.zig");
+const blame_lines = @import("../testing/blame_lines.zig");
 
 const Oid = hash.Oid;
 
 /// Compare relic's blame of `path` at `commit` with git's, line by line.
 fn expectSameAsGit(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *repo_mod.Repository, commit: Oid, path: []const u8, options: blame.Options) !void {
-    var hex: [hash.max_hex_len]u8 = undefined;
-    const commit_hex = commit.hex(&hex);
+    return expectSame(gpa, io, git, repo, .{ .commit = commit, .path = path }, options);
+}
+
+/// The same, of a buffer too, which git reads from a file.
+fn expectSame(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *repo_mod.Repository, inputs: blame.Inputs, options: blame.Options) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var args: std.ArrayList([]const u8) = .empty;
-    defer args.deinit(gpa);
-    try args.appendSlice(gpa, &.{ "-c", "blame.markIgnoredLines=true", "-c", "blame.markUnblamableLines=true", "blame", "--line-porcelain" });
-    if (!options.follow_renames) try args.append(gpa, "--no-follow");
-    var ignore_hex: std.ArrayList([hash.max_hex_len]u8) = .empty;
-    defer ignore_hex.deinit(gpa);
-    try ignore_hex.resize(gpa, options.ignore.len);
-    for (options.ignore, ignore_hex.items) |oid, *buf| try args.appendSlice(gpa, &.{ "--ignore-rev", oid.hex(buf) });
-    try args.appendSlice(gpa, &.{ commit_hex, "--", path });
+    try args.appendSlice(arena, blame_lines.marked);
+    try args.appendSlice(arena, &.{ "blame", "--root", "--line-porcelain" });
+    if (!options.follow_renames) try args.append(arena, "--no-follow");
+    if (options.ignore_all_whitespace) try args.append(arena, "-w");
+    if (options.first_parent) try args.append(arena, "--first-parent");
+    for (options.ignore) |oid| try args.appendSlice(arena, &.{ "--ignore-rev", try hexOf(arena, oid) });
+    for (options.lines) |range| {
+        const spec = if (range.last) |last| try arena.print("{d},{d}", .{ range.first, last }) else try arena.print("{d}", .{range.first});
+        try args.appendSlice(arena, &.{ "-L", spec });
+    }
+    if (inputs.buffer) |buffer| {
+        try git.writeFile(io, "unsaved", buffer.bytes);
+        try args.appendSlice(arena, &.{ "--contents", "unsaved" });
+        var heads: std.ArrayList(u8) = .empty;
+        for (buffer.merging) |oid| try heads.print(arena, "{s}\n", .{try hexOf(arena, oid)});
+        if (heads.items.len != 0) try git.writeFile(io, ".git/MERGE_HEAD", heads.items);
+    }
+    try args.append(arena, try hexOf(arena, inputs.commit));
+    for (options.oldest) |oid| try args.append(arena, try arena.print("^{s}", .{try hexOf(arena, oid)}));
+    try args.appendSlice(arena, &.{ "--", inputs.path });
     const porcelain = try git.run(io, args.items);
     defer gpa.free(porcelain);
+    // The next blame may have none.
+    if (inputs.buffer) |buffer| if (buffer.merging.len != 0) try git.dir.deleteFile(io, ".git/MERGE_HEAD");
 
-    // `<commit> <orig> <final>` then the headers, `filename <path>` last.
-    var expected: std.Io.Writer.Allocating = .init(gpa);
-    defer expected.deinit();
-    var lines = std.mem.splitScalar(u8, porcelain, '\n');
-    var head: ?[]const u8 = null;
-    var marks: [2]bool = .{ false, false };
-    var filename: []const u8 = "";
-    while (lines.next()) |line| {
-        if (line.len > 40 and std.ascii.isHex(line[0]) and line[40] == ' ' and head == null) {
-            var fields = std.mem.tokenizeScalar(u8, line, ' ');
-            const sha = fields.next().?;
-            const orig = fields.next().?;
-            const final = fields.next().?;
-            try expected.writer.print("{s} {s} {s}", .{ final, sha, orig });
-            head = line;
-            marks = .{ false, false };
-        } else if (head != null and std.mem.eql(u8, line, "ignored")) {
-            marks[0] = true;
-        } else if (head != null and std.mem.eql(u8, line, "unblamable")) {
-            marks[1] = true;
-        } else if (head != null and std.mem.startsWith(u8, line, "filename ")) {
-            filename = line["filename ".len..];
-        } else if (head != null and line.len != 0 and line[0] == '\t') {
-            // The line itself, after the headers and the marks.
-            try expected.writer.print(" {s}{s}{s}\n", .{ filename, if (marks[0]) " ignored" else "", if (marks[1]) " unblamable" else "" });
-            head = null;
-        }
-    }
-
-    var got = try blame.file(gpa, io, repo.objectDatabase(), .{ .commit = commit, .path = path }, options);
+    var got = try blame.file(gpa, io, repo.objectDatabase(), inputs, options);
     defer got.deinit();
-    var actual: std.Io.Writer.Allocating = .init(gpa);
-    defer actual.deinit();
-    var next: u32 = 1;
-    for (got.hunks) |h| {
-        try expect.equal(next, h.final_start);
-        for (0..h.count) |i| {
-            const n: u32 = @intCast(i);
-            try actual.writer.print("{d} {s} {d} {s}{s}{s}\n", .{ h.final_start + n, h.commit.hex(&hex), h.orig_start + n, h.path, if (h.ignored) " ignored" else "", if (h.unblamable) " unblamable" else "" });
-        }
-        next += h.count;
-    }
-    std.testing.expectEqualStrings(expected.written(), actual.written()) catch |err| {
-        std.debug.print("blame of {s} at {s}\n", .{ path, commit_hex });
+    std.testing.expectEqualStrings(try blame_lines.ofPorcelain(arena, porcelain), try blame_lines.ofBlame(arena, &got)) catch |err| {
+        std.debug.print("git", .{});
+        for (args.items) |arg| std.debug.print(" {s}", .{arg});
+        std.debug.print("\n", .{});
         return err;
     };
+}
+
+fn hexOf(arena: Allocator, oid: Oid) ![]const u8 {
+    var hex: [hash.max_hex_len]u8 = undefined;
+    return arena.dupe(u8, oid.hex(&hex));
 }
 
 /// A history built straight into the object database: each commit's files
@@ -179,6 +167,10 @@ test "blame of random histories with merges, renames and repeated lines agrees w
     defer h.arena.deinit();
     const a = h.arena.allocator();
 
+    // git takes every file of a parent for gone where the index is empty.
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+
     // Few distinct lines, so that the diffs have choices to make.
     const vocabulary = [_][]const u8{ "{", "}", "", "x = 1;", "y = 2;", "return x;", "// note", "if (x) {", "    call();" };
     var prng: std.Random.DefaultPrng = .init(0xb1a3e);
@@ -262,6 +254,43 @@ test "blame of random histories with merges, renames and repeated lines agrees w
                     return err;
                 };
             }
+        }
+        // The tip's files in part, along first parents, and no further back
+        // than some commits, alone and together.
+        for (tip.files.keys(), tip.files.values()) |path, bytes| {
+            const line_count: u32 = @intCast(std.mem.count(u8, bytes, "\n"));
+            var ranges: [3]blame.LineRange = undefined;
+            for (&ranges) |*range| {
+                const first = 1 + random.uintLessThan(u32, @max(line_count, 1));
+                range.* = .{ .first = first, .last = if (random.uintLessThan(u8, 4) == 0) null else first + random.uintLessThan(u32, 4) };
+            }
+            const lines: []const blame.LineRange = if (line_count == 0) &.{} else ranges[0 .. 1 + random.uintLessThan(usize, 3)];
+            var oldest: [2]Oid = undefined;
+            for (&oldest) |*oid| oid.* = commits.items[random.uintLessThan(usize, commits.items.len - 1)].oid;
+            const until = oldest[0 .. 1 + random.uintLessThan(usize, 2)];
+            // An editor's text over the tip, a merge under way now and then.
+            var edited: std.ArrayList([]const u8) = .empty;
+            try edited.appendSlice(a, try splitText(a, bytes));
+            for (0..3) |_| {
+                const at = random.uintLessThan(usize, edited.items.len + 1);
+                if (at < edited.items.len and random.boolean()) {
+                    _ = edited.orderedRemove(at);
+                } else try edited.insert(a, at, vocabulary[random.uintLessThan(usize, vocabulary.len)]);
+            }
+            const merging: []const Oid = if (random.boolean()) &.{} else &.{middle.oid};
+            const buffer: blame.Buffer = .{ .bytes = try text(a, edited.items), .merging = merging, .index = &index };
+            for ([_]struct { blame.Inputs, blame.Options }{
+                .{ .{ .commit = tip.oid, .path = path }, .{ .lines = lines } },
+                .{ .{ .commit = tip.oid, .path = path }, .{ .first_parent = true } },
+                .{ .{ .commit = tip.oid, .path = path }, .{ .oldest = until } },
+                .{ .{ .commit = tip.oid, .path = path }, .{ .lines = lines, .first_parent = true, .oldest = until } },
+                .{ .{ .commit = tip.oid, .path = path, .buffer = buffer }, .{} },
+                .{ .{ .commit = tip.oid, .path = path, .buffer = buffer }, .{ .oldest = until } },
+                .{ .{ .commit = tip.oid, .path = path, .buffer = buffer }, .{ .first_parent = true, .oldest = until } },
+            }) |case| expectSame(gpa, io, &git, &repo, case[0], case[1]) catch |err| {
+                std.debug.print("round {d}\n", .{round});
+                return err;
+            };
         }
         // The tip again with commits along the way ignored, the tip itself
         // and back-to-back ones among them now and then.
@@ -391,12 +420,108 @@ test "blame ignoring random reformats, lines changed a little and moved about, a
         for (0..4) |_| {
             var ignore: std.ArrayList(Oid) = .empty;
             for (0..1 + random.uintLessThan(usize, 3)) |_| try ignore.append(a, commits.items[1 + random.uintLessThan(usize, commits.items.len - 1)]);
-            expectSameAsGit(gpa, io, &git, &repo, tip, "f", .{ .ignore = ignore.items }) catch |err| {
-                std.debug.print("round {d}\n", .{round});
-                return err;
-            };
+            for ([_]bool{ false, true }) |ignore_all_whitespace| {
+                expectSameAsGit(gpa, io, &git, &repo, tip, "f", .{ .ignore = ignore.items, .ignore_all_whitespace = ignore_all_whitespace }) catch |err| {
+                    std.debug.print("round {d}\n", .{round});
+                    return err;
+                };
+            }
         }
     }
+}
+
+/// `blame.file`'s hunks as text.
+fn linesOf(arena: Allocator, io: Io, repo: *repo_mod.Repository, inputs: blame.Inputs, options: blame.Options) ![]const u8 {
+    var found = try blame.file(std.testing.allocator, io, repo.objectDatabase(), inputs, options);
+    defer found.deinit();
+    return blame_lines.ofBlame(arena, &found);
+}
+
+test "ranges that overlap or touch, in any order, give each line once, and one past the end is refused" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var h: History = .{ .gpa = gpa, .arena = .init(gpa), .repo = &repo, .io = io };
+    defer h.arena.deinit();
+    const a = h.arena.allocator();
+
+    var files: History.Files = .empty;
+    try files.put(a, "f", try text(a, &.{ "one", "two", "three", "four", "five", "six" }));
+    try files.put(a, "empty", "");
+    const root = try h.commit(&files, &.{}, 1000);
+    try files.put(a, "f", try text(a, &.{ "one", "TWO", "three", "four", "FIVE", "six" }));
+    const tip = try h.commit(&files, &.{root}, 2000);
+    for ([_][]const blame.LineRange{
+        &.{.{ .first = 2, .last = 2 }},
+        &.{.{ .first = 5 }},
+        &.{.{ .first = 6, .last = 600 }},
+        &.{ .{ .first = 4, .last = 5 }, .{ .first = 1, .last = 2 } },
+        &.{ .{ .first = 1, .last = 3 }, .{ .first = 2, .last = 5 }, .{ .first = 2, .last = 2 } },
+        &.{ .{ .first = 1, .last = 3 }, .{ .first = 4, .last = 4 } },
+    }) |lines| try expectSameAsGit(gpa, io, &git, &repo, tip, "f", .{ .lines = lines });
+
+    const Refused = struct { path: []const u8, range: blame.LineRange, err: blame.Error };
+    for ([_]Refused{
+        .{ .path = "f", .range = .{ .first = 0 }, .err = error.LineRangeInvalid },
+        .{ .path = "f", .range = .{ .first = 3, .last = 2 }, .err = error.LineRangeInvalid },
+        .{ .path = "f", .range = .{ .first = 7 }, .err = error.LineRangePastEnd },
+        .{ .path = "empty", .range = .{ .first = 1, .last = 1 }, .err = error.LineRangePastEnd },
+    }) |case| try expect.failure(case.err, blame.file(gpa, io, repo.objectDatabase(), .{ .commit = tip, .path = case.path }, .{ .lines = &.{case.range} }));
+    // Every line of a file that has none is none.
+    try std.testing.expectEqualStrings("", try linesOf(a, io, &repo, .{ .commit = tip, .path = "empty" }, .{ .lines = &.{.{ .first = 1 }} }));
+}
+
+test "an unsaved buffer's own lines have no commit, and the others the one they came from" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var h: History = .{ .gpa = gpa, .arena = .init(gpa), .repo = &repo, .io = io };
+    defer h.arena.deinit();
+    const a = h.arena.allocator();
+
+    var files: History.Files = .empty;
+    try files.put(a, "f", try text(a, &.{ "one", "two", "three", "four" }));
+    const root = try h.commit(&files, &.{}, 1000);
+    try files.put(a, "f", try text(a, &.{ "one", "TWO", "three", "four" }));
+    const tip = try h.commit(&files, &.{root}, 2000);
+    const bytes = try text(a, &.{ "one", "TWO", " three", "new", "four" });
+    const inputs: blame.Inputs = .{ .commit = tip, .path = "f", .buffer = .{ .bytes = bytes } };
+    for ([_]blame.Options{
+        .{},
+        .{ .ignore_all_whitespace = true },
+        .{ .lines = &.{.{ .first = 2, .last = 4 }} },
+        .{ .oldest = &.{root} },
+    }) |options| try expectSame(gpa, io, &git, &repo, inputs, options);
+
+    const root_hex = try hexOf(a, root);
+    const tip_hex = try hexOf(a, tip);
+    const none: [40]u8 = @splat('0');
+    try std.testing.expectEqualStrings(
+        try a.print("1 {s} 1 f\n2 {s} 2 f\n3 {s} 3 f\n4 {s} 4 f\n5 {s} 4 f\n", .{ root_hex, tip_hex, none, none, root_hex }),
+        try linesOf(a, io, &repo, inputs, .{}),
+    );
+    // Mine, or older: the commit the buffer was made from ends the blame.
+    // git takes `<commit> ^<commit>` for no commit given.
+    try std.testing.expectEqualStrings(
+        try a.print("1 {s} 1 f boundary\n2 {s} 2 f boundary\n3 {s} 3 f\n4 {s} 4 f\n5 {s} 4 f boundary\n", .{ tip_hex, tip_hex, none, none, tip_hex }),
+        try linesOf(a, io, &repo, inputs, .{ .oldest = &.{tip} }),
+    );
+    // A path the commit does not have is the buffer's alone.
+    try std.testing.expectEqualStrings(
+        try a.print("1 {s} 1 g\n", .{none}),
+        try linesOf(a, io, &repo, .{ .commit = tip, .path = "g", .buffer = .{ .bytes = "one\n" } }, .{}),
+    );
+    // A buffer nothing was changed in is the commit's own version.
+    try std.testing.expectEqualStrings(
+        try linesOf(a, io, &repo, .{ .commit = tip, .path = "f" }, .{}),
+        try linesOf(a, io, &repo, .{ .commit = tip, .path = "f", .buffer = .{ .bytes = files.get("f").? } }, .{}),
+    );
 }
 
 test "with a driver's textconv each line goes where git blame sends it, by the text the program writes" {
@@ -472,7 +597,7 @@ test "blame goes on through a file no path leads to, one named with a slash besi
     defer got.deinit();
     try expect.equal(1, got.hunks.len);
     try expect.equal(2, got.hunks[0].count);
-    try std.testing.expect(got.hunks[0].commit.eql(commits[1]));
+    try std.testing.expect(got.hunks[0].commit.?.eql(commits[1]));
     try std.testing.expectEqualStrings("a/b", got.hunks[0].path);
 }
 

@@ -8,8 +8,12 @@
 //! worktree, and the versions replaced in the last days git-lfs's settings
 //! count (`lfs.fetchrecentcommitsdays` with `lfs.pruneoffsetdays`). Of a
 //! commit it is the files of its own tree; older versions are what a prune
-//! is for. git-lfs keeps less: of the refs only the recent ones, and nothing
-//! for a reflog.
+//! is for.
+//!
+//! The tip of every ref is kept, however old. git-lfs keeps those of recent
+//! refs alone (`lfs.fetchrecentrefsdays`), and nothing for a reflog, so less
+//! goes here than `git lfs prune` deletes: delete the refs that are done
+//! with, or their reflogs, for more.
 //!
 //! What is absent needs nothing: a worktree without an index, a repository
 //! with no stash. What is there and cannot be read makes both steps an

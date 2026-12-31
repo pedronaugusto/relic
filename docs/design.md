@@ -169,9 +169,16 @@ engines preserve unrelated working-tree edits and refuse destructive overwrites.
 
 Unified diff borrows its object database and one Change through UnifiedInputs,
 then receives the output writer and formatting options. Blame identifies a file
-with Inputs (commit and path); patch-id tree comparisons use the same TreeInputs
+with Inputs (commit and path, and a buffer where the version blamed is one no
+commit has); patch-id tree comparisons use the same TreeInputs
 as diff.tree. These input groups leave formatting and attribution policy in
 the existing engines and preserve the writer-before-options call order.
+
+A buffer is a version of its own in blame's walk, the first one taken: its
+parents are the commit it was made from and those a merge in progress brings, so
+every option means for it what it means for a commit. Its own lines name no
+commit rather than a made-up one. worktree.blame reads the file, the index and
+MERGE_HEAD and calls the same function; blame itself reads no working tree.
 
 Pack storage operations group borrowed input identities and policy separately
 from output writers. Writer.open owns file handles until deinit(io); a nullable

@@ -6,11 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `diff.blame.Hunk.commit` may be `null`, for lines of a buffer that no commit has. Migration: `.?` where no `diff.blame.Inputs.buffer` is given.
+- `diff.blame.Error` and `diff.blame.IgnoreError` gain `WalkTooLong`, `LineRangeInvalid` and `LineRangePastEnd`. Migration: add the names to a switch without an `else`; none is returned without `diff.blame.Options.lines` or `diff.blame.Options.oldest`.
+
 ### Added
 
 - `pretty.filter`: the commits `git log` shows by `--author`, `--committer` and `--grep`, with `--all-match`, `--invert-grep`, `-i`, `-E` and `-F`, under the mailmap and in the log's encoding, and `-P` through the caller's matcher.
 - `diff.pickaxe`: the changes of a diff that `-S`, `-G` and `--find-object` find, with `--pickaxe-regex`, `--pickaxe-all`, `-i` and `--text`, and the ones `--diff-filter` keeps by their status.
 - `rev_walk.Walk.min_parents` and `rev_walk.Walk.max_parents`: `--min-parents`, `--max-parents`, `--merges` and `--no-merges`.
+- `diff.blame.Inputs.buffer`: a text no commit has, as an editor holds it, blamed as a version after the commit, with the commits a merge in progress brings.
+- `worktree.blame`: `git blame <path>` with no commit, of the working file as it stands.
+- `diff.blame.Options.lines`, `ignore_all_whitespace`, `first_parent` and `oldest`: `git blame`'s `-L`, `-w`, `--first-parent` and `^<commit>`, with `diff.blame.Hunk.boundary` for the lines `oldest` ends the blame at.
+- `diff.line_range`: the text of `-L` read, `<start>,<end>` and `:<function>`.
 - `relic_lfs.track`: `git lfs track` and `git lfs untrack`, with `--lockable`, `--not-lockable` and `--filename`, and the patterns the attributes files keep in LFS. Blank lines and what else a line says stay, where git-lfs drops them.
 - `relic_lfs.files`: `git lfs ls-files`, of the checkout, a commit, a history or a range, with `--deleted`, `--include` and `--exclude`.
 - `relic_lfs.fsck`: `git lfs fsck`, of the objects and of the pointers. It moves a corrupt object aside only when asked to, and reports a pointer that says another size than its object has.
