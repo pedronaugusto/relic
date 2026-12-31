@@ -156,8 +156,10 @@ test "blank lines and matched lines start no hunk, and -W shows whole functions,
 
         const count_args = try std.mem.concat(gpa, []const u8, &.{ &.{ "diff", "--numstat" }, case.args, &.{ "HEAD~1", "HEAD" } });
         defer gpa.free(count_args);
-        const counted = try r.run(io, count_args);
-        defer gpa.free(counted);
+        const said = try r.run(io, count_args);
+        defer gpa.free(said);
+        // `-U` asks git for the patch too, an empty line before it.
+        const counted, _ = std.mem.cut(u8, said, "\n\n") orelse .{ said, "" };
         const counts = try diff.numstat(gpa, io, .{ .db = db, .changes = changes.items, .drivers = inputs.drivers }, case.options);
         defer gpa.free(counts);
         out.clearRetainingCapacity();
@@ -199,7 +201,7 @@ test "an expression git refuses is refused, and a search past its budget ends th
     const options: diff.Options = .{ .ignored_lines = &endless };
     try expect.failure(error.PatternTooComplex, diff.blobNumStat(gpa, testing.io, "", &line, options));
     // It is said once: the next diff is its own.
-    try expect.equal(1, (try diff.blobNumStat(gpa, testing.io, "", "b\n", options)).plus);
+    try expect.equal(1, (try diff.blobNumStat(gpa, testing.io, "", "c\n", options)).plus);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try expect.failure(error.PatternTooComplex, diff.unifiedBody(gpa, testing.io, &out.writer, .{ .old = "", .new = &line }, options));

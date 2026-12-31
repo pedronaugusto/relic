@@ -2402,7 +2402,7 @@ pub const Repository = struct {
         var above: Directories = .empty;
         defer above.deinit(gpa);
         for (index.entries.items) |entry| {
-            if (!index.isRacy(entry)) continue;
+            if (!index.isRacyBySecond(entry)) continue;
             // A directory already there has all those above it there too.
             var dir: []const u8 = entry.path;
             while (dir.len != 0) {

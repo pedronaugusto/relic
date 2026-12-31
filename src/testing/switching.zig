@@ -83,8 +83,10 @@ test "a switch takes local changes along, merged into what it brings where asked
                 .{ .edits = &.{.{ .path = "f", .bytes = "a\nb\nc\nd\ne\nmine\n" }}, .args = &.{ "checkout", "-m", "side~0" }, .name = "side~0", .branch = null, .restored = .conflicted },
                 .{ .edits = &.{.{ .path = "f", .bytes = "a\nb\nc\nd\ne\nmine\n" }}, .args = &.{ "checkout", "--conflict=diff3", "side" }, .style = .diff3, .detached = true, .restored = .conflicted },
                 .{ .edits = &.{.{ .path = "f", .bytes = "a\nb\nc\nd\ne\nmine\n" }}, .args = &.{ "checkout", "--conflict=zdiff3", "fresh" }, .name = "fresh", .branch = "refs/heads/fresh", .style = .zdiff3, .restored = .conflicted },
-                // Gone here and changed there, and new on both sides.
-                .{ .edits = &.{.{ .path = "f", .bytes = null }}, .args = &.{ "switch", "-m", "side" }, .restored = .conflicted },
+                // A file that is gone is in nobody's way: it is written as `side` has it.
+                .{ .edits = &.{.{ .path = "f", .bytes = null }}, .args = &.{ "switch", "-m", "side" }, .restored = null },
+                // Staged gone here and changed there, and new on both sides.
+                .{ .edits = &.{.{ .path = "f", .bytes = null, .staged = true }}, .args = &.{ "switch", "-m", "side" }, .restored = .conflicted },
                 .{ .edits = &.{.{ .path = "new", .bytes = "mine\n", .staged = true }}, .args = &.{ "switch", "-m", "side" }, .restored = .conflicted },
             }) |case| {
                 errdefer for (case.args) |arg| std.debug.print("{s} ", .{arg});

@@ -111,11 +111,9 @@ pub fn parse(gpa: Allocator, text: []const u8, spec: []const u8, options: Option
     var end: Location = .{ .rest = start.rest };
     if (std.mem.cutPrefix(u8, start.rest, ",")) |rest| end = try file.location(rest, .{ .end = start.line });
     if (end.rest.len != 0) return error.MalformedLineRange;
-    var range: LineRange = .{ .first = @max(start.line, 1), .last = if (end.line == 0) null else end.line };
-    if (range.last) |last| if (last < range.first) {
-        range = .{ .first = last, .last = range.first };
-    };
-    return range;
+    const first = @max(start.line, 1);
+    if (end.line == 0) return .{ .first = first };
+    return .{ .first = @min(first, end.line), .last = @max(first, end.line) };
 }
 
 /// One end of a range: its line, zero where the text has none, and the text

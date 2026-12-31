@@ -758,8 +758,8 @@ pub const WriteOptions = struct {
     /// keeps one, and so that a caller writing for a particular reader can
     /// say how many.
     entry_offset_blocks: ?u32 = null,
-    /// Whether a racily clean entry's file holds something other than the
-    /// entry says. Given, a racy entry is smudged only when it does, which
+    /// Whether the file of a racily clean entry (`Index.isRacyBySecond`)
+    /// holds something other than the entry says. Given, a racy entry is smudged only when it does, which
     /// is git's rule, and an index read and written back keeps its bytes;
     /// without it every racy entry is smudged, which is safe and costs the
     /// next status a hash of each. `LockedIndex.commit` gives one.
@@ -1728,6 +1728,16 @@ pub const Index = struct {
         return entry.stat.mtime_nsec / unit >= index.racy_cutoff_nsec / unit;
     }
 
+    /// `isRacy` by whole seconds, which is all that git tells apart unless it
+    /// is built with `USE_NSEC`: whether a file changed after it was staged
+    /// may have the times the entry records, as such a git reads them. A
+    /// write looks at these entries, since the index it leaves is newer than
+    /// they are and would vouch for them.
+    pub fn isRacyBySecond(index: *const Index, entry: Entry) bool {
+        if (index.racy_cutoff_sec == 0 and index.racy_cutoff_nsec == 0) return false;
+        return entry.mode != .gitlink and entry.stat.mtime_sec >= index.racy_cutoff_sec;
+    }
+
     /// The version `write` would use under `options`.
     pub fn versionFor(index: *const Index, options: WriteOptions) u32 {
         return index.versionOver(index.entries.items, options);
@@ -2045,14 +2055,14 @@ pub const Index = struct {
     }
 
     /// git's `ce_smudge_racily_clean_entry`, over every entry: a racily
-    /// clean one's recorded size becomes zero, so that a later stat
+    /// clean one's (`isRacyBySecond`) recorded size becomes zero, so that a later stat
     /// comparison cannot decide the file is unchanged on the strength of a
     /// size that was never checked. It is the entry that changes and not
     /// only the file written, since the write moves the racy cutoff past an
     /// entry the caller may keep.
     fn smudgeRacy(index: *Index, options: WriteOptions) (Allocator.Error || Io.Cancelable)!void {
         for (index.entries.items) |*entry| {
-            if (!index.isRacy(entry.*)) continue;
+            if (!index.isRacyBySecond(entry.*)) continue;
             const changed = if (options.racy) |r| try r.changed(r, index, entry.*) else true;
             if (changed) entry.stat.size = 0;
         }
@@ -2991,6 +3001,12 @@ test "the racy rule marks an entry whose time is not older than the index" {
     try std.testing.expect(index.isRacy(.{ .path = "", .oid = undefined, .mode = .file, .stat = .{ .mtime_sec = 1000, .mtime_nsec = 500 } }));
     try std.testing.expect(index.isRacy(.{ .path = "", .oid = undefined, .mode = .file, .stat = .{ .mtime_sec = 1001, .mtime_nsec = 0 } }));
     try std.testing.expect(!index.isRacy(.{ .path = "", .oid = undefined, .mode = .file, .stat = .{ .mtime_sec = 999, .mtime_nsec = 999 } }));
+    // By the second, all of the index's own is.
+    const earlier: Entry = .{ .path = "", .oid = undefined, .mode = .file, .stat = .{ .mtime_sec = 1000, .mtime_nsec = 499 } };
+    try std.testing.expect(!index.isRacy(earlier));
+    try std.testing.expect(index.isRacyBySecond(earlier));
+    try std.testing.expect(!index.isRacyBySecond(.{ .path = "", .oid = undefined, .mode = .file, .stat = .{ .mtime_sec = 999, .mtime_nsec = 999 } }));
+    try std.testing.expect(!index.isRacyBySecond(.{ .path = "", .oid = undefined, .mode = .gitlink, .stat = .{ .mtime_sec = 1000 } }));
 }
 
 test "an index git writes with names only Windows refuses is read, as git reads it" {

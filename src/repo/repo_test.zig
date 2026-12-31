@@ -1864,6 +1864,47 @@ test "an index writer holds index.lock from its read to its write: git and relic
     try expect.failure(error.LockHeld, repo.lockIndex(io));
 }
 
+test "git sees a file changed in the second it was staged in after a later write of the index" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    // The status-change time is not for a test to put back.
+    try r.exec(io, &.{ "config", "core.trustctime", "false" });
+    const second = 1_000_000_000 * std.time.ns_per_s;
+    const Moment = struct {
+        fn at(ns: i96) Io.File.SetTimestampsOptions {
+            return .{ .modify_timestamp = .{ .new = .{ .nanoseconds = ns } } };
+        }
+    };
+    for ([_][]const u8{ "changed", "same" }) |path| {
+        try r.writeFile(io, path, "a\n");
+        try fs_mod.setTimestamps(io, r.dir, path, Moment.at(second + 100_000_000));
+    }
+    try r.exec(io, &.{ "add", "changed", "same" });
+    try r.exec(io, &.{ "commit", "-q", "-m", "one" });
+    // The index is of that second, after the files; then one changes.
+    try fs_mod.setTimestamps(io, r.dir, ".git/index", Moment.at(second + 300_000_000));
+    try r.writeFile(io, "changed", "b\n");
+    try fs_mod.setTimestamps(io, r.dir, "changed", Moment.at(second + 500_000_000));
+
+    var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
+    defer repo.deinit(io);
+    {
+        var locked = try repo.lockIndex(io);
+        defer locked.deinit(io);
+        try std.testing.expect(!locked.index.isRacy(locked.index.find("changed").?.*));
+        try locked.commit(io);
+    }
+    var index = try repo.openIndex(io);
+    defer index.deinit();
+    try expect.equal(0, index.find("changed").?.stat.size);
+    try expect.equal(2, index.find("same").?.stat.size);
+    const status = try r.run(io, &.{ "status", "--porcelain" });
+    defer gpa.free(status);
+    try std.testing.expectEqualStrings(" M changed\n", status);
+}
+
 test "with attr.tree, an index write reads the trees above its racily clean entries alone, and a load keeps the paths of attributes files alone" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

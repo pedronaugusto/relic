@@ -53,6 +53,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A walk with both `rev_walk.Walk.paths` and `ancestry_path` goes on along every parent of a merge, as git's does. It went on along one the merge is the same as, and left out commits of the path.
+- An index relic writes no longer hides a change from git: a file staged, and changed to the same length within that second, was unchanged to a git built without `USE_NSEC`, as most are, once relic had written the index in a later second. A write now looks at every entry of the index's own second (`index.Index.isRacyBySecond`), as git's does.
 
 ## [0.33.0] - 2026-12-31
 
