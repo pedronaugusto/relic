@@ -185,6 +185,14 @@ stay two, or a block would be found that git does not find. Moves and copies are
 one search, over one file or many. The reverse blame is the same walk with
 children in the parents' place, the commits taken oldest first.
 
+A graph is given all its commits before it draws one, where git's is fed by the
+walk and asks the walk what comes next: how a commit is drawn depends on which
+parents come at all and on the two commits after it. So pretty.graph reads no
+repository, and any list of commits in topological order can be drawn. It writes
+an entry and what is below it, already formatted, beside its lines; the formats
+and the diff know nothing of it. Joining commits over the ones a pathspec leaves
+out is the walk's, Walk.rewrite_parents, as git's is.
+
 A line log is rev_walk's, because it walks commits, and it writes nothing: each
 entry has the commit's changes and the lines as that commit has them, and
 diff.unified takes both. The lines are an input of the patch, not an option,

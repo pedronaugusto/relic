@@ -23,6 +23,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.blame.Options.moves` and `copies`: `git blame -M` and `-C`, once, twice or three times, with the least letters a block needs. Neither is on unless asked for.
 - `diff.blame.reverse`: `git blame --reverse <commit>..<until>`, the last commit that still has each line.
 - `diff.line_range`: the text of `-L` read, `<start>,<end>` and `:<function>`.
+- `pretty.graph`: `git log --graph`, drawn beside a log's entries and their diffs, with `--graph-lane-limit`, `--graph-indent` and `log.graphColors`.
+- `rev_walk.Walk.rewrite_parents`: `--parents` with paths, the commits shown joined to each other, as a graph of them needs.
 - `rev_walk.line_log`: `git log -L`, the commits that changed some lines of a file, followed back as they moved and through renames, with `--first-parent` and `^<commit>`; `diff.UnifiedInputs.lines` writes their patches, each range whole.
 - `diff.Options.ignore_blank_lines`, `ignored_lines` and `function_context`: `--ignore-blank-lines`, `-I<regex>` (`diff.IgnoredLines`) and `-W`, in a patch, its counts, `diff.hunks` and, for blank lines, a combined diff.
 - `diff.check`: `git diff --check`, the conflict markers, whitespace errors and blank lines at the end that a change brings in.

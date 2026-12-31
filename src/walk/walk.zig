@@ -75,7 +75,8 @@ pub const Commit = struct {
     tree: Oid,
     /// With `Walk.paths`: the commit changes nothing the paths name
     /// against the parents that matter, git's `TREESAME`. `git rev-list --
-    /// <paths>` leaves such a commit out; it stays here, marked.
+    /// <paths>` leaves such a commit out; it stays here, marked, unless
+    /// `Walk.rewrite_parents` leaves it out too.
     treesame: bool = false,
     /// Reached from the left of `<a>...<b>`, git's `<` under
     /// `--left-right`: from a commit `Walk.pushLeft` gave. Any other is on
@@ -127,6 +128,12 @@ pub const Walk = struct {
     /// that matter -- one not reached from a hidden commit, or one given
     /// hidden -- has that parent alone, so the others are not walked.
     paths: ?*const pathspec.Pathspec = null,
+    /// `--parents`, `--graph`: with `paths`, the commits that `treesame`
+    /// marks do not come, and `Commit.parents` are the nearest ones that do,
+    /// so that those shown are joined to each other. A merge joining two
+    /// lines that matter comes though the paths are the same in it. Every
+    /// commit is loaded before the first one comes.
+    rewrite_parents: bool = false,
     /// `--ancestry-path=<commit>`, each commit given: only these, the
     /// commits that reach one of them and the commits one of them reaches,
     /// each through the commits walked, are kept. `--ancestry-path` alone
@@ -436,6 +443,7 @@ pub const Walk = struct {
         // A topological order is git's limited walk where no commit-graph
         // gives generation numbers, the one walk both have.
         if (walk.sort != .date) limited = true;
+        if (walk.rewrite_parents and walk.paths != null) limited = true;
         if (limited) {
             try walk.limit(io);
         } else if (walk.reverse) {
@@ -485,8 +493,63 @@ pub const Walk = struct {
         try walk.ordered.ensureTotalCapacity(walk.gpa, list.items.len);
         for (list.items) |n| {
             if (n.uninteresting or walk.outOfParents(n)) continue;
+            if (walk.rewrite_parents and walk.paths != null) {
+                if (n.treesame and !walk.joinsLines(n)) continue;
+                try walk.rewriteParents(n);
+            }
             walk.ordered.appendAssumeCapacity(commitOf(n));
         }
+    }
+
+    /// git's `relevant_commit`: not reached from a hidden commit, or given
+    /// hidden.
+    fn isRelevant(walk: *const Walk, oid: Oid) bool {
+        const n = walk.nodes.get(OidKey.of(oid)) orelse return false;
+        return !n.uninteresting or n.bottom;
+    }
+
+    /// Whether two parents of a commit matter: git keeps such a merge where it
+    /// shows ancestry.
+    fn joinsLines(walk: *const Walk, n: *const Node) bool {
+        var relevant: usize = 0;
+        for (n.parents) |parent| relevant += @intFromBool(walk.isRelevant(parent));
+        return relevant >= 2;
+    }
+
+    /// git's `rewrite_parents`: in place of each parent the nearest commit
+    /// shown, once.
+    fn rewriteParents(walk: *Walk, n: *Node) Allocator.Error!void {
+        var kept: std.ArrayList(Oid) = .empty;
+        errdefer kept.deinit(walk.gpa);
+        for (n.parents) |parent| {
+            const shown = walk.nearestShown(parent) orelse continue;
+            for (kept.items) |oid| {
+                if (oid.eql(shown)) break;
+            } else try kept.append(walk.gpa, shown);
+        }
+        const parents = try kept.toOwnedSlice(walk.gpa);
+        walk.gpa.free(n.parents);
+        n.parents = parents;
+    }
+
+    /// git's `rewrite_one`: `null` where the paths are the same back to a
+    /// commit without parents.
+    fn nearestShown(walk: *const Walk, from: Oid) ?Oid {
+        var at = from;
+        while (walk.nodes.get(OidKey.of(at))) |n| {
+            if (n.uninteresting or !n.treesame) return at;
+            if (n.parents.len == 0) return null;
+            // git's `one_relevant_parent`.
+            at = if (walk.first_parent or n.parents.len == 1) n.parents[0] else only: {
+                var found: ?Oid = null;
+                for (n.parents) |parent| if (walk.isRelevant(parent)) {
+                    if (found != null) return at;
+                    found = parent;
+                };
+                break :only found orelse return at;
+            };
+        }
+        return at;
     }
 
     /// The next commit of the queue into `ordered`, as git's unlimited walk
