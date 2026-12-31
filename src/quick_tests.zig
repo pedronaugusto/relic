@@ -100,6 +100,7 @@ test {
         _ = @import("discover/directory.zig");
         _ = @import("codec/ewah.zig");
         _ = @import("text/ere.zig");
+        _ = @import("text/line_pattern.zig");
         _ = @import("text/percent.zig");
         _ = @import("text/urlmatch.zig");
         _ = @import("text/decimal.zig");

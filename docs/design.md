@@ -96,6 +96,13 @@ semantics. Parsing, program size and execution work are bounded so adversarial
 patterns fail explicitly. Common small programs use bounded stack scratch;
 larger programs allocate checked owned scratch.
 
+One line pattern stands over that core for every line search: a fixed string, an
+expression, or the caller's matcher under `-P`. `git grep` and a log's filter ask the
+same one. The filter stands beside the history walk, not in it: whom a commit is by
+goes through the mailmap, which reads a repository, and the walk below it reads
+objects alone. The walk itself decides what the commit graph can answer: dates, paths
+and the number of parents.
+
 Each ignore, attribute and sparse rule level owns one Sweep Set and its cache.
 Results preserve rule order and negation. Matching a level collects matching
 indices under that level's lock. This makes matching proportional to candidates

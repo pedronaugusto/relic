@@ -39,6 +39,7 @@ const odb_mod = @import("odb/odb.zig");
 const LockedAllocator = @import("locked_allocator.zig").LockedAllocator;
 const attributes = @import("patterns.zig").attributes;
 const ere = @import("text.zig").ere;
+const line_pattern = @import("text.zig").line_pattern;
 const pathspec_mod = @import("patterns.zig").pathspec;
 const fs = @import("fs/fs.zig");
 const driver_mod = @import("diff/driver.zig");
@@ -48,6 +49,7 @@ const config_mod = @import("config/config.zig");
 const gitmodules_mod = @import("config/gitmodules.zig");
 const submodule_mod = @import("submodule/submodule.zig");
 
+const LinePattern = line_pattern.LinePattern;
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
 
@@ -89,30 +91,14 @@ pub const Error = error{
     sparse_checkout.UnmarkPresentError;
 
 /// How patterns are read: `-G`, `-E`, `-F`, `-P`.
-pub const Syntax = enum { basic, extended, fixed, perl };
+pub const Syntax = line_pattern.Syntax;
 
 /// Where a match is in a line: `line[start..end]`.
-pub const Match = struct { start: usize, end: usize };
+pub const Match = line_pattern.Match;
 
-/// The matcher a caller brings for `-P`. `find` answers the leftmost
-/// match of one pattern — `index` counts the patterns in the order they
-/// are given — in `line`, which holds no newline; `not_bol` says the
-/// start of `line` is not the start of a line, as when a search resumes
-/// after a match. `-i` is the matcher's to apply, and so are the lines of a
-/// pattern that holds newlines, each a pattern of its own to git. It is
-/// called from several tasks at once. A node its owner embeds, found again from the
-/// node by `@fieldParentPtr`.
-pub const Matcher = struct {
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        find: *const fn (matcher: *const Matcher, index: usize, line: []const u8, not_bol: bool) error{MatchFailed}!?Match,
-    };
-
-    pub fn find(m: *const Matcher, index: usize, line: []const u8, not_bol: bool) error{MatchFailed}!?Match {
-        return m.vtable.find(m, index, line, not_bol);
-    }
-};
+/// The matcher a caller brings for `-P`, asked for each pattern by its
+/// place among those given.
+pub const Matcher = line_pattern.Matcher;
 
 /// One word of a pattern expression, as git's command line has them.
 pub const Term = union(enum) {
@@ -319,10 +305,6 @@ pub const Unread = struct {
 // Patterns
 //=========================================================================
 
-const Pat = struct {
-    kind: union(enum) { fixed: []const u8, regex: ere.Regex, perl: usize },
-};
-
 /// git's pattern expression: a flat either-or of the patterns when no
 /// operator was given.
 const Expr = union(enum) {
@@ -332,39 +314,27 @@ const Expr = union(enum) {
     @"or": [2]*const Expr,
 };
 
-const MatchError = error{PerlMatchFailed} || ere.Regex.FindError;
+const MatchError = line_pattern.FindError;
 const SearchError = Io.Writer.Error || MatchError;
 
 const Searcher = struct {
-    pats: []Pat,
+    pats: []LinePattern,
     expr: *const Expr,
     /// The terms of the top-level either-or, which `--all-match` asks to
     /// have each matched somewhere in a file.
     top: []const *const Expr,
     all_match: bool,
-    icase: bool,
     word: bool,
     invert: bool,
     /// `--column`, under which git evaluates every term, for the earliest
     /// column.
     column: bool,
-    perl: ?*const Matcher,
 
     fn deinit(s: *Searcher) void {
-        for (s.pats) |*p| switch (p.kind) {
-            .regex => |*r| r.deinit(),
-            .fixed, .perl => {},
-        };
+        for (s.pats) |*p| p.deinit();
         s.* = undefined;
     }
 };
-
-fn isRegexSpecial(c: u8) bool {
-    return switch (c) {
-        '*', '?', '[', '\\', '$', '(', ')', '+', '.', '^', '{', '|' => true,
-        else => false,
-    };
-}
 
 /// git's `compile_pattern_or` and the rules under it, over the terms with
 /// `--or` dropped.
@@ -482,40 +452,17 @@ fn parseExpression(a: Allocator, options: Options, syntax: Syntax) Error!struct 
 
 fn compile(a: Allocator, gpa: Allocator, options: Options, syntax: Syntax, column: bool) Error!Searcher {
     const parsed = try parseExpression(a, options, syntax);
-    if (syntax == .perl and options.perl == null) return error.UnsupportedPerlRegex;
-    var pats: std.ArrayList(Pat) = .empty;
-    errdefer for (pats.items) |*p| switch (p.kind) {
-        .regex => |*r| r.deinit(),
-        .fixed, .perl => {},
-    };
-    for (parsed.texts, 0..) |text, index| {
-        if (syntax == .perl) {
-            // everything under `-P` is the matcher's, fixed text included
-            try pats.append(a, .{ .kind = .{ .perl = index } });
-            continue;
-        }
-        if (std.mem.findScalar(u8, text, 0) != null) return error.NulInPattern;
-        var fixed = syntax == .fixed;
-        if (!fixed) {
-            fixed = true;
-            for (text) |c| if (isRegexSpecial(c)) {
-                fixed = false;
-            };
-        }
-        if (fixed) {
-            try pats.append(a, .{ .kind = .{ .fixed = text } });
-        } else {
-            // Its place first: a compiled pattern is `gpa`'s until it is in
-            // the list.
-            try pats.ensureUnusedCapacity(a, 1);
-            const re = ere.Regex.compile(gpa, text, .{ .syntax = if (syntax == .extended) .extended else .basic, .icase = options.ignore_case }) catch |err| switch (err) {
-                error.InvalidPattern => return error.InvalidPattern,
-                error.PatternTooComplex => return error.PatternTooComplex,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            pats.appendAssumeCapacity(.{ .kind = .{ .regex = re } });
-        }
-    }
+    var pats: std.ArrayList(LinePattern) = .empty;
+    errdefer for (pats.items) |*p| p.deinit();
+    // Its place first: a compiled pattern is `gpa`'s until it is in the
+    // list.
+    try pats.ensureUnusedCapacity(a, parsed.texts.len);
+    for (parsed.texts, 0..) |text, index| pats.appendAssumeCapacity(try .compile(gpa, text, .{
+        .syntax = syntax,
+        .ignore_case = options.ignore_case,
+        .perl = options.perl,
+        .index = index,
+    }));
     var top: std.ArrayList(*const Expr) = .empty;
     var x = parsed.expr;
     while (x.* == .@"or") {
@@ -528,22 +475,10 @@ fn compile(a: Allocator, gpa: Allocator, options: Options, syntax: Syntax, colum
         .expr = parsed.expr,
         .top = top.items,
         .all_match = options.all_match,
-        .icase = options.ignore_case,
         .word = options.word,
         .invert = options.invert,
         .column = column,
-        .perl = options.perl,
     };
-}
-
-fn findFixed(needle: []const u8, hay: []const u8, icase: bool) ?Match {
-    if (needle.len == 0) return .{ .start = 0, .end = 0 };
-    if (!icase) {
-        const at = std.mem.find(u8, hay, needle) orelse return null;
-        return .{ .start = at, .end = at + needle.len };
-    }
-    const at = std.ascii.findIgnoreCase(hay, needle) orelse return null;
-    return .{ .start = at, .end = at + needle.len };
 }
 
 /// Scratch a task matches with: one regex machine per pattern, one for
@@ -558,10 +493,7 @@ const Scratch = struct {
         for (vms) |*vm| vm.* = null;
         var sc: Scratch = .{ .vms = vms, .func_vm = null, .hits = &.{} };
         errdefer sc.deinit(gpa);
-        for (s.pats, vms) |p, *vm| vm.* = switch (p.kind) {
-            .regex => |r| try ere.Vm.init(gpa, r.program.len),
-            .fixed, .perl => null,
-        };
+        for (s.pats, vms) |p, *vm| vm.* = try p.machine(gpa);
         if (func_program != 0) sc.func_vm = try ere.Vm.init(gpa, func_program);
         sc.hits = try gpa.alloc(bool, s.top.len);
         return sc;
@@ -576,20 +508,6 @@ const Scratch = struct {
     }
 };
 
-fn patmatch(s: *const Searcher, p: *const Pat, vm: ?*ere.Vm, line: []const u8, not_bol: bool) MatchError!?Match {
-    switch (p.kind) {
-        .fixed => |text| return findFixed(text, line, s.icase),
-        .regex => |*r| {
-            const m = try r.findWith(vm.?, line, not_bol) orelse return null;
-            return .{ .start = m.start, .end = m.end };
-        },
-        .perl => |index| {
-            const m = s.perl.?.find(index, line, not_bol) catch return error.PerlMatchFailed;
-            return m;
-        },
-    }
-}
-
 fn wordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
@@ -602,7 +520,7 @@ fn matchOne(s: *const Searcher, i: usize, sc: *Scratch, line: []const u8, not_bo
     var bol: usize = 0;
     var not_bol = not_bol_in;
     while (true) {
-        const m = try patmatch(s, p, vm, line[bol..], not_bol) orelse return null;
+        const m = try p.find(vm, line[bol..], not_bol) orelse return null;
         if (!s.word) return .{ .start = m.start + bol, .end = m.end + bol };
         const so = bol + m.start;
         const eo = bol + m.end;

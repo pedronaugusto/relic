@@ -145,6 +145,14 @@ pub const Walk = struct {
     /// `--since-as-filter`: a commit whose committer date is before this
     /// is not shown; the walk goes on through it.
     max_age_as_filter: ?i64 = null,
+    /// `--min-parents=<n>`: a commit with fewer parents is not shown; the
+    /// walk goes on through it. `--merges` is 2. The parents counted are
+    /// the ones the walk goes on to, so with `paths` a merge that is the
+    /// same as one parent has that one alone, as in git.
+    min_parents: usize = 0,
+    /// `--max-parents=<n>`: a commit with more parents is not shown; the
+    /// walk goes on through it. `--no-merges` is 1, the root commits alone 0.
+    max_parents: ?usize = null,
 
     /// The commits given, in the order given: git's pending list.
     pending: std.ArrayList(Pending) = .empty,
@@ -365,6 +373,14 @@ pub const Walk = struct {
         return false;
     }
 
+    /// Whether `min_parents` or `max_parents` leaves the commit out: git's
+    /// `get_commit_action` on parents, asked of a commit about to be shown,
+    /// once its parents are simplified and the order is settled.
+    fn outOfParents(walk: *const Walk, n: *const Node) bool {
+        if (n.parents.len < walk.min_parents) return true;
+        return if (walk.max_parents) |most| n.parents.len > most else false;
+    }
+
     /// git's `everybody_uninteresting` and its `interesting_cache`: whether
     /// a wanted commit is queued, the one found last asked first, so the
     /// queue is gone through only when that one is taken or hidden.
@@ -468,7 +484,7 @@ pub const Walk = struct {
         if (walk.sort != .date) try walk.sortTopologically(io, &list);
         try walk.ordered.ensureTotalCapacity(walk.gpa, list.items.len);
         for (list.items) |n| {
-            if (n.uninteresting) continue;
+            if (n.uninteresting or walk.outOfParents(n)) continue;
             walk.ordered.appendAssumeCapacity(commitOf(n));
         }
     }
@@ -483,7 +499,7 @@ pub const Walk = struct {
             walk.taken = n;
             const past = if (walk.max_age) |age| n.time < age else false;
             if (!past) try walk.processParents(io, n);
-            const shown = !past and !walk.outOfDates(n);
+            const shown = !past and !walk.outOfDates(n) and !walk.outOfParents(n);
             if (shown) try walk.ordered.append(walk.gpa, commitOf(n));
             walk.taken = null;
             if (shown) return true;

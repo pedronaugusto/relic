@@ -125,6 +125,7 @@ test {
         _ = @import("discover/directory.zig");
         _ = @import("codec/ewah.zig");
         _ = @import("text/ere.zig");
+        _ = @import("text/line_pattern.zig");
         _ = @import("text/percent.zig");
         _ = @import("text/urlmatch.zig");
         _ = @import("text/decimal.zig");
@@ -281,6 +282,7 @@ test {
         _ = @import("patch/range_diff_test.zig");
         _ = @import("pretty/refs_test.zig");
         _ = @import("pretty/pretty_test.zig");
+        _ = @import("pretty/filter_test.zig");
         _ = @import("object/trailer_test.zig");
         _ = @import("repo/safe_test.zig");
         _ = @import("wire/hidden.zig");

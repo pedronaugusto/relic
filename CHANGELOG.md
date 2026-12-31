@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `pretty.filter`: the commits `git log` shows by `--author`, `--committer` and `--grep`, with `--all-match`, `--invert-grep`, `-i`, `-E` and `-F`, under the mailmap and in the log's encoding, and `-P` through the caller's matcher.
+- `rev_walk.Walk.min_parents` and `rev_walk.Walk.max_parents`: `--min-parents`, `--max-parents`, `--merges` and `--no-merges`.
+
 ## [0.33.0] - 2026-12-31
 
 ### Breaking
