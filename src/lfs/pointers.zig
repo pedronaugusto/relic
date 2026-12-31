@@ -15,7 +15,6 @@ const odb_mod = core.odb;
 const repo_mod = core.repo;
 const rev_walk = core.walk.engine;
 const lfs = @import("lfs.zig");
-const Object = @import("transfer.zig").Object;
 
 const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
@@ -24,6 +23,19 @@ const Repository = repo_mod.Repository;
 pub const Error = object_walk.Error || repo_mod.Error || odb_mod.PeelError || rev_walk.Error || diff_mod.Error || error{
     /// A tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
+};
+
+/// An object to move.
+pub const Object = struct {
+    oid: [64]u8,
+    size: u64,
+    /// A path the object is at, for a message. Borrowed.
+    name: []const u8 = "",
+
+    /// The object a pointer names.
+    pub fn of(p: lfs.Pointer, name: []const u8) Object {
+        return .{ .oid = p.oid, .size = p.size, .name = name };
+    }
 };
 
 /// An LFS object, as a pointer names it.

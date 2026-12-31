@@ -331,7 +331,10 @@ test "a linked worktree keeps its objects, also once its folder is gone" {
         var made = try r.planIn(io, side, .{});
         defer made.deinit();
         try testing.expectEqual(0, made.objects.len);
-        try testing.expectEqual(2, made.kept.get(.head).objects);
+        // What this one's `HEAD` names, and what `main` does, which is read
+        // before the main worktree's `HEAD`.
+        try testing.expectEqual(1, made.kept.get(.head).objects);
+        try testing.expectEqual(1, made.kept.get(.ref).objects);
     }
     const first = try r.d.readFileAlloc(io, admin ++ "HEAD", gpa, .unlimited);
     defer gpa.free(first);

@@ -17,7 +17,6 @@ const odb_mod = @import("../odb/odb.zig");
 const color = @import("../config/color.zig");
 const ctype = @import("../text.zig").ctype;
 const whitespace = @import("../text.zig").whitespace;
-const attributes = @import("../patterns.zig").attributes;
 const diff = @import("diff.zig");
 const driver_mod = @import("driver.zig");
 const input = @import("input.zig");

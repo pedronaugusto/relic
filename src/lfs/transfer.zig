@@ -103,22 +103,11 @@ pub const Error = error{
 } || custom.Error || lfsapi.Error || lfs.Store.InstallError || lfs.Store.OpenError || Io.ConcurrentError ||
     Io.File.ReadPositionalError || Io.File.WritePositionalError || Io.File.SetLengthError;
 
-/// An object to move.
-pub const Object = struct {
-    oid: [64]u8,
-    size: u64,
-    /// A path the object is at, for a message. Borrowed.
-    name: []const u8 = "",
+pub const Object = lfs_pointers.Object;
 
-    /// The object a pointer names.
-    pub fn of(p: lfs.Pointer, name: []const u8) Object {
-        return .{ .oid = p.oid, .size = p.size, .name = name };
-    }
-
-    fn asPointer(o: Object) lfs.Pointer {
-        return .{ .oid = o.oid, .size = o.size };
-    }
-};
+fn asPointer(o: Object) lfs.Pointer {
+    return .{ .oid = o.oid, .size = o.size };
+}
 
 /// What happened to one object.
 pub const Result = struct {
@@ -539,7 +528,7 @@ pub fn present(gpa: Allocator, io: Io, server: *lfsapi.Server, objects: []const 
         var remote = try LocalRemote.open(gpa, io, endpoint);
         defer remote.deinit(io);
         if (try sameStore(io, server.store(), &remote.lfs.store)) return out;
-        for (objects, out) |o, *is| is.* = try remote.lfs.store.contains(io, &o.asPointer());
+        for (objects, out) |o, *is| is.* = try remote.lfs.store.contains(io, &asPointer(o));
         return out;
     }
 
@@ -858,7 +847,7 @@ fn runTransfers(io: Io, server: *lfsapi.Server, operation: lfsapi.Operation, obj
     try missing_here.resize(arena, outcome.results.len);
     const references: []const []const u8 = if (operation == .download) try referenceDirs(arena, io, store, server.alternates.paths) else &.{};
     for (outcome.results, 0..) |*r, i| {
-        const pointer = Object.asPointer(.{ .oid = r.oid, .size = r.size });
+        const pointer = asPointer(.{ .oid = r.oid, .size = r.size });
         var here = try store.contains(io, &pointer);
         if (!here and r.size != 0) here = try fromReference(io, store, references, &pointer);
         missing_here.items[i] = !here;

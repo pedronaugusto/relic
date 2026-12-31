@@ -152,8 +152,10 @@ pub const Walk = struct {
     /// `--parents`, `--graph`: with `paths`, the commits that `treesame`
     /// marks do not come, and `Commit.parents` are the nearest ones that do,
     /// so that those shown are joined to each other. A merge joining two
-    /// lines that matter comes though the paths are the same in it. Every
-    /// commit is loaded before the first one comes.
+    /// lines that matter comes though the paths are the same in it. In date
+    /// order each parent's line is read on to the commit shown before the
+    /// next commit is taken, so one with a skewed date may come before a
+    /// child, as in git.
     rewrite_parents: bool = false,
     /// `--ancestry-path=<commit>`, each commit given: only these, the
     /// commits that reach one of them and the commits one of them reaches,
@@ -192,8 +194,15 @@ pub const Walk = struct {
     prepared: bool = false,
     /// What `prepare` opened to read the commits through.
     reader: ?commit_mod.Reader = null,
+    /// Whether every commit was found before the first one came: git's
+    /// `limited`.
+    limited: bool = false,
     /// What is met and not taken yet, newest first.
     queue: Queue = .empty,
+    /// What reading a parent's line on met, which goes to `queue` together.
+    ahead: Queue = .empty,
+    /// How many parents of the commit being shown have been read on.
+    read_on: usize = 0,
     seq: u64 = 0,
     /// The commit taken from the queue whose parents are not all met: a
     /// step that failed goes on from it.
@@ -251,6 +260,7 @@ pub const Walk = struct {
         walk.clearNodes();
         walk.nodes.deinit(walk.gpa);
         walk.queue.deinit(walk.gpa);
+        walk.ahead.deinit(walk.gpa);
         walk.ordered.deinit(walk.gpa);
         walk.pending.deinit(walk.gpa);
         if (walk.reader) |*reader| reader.deinit();
@@ -335,16 +345,16 @@ pub const Walk = struct {
         return if (walk.exclude_first_parent_only and parents.len > 1) parents[0..1] else parents;
     }
 
-    /// Put a commit in the date queue, unless it was there before.
-    fn enqueue(walk: *Walk, n: *Node) Allocator.Error!void {
+    /// Put a commit in a date queue, unless it was in one before.
+    fn enqueue(walk: *Walk, n: *Node, queue: *Queue) Allocator.Error!void {
         if (n.seen) return;
-        try walk.queue.push(walk.gpa, .{ .node = n, .seq = walk.seq });
+        try queue.push(walk.gpa, .{ .node = n, .seq = walk.seq });
         n.seen = true;
         walk.seq += 1;
     }
 
-    /// `process_parents`, into the date queue.
-    fn processParents(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
+    /// `process_parents`, into a date queue.
+    fn processParents(walk: *Walk, io: Io, n: *Node, queue: *Queue) ErrorNamespace.Error!void {
         if (n.added) return;
         n.added = true;
         errdefer n.added = false;
@@ -366,7 +376,7 @@ pub const Walk = struct {
                 else => |e| return e,
             };
             if (n.uninteresting and p.parents.len != 0) try walk.markParentsUninteresting(p);
-            try walk.enqueue(p);
+            try walk.enqueue(p, queue);
             if (walk.first_parent and !n.uninteresting) break;
             if (walk.exclude_first_parent_only and n.uninteresting) break;
         }
@@ -495,13 +505,15 @@ pub const Walk = struct {
         walk.position = 0;
         walk.clearNodes();
         walk.queue.clearRetainingCapacity();
+        walk.ahead.clearRetainingCapacity();
+        walk.read_on = 0;
+        walk.limited = false;
         walk.seq = 0;
         walk.taken = null;
         if (walk.reader) |*reader| reader.deinit();
         walk.reader = null;
         walk.reader = try commit_mod.Reader.open(io, walk.db, walk.graph);
 
-        var limited = false;
         for (walk.ancestry_path) |oid| (try walk.nodeOf(oid)).ancestry = true;
         for (walk.pending.items) |given| {
             const n = try walk.nodeOf(given.oid);
@@ -511,17 +523,16 @@ pub const Walk = struct {
                 n.uninteresting = true;
                 n.bottom = true;
                 try walk.markParentsUninteresting(n);
-                limited = true;
+                walk.limited = true;
             }
-            try walk.enqueue(n);
+            try walk.enqueue(n, &walk.queue);
         }
 
-        if (walk.ancestry_path.len != 0) limited = true;
+        if (walk.ancestry_path.len != 0) walk.limited = true;
         // A topological order is git's limited walk where no commit-graph
         // gives generation numbers, the one walk both have.
-        if (walk.sorting() != .date) limited = true;
-        if (walk.joinsShown()) limited = true;
-        if (limited) {
+        if (walk.sorting() != .date) walk.limited = true;
+        if (walk.limited) {
             try walk.limit(io);
         } else if (walk.reverse) {
             while (try walk.advance(io)) {}
@@ -546,7 +557,7 @@ pub const Walk = struct {
             if (walk.max_age) |age| if (n.time < age) {
                 n.uninteresting = true;
             };
-            try walk.processParents(io, n);
+            try walk.processParents(io, n, &walk.queue);
             if (n.uninteresting) {
                 try walk.markParentsUninteresting(n);
                 // `still_interesting`.
@@ -577,7 +588,7 @@ pub const Walk = struct {
             if (n.uninteresting or (n.simplified != null and n.simplified != n) or walk.outOfParents(n)) continue;
             if (walk.joinsShown()) {
                 if (n.treesame and !walk.joinsLines(n)) continue;
-                try walk.rewriteParents(n);
+                try walk.rewriteParents(io, n);
             }
             walk.ordered.appendAssumeCapacity(commitOf(n));
         }
@@ -819,12 +830,23 @@ pub const Walk = struct {
     }
 
     /// git's `rewrite_parents`: in place of each parent the nearest commit
-    /// shown, once.
-    fn rewriteParents(walk: *Walk, n: *Node) Allocator.Error!void {
+    /// shown, once. In a walk that is not limited each parent's line is read
+    /// on until then, and what that met is queued after it, newest first.
+    fn rewriteParents(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
         var kept: std.ArrayList(Oid) = .empty;
         errdefer kept.deinit(walk.gpa);
-        for (n.parents) |parent| {
-            const shown = walk.nearestShown(parent) orelse continue;
+        for (n.parents, 1..) |parent, place| {
+            const nearest = try walk.nearestShown(io, parent);
+            // After an error the lines read on before it are queued already.
+            if (place > walk.read_on) {
+                try walk.queue.ensureUnusedCapacity(walk.gpa, walk.ahead.count());
+                while (walk.ahead.pop()) |met| {
+                    walk.queue.push(walk.gpa, .{ .node = met.node, .seq = walk.seq }) catch unreachable; // unreachable: its room is reserved above
+                    walk.seq += 1;
+                }
+                walk.read_on = place;
+            }
+            const shown = nearest orelse continue;
             for (kept.items) |oid| {
                 if (oid.eql(shown)) break;
             } else try kept.append(walk.gpa, shown);
@@ -832,13 +854,16 @@ pub const Walk = struct {
         const parents = try kept.toOwnedSlice(walk.gpa);
         walk.gpa.free(n.parents);
         n.parents = parents;
+        walk.read_on = 0;
     }
 
     /// git's `rewrite_one`: `null` where the paths are the same back to a
     /// commit without parents.
-    fn nearestShown(walk: *const Walk, from: Oid) ?Oid {
+    fn nearestShown(walk: *Walk, io: Io, from: Oid) ErrorNamespace.Error!?Oid {
         var at = from;
         while (walk.nodes.get(OidKey.of(at))) |n| {
+            try io.checkCancel();
+            if (!walk.limited) try walk.processParents(io, n, &walk.ahead);
             if (n.uninteresting or !n.treesame) return at;
             if (n.parents.len == 0) return null;
             at = walk.oneRelevantParent(n) orelse return at;
@@ -868,9 +893,14 @@ pub const Walk = struct {
             const n = walk.taken orelse if (walk.queue.pop()) |q| q.node else return false;
             walk.taken = n;
             const past = if (walk.max_age) |age| n.time < age else false;
-            if (!past) try walk.processParents(io, n);
-            const shown = !past and !walk.outOfDates(n) and !walk.outOfParents(n);
-            if (shown) try walk.ordered.append(walk.gpa, commitOf(n));
+            if (!past) try walk.processParents(io, n, &walk.queue);
+            const between = walk.joinsShown() and n.treesame and !walk.joinsLines(n);
+            const shown = !past and !between and !walk.outOfDates(n) and !walk.outOfParents(n);
+            if (shown) {
+                try walk.ordered.ensureUnusedCapacity(walk.gpa, 1);
+                if (walk.joinsShown()) try walk.rewriteParents(io, n);
+                walk.ordered.appendAssumeCapacity(commitOf(n));
+            }
             walk.taken = null;
             if (shown) return true;
         }

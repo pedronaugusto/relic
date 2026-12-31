@@ -62,8 +62,9 @@ pub const Unread = struct {
     buffer: [512]u8 = undefined,
     len: usize = 0,
 
-    /// The ref, the log or the index, a worktree's after its directory
-    /// under the repository's own; empty where it was none of them.
+    /// The ref, `the log of` a ref or the index, a worktree's after its
+    /// directory under the repository's own; empty where it was none of
+    /// them.
     pub fn name(u: *const Unread) []const u8 {
         return u.buffer[0..u.len];
     }
@@ -536,12 +537,12 @@ const Needs = struct {
         try n.index(store, admin);
         try n.mark(.index);
 
-        n.name(admin, "refs/stash");
+        n.name(admin, refs_mod.names.stash);
         {
-            var log = try store.readLog(n.gpa, io, "refs/stash");
+            var log = try store.readLog(n.gpa, io, refs_mod.names.stash);
             defer log.deinit();
             for (log.entries) |entry| try n.stash(entry.new);
-            if (try store.resolve(n.a, io, "refs/stash")) |top| try n.stash(top.oid);
+            if (try store.resolve(n.a, io, refs_mod.names.stash)) |top| try n.stash(top.oid);
         }
         try n.mark(.stash);
 
@@ -603,7 +604,7 @@ const Needs = struct {
                 if (try store.resolve(n.a, io, entry.name)) |to| try n.setAside(entry.name, to.oid);
             }
         }
-        for ([_][]const u8{ "MERGE_HEAD", "rebase-apply/autostash", "rebase-apply/orig-head", "rebase-merge/autostash", "rebase-merge/orig-head" }) |file| {
+        for ([_][]const u8{ refs_mod.names.Special.merge_head.name(), "rebase-apply/autostash", "rebase-apply/orig-head", "rebase-merge/autostash", "rebase-merge/orig-head" }) |file| {
             n.name(admin, file);
             const text = (fs.readFileAlloc(n.gpa, io, store.gitDir(), file, refs_mod.SpecialRefs.max_bytes) catch |err| switch (err) {
                 error.NotDir => continue,
@@ -629,9 +630,9 @@ const Needs = struct {
     /// Every entry of every worktree's logs whose object is still there.
     fn logs(n: *Needs) Error!void {
         const store = n.repo.refStore();
-        n.name("", "logs/");
+        n.name("", "the logs");
         for (try store.logNames(n.gpa, n.a, n.io, .{ .every_worktree = true })) |log_name| {
-            n.name("logs/", log_name);
+            n.name("the log of ", log_name);
             var log = try store.readLog(n.gpa, n.io, log_name);
             defer log.deinit();
             for (log.entries) |entry| for ([_]Oid{ entry.old, entry.new }) |oid| {

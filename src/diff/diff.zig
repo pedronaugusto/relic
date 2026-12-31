@@ -1628,7 +1628,8 @@ pub const UnifiedInputs = struct {
     /// are shown, a hunk for each range that something in it changed, which
     /// holds the whole range and no context beside it. The ranges are in
     /// order, no two touching, and name their last line, as
-    /// `rev_walk.line_log.Entry.lines` has them.
+    /// `rev_walk.line_log.Entry.lines` has them. A file renamed or copied
+    /// has both its names and, as from git, no line that says it was.
     lines: []const PathLines = &.{},
 };
 
@@ -2046,7 +2047,7 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
 
     const old_oid = if (old) |e| e.oid else Oid.zero(db.objectFormat());
     const new_oid = if (new) |e| e.oid else Oid.zero(db.objectFormat());
-    const header: Header = .{ .old_name = old_name, .new_name = new_name, .old_path = old_path, .new_path = new_path, .old = old, .new = new, .change = change, .quote_fully = fully, .headers = inputs.headers };
+    const header: Header = .{ .old_name = old_name, .new_name = new_name, .old_path = old_path, .new_path = new_path, .old = old, .new = new, .change = change, .says_renamed = inputs.lines == null and (change.status == .renamed or change.status == .copied), .quote_fully = fully, .headers = inputs.headers };
     if (old_oid.eql(new_oid)) {
         // Only the mode moved: git prints no index line and no hunks.
         return writeHeader(gpa, w, colors, header);
@@ -2112,6 +2113,9 @@ const Header = struct {
     old: ?Entry,
     new: ?Entry,
     change: Change,
+    /// Whether it says that the file was renamed or copied and how much of
+    /// it stayed, which git does not where only some lines are asked for.
+    says_renamed: bool,
     quote_fully: bool,
     /// `UnifiedInputs.headers`, those filed under the change's path written.
     headers: []const PathHeader,
@@ -2139,7 +2143,7 @@ fn writeHeader(gpa: Allocator, w: *Io.Writer, colors: ?*const Colors, h: Header)
             try paint.writeMeta(w, colors, "old mode {s}", .{old.?.mode.text(&old_mode_buf)});
             try paint.writeMeta(w, colors, "new mode {s}", .{new.?.mode.text(&new_mode_buf)});
         }
-        if (change.status == .renamed or change.status == .copied) {
+        if (h.says_renamed) {
             const word = if (change.status == .renamed) "rename" else "copy";
             try paint.writeMeta(w, colors, "similarity index {d}%", .{change.similarity});
             const from = try labels.quoteTwo(gpa, "", old_path, fully);
@@ -2159,7 +2163,7 @@ fn writeHeader(gpa: Allocator, w: *Io.Writer, colors: ?*const Colors, h: Header)
 fn mustShowHeader(h: Header) bool {
     const old = h.old orelse return true;
     const new = h.new orelse return true;
-    if (old.mode != new.mode or h.change.status == .renamed or h.change.status == .copied) return true;
+    if (old.mode != new.mode or h.says_renamed) return true;
     return hasHeaders(h.headers, h.change);
 }
 
