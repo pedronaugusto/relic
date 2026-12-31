@@ -16,16 +16,13 @@ const testing = std.testing;
 /// Two repositories holding the same files: one relic's, one git-lfs's.
 const Twin = struct {
     io: Io,
-    env: std.process.Environ.Map,
     ours: testgit.Repo,
     theirs: testgit.Repo,
 
     fn init(gpa: std.mem.Allocator, io: Io, files: []const [2][]const u8) !Twin {
-        var env = try testgit.isolatedEnviron(gpa, testgit.no_home);
-        errdefer env.deinit();
-        try testlfs.requireGitLfs(gpa, io, &env);
         var ours = try testgit.Repo.init(gpa, io, &.{});
         errdefer ours.deinit();
+        try testlfs.requireGitLfs(gpa, io, &ours.isolated.?);
         var theirs = try testgit.Repo.init(gpa, io, &.{});
         errdefer theirs.deinit();
         for ([_]*testgit.Repo{ &ours, &theirs }) |r| {
@@ -33,20 +30,19 @@ const Twin = struct {
             try r.exec(io, &.{ "add", "-A" });
             try r.exec(io, &.{ "commit", "-q", "--allow-empty", "-m", "files" });
         }
-        return .{ .io = io, .env = env, .ours = ours, .theirs = theirs };
+        return .{ .io = io, .ours = ours, .theirs = theirs };
     }
 
     fn deinit(t: *Twin) void {
         t.ours.deinit();
         t.theirs.deinit();
-        t.env.deinit();
     }
 
     fn lfs(t: *Twin, args: []const []const u8) ![]u8 {
         const gpa = t.ours.gpa;
         const whole = try std.mem.concat(gpa, []const u8, &.{ &.{"lfs"}, args });
         defer gpa.free(whole);
-        return testlfs.git(gpa, t.io, t.theirs.dir, &t.env, whole, true);
+        return testlfs.git(gpa, t.io, t.theirs.dir, &t.theirs.isolated.?, whole, true);
     }
 
     fn expectSame(t: *Twin, path: []const u8) !void {
@@ -97,7 +93,7 @@ test "patterns are tracked and untracked as git-lfs writes them" {
             if (step.untrack) {
                 gpa.free(try lfstrack.untrack(gpa, io, &repo, step.patterns, ""));
             } else {
-                var tracked = try lfstrack.track(gpa, io, &repo, step.patterns, .{ .lockable = step.lockable, .filenames = step.filenames, .environ = &t.env });
+                var tracked = try lfstrack.track(gpa, io, &repo, step.patterns, .{ .lockable = step.lockable, .filenames = step.filenames, .environ = &t.ours.isolated.? });
                 tracked.deinit();
             }
             try t.expectSame(".gitattributes");
@@ -144,15 +140,13 @@ test "the patterns listed are the ones git-lfs lists" {
 test "what else a file says stays: blank lines, endings, other attributes" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var env = try testgit.isolatedEnviron(gpa, testgit.no_home);
-    defer env.deinit();
     var r = try testgit.Repo.init(gpa, io, &.{});
     defer r.deinit();
     try r.writeFile(io, ".gitattributes", "# note\r\n\n*.psd linguist-vendored text\n\n*.old filter=lfs diff=lfs merge=lfs -text eol=lf\r\n[attr]big filter=lfs\n*.mac big\n*.two filter=lfs\n*.two -filter\n");
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
 
-    var tracked = try lfstrack.track(gpa, io, &repo, &.{ "*.psd", "*.mac", "*.two" }, .{ .environ = &env });
+    var tracked = try lfstrack.track(gpa, io, &repo, &.{ "*.psd", "*.mac", "*.two" }, .{ .environ = &r.isolated.? });
     defer tracked.deinit();
     // The macro tracks its pattern already; the later of two lines did not.
     try testing.expectEqualSlices(bool, &.{ true, false, true }, tracked.written);
@@ -173,13 +167,13 @@ test "files a pattern reaches are read again, and lockable ones are read-only" {
     defer repo.deinit(io);
     gpa.free(try t.lfs(&.{ "track", "--lockable", "*.psd" }));
     {
-        var tracked = try lfstrack.track(gpa, io, &repo, &.{"*.psd"}, .{ .lockable = .lockable, .environ = &t.env });
+        var tracked = try lfstrack.track(gpa, io, &repo, &.{"*.psd"}, .{ .lockable = .lockable, .environ = &t.ours.isolated.? });
         defer tracked.deinit();
         try testing.expectEqual(2, tracked.files);
     }
     try expectWritable(&t, &.{ .{ "a.psd", false }, .{ "sub/b.psd", false }, .{ "c.txt", true } });
     gpa.free(try t.lfs(&.{ "track", "--not-lockable", "*.psd" }));
-    var tracked = try lfstrack.track(gpa, io, &repo, &.{"*.psd"}, .{ .lockable = .not_lockable, .environ = &t.env });
+    var tracked = try lfstrack.track(gpa, io, &repo, &.{"*.psd"}, .{ .lockable = .not_lockable, .environ = &t.ours.isolated.? });
     defer tracked.deinit();
     try expectWritable(&t, &.{ .{ "a.psd", true }, .{ "sub/b.psd", true }, .{ "c.txt", true } });
 }
@@ -194,17 +188,15 @@ fn expectWritable(t: *Twin, files: []const struct { []const u8, bool }) !void {
 test "a pattern no line can carry and a file git would not read are refused" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var env = try testgit.isolatedEnviron(gpa, testgit.no_home);
-    defer env.deinit();
     var r = try testgit.Repo.init(gpa, io, &.{});
     defer r.deinit();
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
     for ([_][]const u8{ "", "./", "a\nb filter=other", "a\tb" }) |pattern| {
-        try testing.expectError(error.InvalidLfsPattern, lfstrack.track(gpa, io, &repo, &.{pattern}, .{ .environ = &env }));
+        try testing.expectError(error.InvalidLfsPattern, lfstrack.track(gpa, io, &repo, &.{pattern}, .{ .environ = &r.isolated.? }));
     }
     for ([_][]const u8{ "..", "a/../..", "/abs", ".git", "a//b" }) |directory| {
-        try testing.expectError(error.InvalidAttributesFile, lfstrack.track(gpa, io, &repo, &.{"*.x"}, .{ .directory = directory, .environ = &env }));
+        try testing.expectError(error.InvalidAttributesFile, lfstrack.track(gpa, io, &repo, &.{"*.x"}, .{ .directory = directory, .environ = &r.isolated.? }));
     }
     try r.writeFile(io, ".gitattributes/inside", "");
     try testing.expectError(error.InvalidAttributesFile, lfstrack.untrack(gpa, io, &repo, &.{"*.x"}, ""));

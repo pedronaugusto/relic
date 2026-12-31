@@ -904,6 +904,8 @@ are relic's types, a `relic.repo.Repository` among them. Its namespaces:
 | `hooks` | The work of the hooks `git lfs install` writes, done in process, so a repository set up by git-lfs works on a machine that has no git-lfs. |
 | `push` | What git-lfs's pre-push hook does, done in process by a push: other people's locks checked, and the LFS objects the pushed commits point at uploaded, before any ref is sent. |
 | `locks` | Locks on paths, held on a remote's LFS server: git-lfs's locking API, the read-only working files it keeps for paths marked `lockable`, and the check a push makes against other people's locks. |
+| `files` | `list` — `git lfs ls-files`: the files of the checkout, of a commit or of a history that are kept in LFS, and whether each one's content is in the working tree and in the store. |
+| `fsck` | `check` — `git lfs fsck`: objects missing, corrupt or of another size, and files that should be pointers and are not, or are not written as git-lfs writes one. |
 | `track` | `track`, `untrack` and `list` — `git lfs track` and `git lfs untrack`: which patterns the attributes files keep in LFS, written byte for byte as git-lfs writes them, with every other line of the file left as it is. |
 | `transfer` | Moving LFS objects between this repository's store and a remote's, as git-lfs moves them: the batch API and the basic transfer adapter. |
 | `custom` | Custom transfer adapters: `lfs.customtransfer.<name>`, the programs git-lfs hands its transfers to, one line of JSON each way. |

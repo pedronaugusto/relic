@@ -37,6 +37,9 @@ test {
         _ = @import("lfs/clone.zig");
         _ = @import("lfs/filter.zig");
         _ = @import("lfs/locks.zig");
+        _ = @import("lfs/files.zig");
+        _ = @import("lfs/fsck.zig");
+        _ = @import("lfs/pointers.zig");
         _ = @import("lfs/track.zig");
         _ = @import("lfs/transfer.zig");
         _ = @import("lfs/netrc.zig");
@@ -48,6 +51,8 @@ test {
         _ = @import("lfs/transfer_test.zig");
         _ = @import("lfs/locks_test.zig");
         _ = @import("lfs/track_test.zig");
+        _ = @import("lfs/files_test.zig");
+        _ = @import("lfs/fsck_test.zig");
         _ = @import("lfs/guarantees_test.zig");
         _ = @import("lfs/json_test.zig");
         _ = @import("lfs/push_test.zig");

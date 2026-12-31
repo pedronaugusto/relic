@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.pickaxe`: the changes of a diff that `-S`, `-G` and `--find-object` find, with `--pickaxe-regex`, `--pickaxe-all`, `-i` and `--text`, and the ones `--diff-filter` keeps by their status.
 - `rev_walk.Walk.min_parents` and `rev_walk.Walk.max_parents`: `--min-parents`, `--max-parents`, `--merges` and `--no-merges`.
 - `relic_lfs.track`: `git lfs track` and `git lfs untrack`, with `--lockable`, `--not-lockable` and `--filename`, and the patterns the attributes files keep in LFS. Blank lines and what else a line says stay, where git-lfs drops them.
+- `relic_lfs.files`: `git lfs ls-files`, of the checkout, a commit, a history or a range, with `--deleted`, `--include` and `--exclude`.
+- `relic_lfs.fsck`: `git lfs fsck`, of the objects and of the pointers. It moves a corrupt object aside only when asked to, and reports a pointer that says another size than its object has.
 - `relic_lfs.locks.allowWrites`: files that are lockable no more made writable.
 - `worktree.attributes.Line.parse`, `worktree.attributes.Attrs.expand` and `worktree.attributes.Rule.text`: one line of an attributes file, what it comes to with its macros, and its pattern as written.
 
