@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-31
+
 ### Breaking
 
 - `relic_lfs.api.Endpoint.localPath` is gone: `relic_lfs.api.Endpoint.local_path` is the path itself, and `relic_lfs.api.Endpoint.isLocal` goes by it. Migration: read the field; set it beside `url` in an endpoint made by hand.
@@ -3001,7 +3003,8 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.32.1...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/pedronaugusto/relic/compare/v0.32.1...v0.33.0
 [0.32.1]: https://github.com/pedronaugusto/relic/compare/v0.32.0...v0.32.1
 [0.32.0]: https://github.com/pedronaugusto/relic/compare/v0.31.2...v0.32.0
 [0.31.2]: https://github.com/pedronaugusto/relic/compare/v0.31.1...v0.31.2
