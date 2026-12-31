@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 
 const core = @import("relic_core");
+const fs = core.fs.engine;
 const hash = core.hash;
 const repo_mod = core.repo;
 const lfs = @import("lfs.zig");
@@ -120,6 +121,10 @@ test "the files listed are the ones git-lfs lists, in the checkout, a commit, a 
     // The index ahead of HEAD, a file changed, one gone, and an object that
     // is not in the store.
     try f.r.writeFile(io, "staged.dat", "staged");
+    // Older than the index: git-lfs runs `git diff-index`, which reads a file
+    // of the index's own second through the filter again, and so puts its
+    // object back while the two listings are made.
+    try fs.setTimestamps(io, f.r.dir, "staged.dat", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
     try f.git(&.{ "add", "staged.dat" });
     try f.r.writeFile(io, "n.dat", "of another size");
     try f.r.dir.deleteFile(io, "a.dat");
