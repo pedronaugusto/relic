@@ -202,6 +202,12 @@ an entry and what is below it, already formatted, beside its lines; the formats
 and the diff know nothing of it. Joining commits over the ones a pathspec leaves
 out is the walk's, Walk.rewrite_parents, as git's is.
 
+How much of a history some paths leave is one choice, Walk.history, and not
+git's flags, of which each implies others: the simplified merges come joined and
+in topological order because nothing else has a meaning. Which merge parents add
+nothing is asked of the history as it is simplified so far, in memory, and a
+merge is compared with each parent once, while it is walked.
+
 A line log is rev_walk's, because it walks commits, and it writes nothing: each
 entry has the commit's changes and the lines as that commit has them, and
 diff.unified takes both. The lines are an input of the patch, not an option,

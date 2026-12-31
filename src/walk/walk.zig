@@ -64,6 +64,23 @@ pub const Sort = enum {
     date_order,
 };
 
+/// How much of the history `Walk.paths` leaves.
+pub const History = enum {
+    /// git's default: a merge the same as one of its parents that matter
+    /// goes on along that parent alone, which is enough to say how the paths
+    /// came to be what they are.
+    simplified,
+    /// `--full-history`: every parent of a merge is walked, so that a change
+    /// a merge left behind comes too.
+    full,
+    /// `--simplify-merges`: the full history, less each merge parent that
+    /// adds nothing: one that another parent reaches, or that comes down to a
+    /// root the paths are not in. The commits come as `Walk.rewrite_parents`
+    /// gives them, in topological order where `Walk.sort` is `date`, and every
+    /// one is loaded before the first comes.
+    simplified_merges,
+};
+
 /// One commit, with what the walk needed from it.
 pub const Commit = struct {
     oid: Oid,
@@ -127,7 +144,11 @@ pub const Walk = struct {
     /// is marked `treesame`, and a merge the same as one of the parents
     /// that matter -- one not reached from a hidden commit, or one given
     /// hidden -- has that parent alone, so the others are not walked.
+    /// `history` asks for more.
     paths: ?*const pathspec.Pathspec = null,
+    /// How much of the history `paths` leaves. An `ancestry_path` walks the
+    /// full one whatever this says, as git's option does.
+    history: History = .simplified,
     /// `--parents`, `--graph`: with `paths`, the commits that `treesame`
     /// marks do not come, and `Commit.parents` are the nearest ones that do,
     /// so that those shown are joined to each other. A merge joining two
@@ -198,6 +219,18 @@ pub const Walk = struct {
         /// One of `ancestry_path`, or reached from one through commits
         /// walked: git's `ANCESTRY_PATH`.
         ancestry: bool = false,
+        /// For a merge in the full history, whether the paths are the same as
+        /// in each parent: git's `treesame_state`. Empty for any other.
+        same: []bool = &.{},
+        /// What `simplifyMerges` found this commit comes down to, itself
+        /// where it stays.
+        simplified: ?*Node = null,
+        /// How many wanted commits were simplified up to it, which is more
+        /// for a commit than for its parents; 0 for a hidden one.
+        rank: usize = 0,
+        /// The commit-graph's corrected date, the greatest there is without
+        /// one, as git holds it.
+        generation: u64 = std.math.maxInt(u64),
     };
 
     const Queued = struct { node: *Node, seq: u64 };
@@ -228,6 +261,7 @@ pub const Walk = struct {
         var it = walk.nodes.valueIterator();
         while (it.next()) |n| {
             walk.gpa.free(n.*.parents);
+            walk.gpa.free(n.*.same);
             walk.gpa.destroy(n.*);
         }
         walk.nodes.clearRetainingCapacity();
@@ -275,10 +309,11 @@ pub const Walk = struct {
     /// `repo_parse_commit`: the parents and the date.
     fn parse(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
         if (n.parsed) return;
-        const followed = try walk.reader.?.read(walk.gpa, io, n.oid);
-        n.parents = followed.parents;
-        n.time = followed.time;
-        n.tree = followed.tree;
+        const read = try walk.reader.?.read(walk.gpa, io, n.oid);
+        n.parents = read.parents;
+        n.time = read.time;
+        n.tree = read.tree;
+        n.generation = read.generation orelse std.math.maxInt(u64);
         n.parsed = true;
     }
 
@@ -337,13 +372,38 @@ pub const Walk = struct {
         }
     }
 
-    /// `try_to_simplify_commit` with git's default simplification, for
-    /// `paths`.
+    /// Whether every parent of a merge is walked.
+    fn walksEveryParent(walk: *const Walk) bool {
+        return walk.history != .simplified or walk.ancestry_path.len != 0;
+    }
+
+    /// Whether the commits shown are joined to each other.
+    fn joinsShown(walk: *const Walk) bool {
+        return walk.paths != null and (walk.rewrite_parents or walk.history == .simplified_merges);
+    }
+
+    /// The order the commits come in.
+    fn sorting(walk: *const Walk) Sort {
+        return if (walk.sort == .date and walk.history == .simplified_merges) .topological else walk.sort;
+    }
+
+    fn sameAsEmpty(walk: *Walk, io: Io, n: *const Node) ErrorNamespace.Error!bool {
+        return simplify.sameWithin(walk.gpa, io, walk.db, null, n.tree, .{ .paths = walk.paths.?, .max_depth = walk.db.maxTreeDepth() });
+    }
+
+    /// `try_to_simplify_commit`, for `paths`.
     fn simplifyCommit(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
         const paths = walk.paths orelse return;
         if (n.parents.len == 0) {
-            n.treesame = try simplify.sameWithin(walk.gpa, io, walk.db, null, n.tree, .{ .paths = paths, .max_depth = walk.db.maxTreeDepth() });
+            n.treesame = try walk.sameAsEmpty(io, n);
             return;
+        }
+        const full = walk.walksEveryParent();
+        if (full and n.parents.len > 1 and !walk.first_parent) {
+            const same = try walk.gpa.alloc(bool, n.parents.len);
+            @memset(same, false);
+            walk.gpa.free(n.same);
+            n.same = same;
         }
         var relevant_parents: usize = 0;
         var relevant_change = false;
@@ -359,7 +419,8 @@ pub const Walk = struct {
             if (i == 1 and walk.first_parent) break;
             try walk.parse(io, p);
             if (try simplify.sameWithin(walk.gpa, io, walk.db, p.tree, n.tree, .{ .paths = paths, .max_depth = walk.db.maxTreeDepth() })) {
-                if (!relevant) continue;
+                if (n.same.len != 0) n.same[i] = true;
+                if (full or !relevant) continue;
                 const only = try walk.gpa.alloc(Oid, 1);
                 only[0] = parent_oid;
                 walk.gpa.free(n.parents);
@@ -370,6 +431,22 @@ pub const Walk = struct {
             if (relevant) relevant_change = true else irrelevant_change = true;
         }
         if (if (relevant_parents != 0) !relevant_change else !irrelevant_change) n.treesame = true;
+    }
+
+    /// git's `update_treesame`: whether a merge is the same, asked again once
+    /// its parents, or which of them matter, have changed.
+    fn updateTreesame(walk: *const Walk, n: *Node) void {
+        if (n.parents.len < 2) return;
+        var relevant_parents: usize = 0;
+        var relevant_change = false;
+        var irrelevant_change = false;
+        for (n.parents, n.same) |parent, same| {
+            if (walk.isRelevant(parent)) {
+                relevant_parents += 1;
+                if (!same) relevant_change = true;
+            } else if (!same) irrelevant_change = true;
+        }
+        n.treesame = if (relevant_parents != 0) !relevant_change else !irrelevant_change;
     }
 
     /// Whether `min_age` or `max_age_as_filter` leaves the commit out: git's
@@ -442,8 +519,8 @@ pub const Walk = struct {
         if (walk.ancestry_path.len != 0) limited = true;
         // A topological order is git's limited walk where no commit-graph
         // gives generation numbers, the one walk both have.
-        if (walk.sort != .date) limited = true;
-        if (walk.rewrite_parents and walk.paths != null) limited = true;
+        if (walk.sorting() != .date) limited = true;
+        if (walk.joinsShown()) limited = true;
         if (limited) {
             try walk.limit(io);
         } else if (walk.reverse) {
@@ -489,17 +566,242 @@ pub const Walk = struct {
         walk.queue.clearRetainingCapacity();
 
         if (walk.ancestry_path.len != 0) try walk.limitToAncestry(io, list.items);
-        if (walk.sort != .date) try walk.sortTopologically(io, &list);
+        // A parent hidden since its merge was compared matters no more.
+        if (walk.paths != null and walk.walksEveryParent() and !walk.first_parent) {
+            for (list.items) |n| if (!n.uninteresting and !n.treesame) walk.updateTreesame(n);
+        }
+        if (walk.sorting() != .date) try walk.sortTopologically(io, &list);
+        if (walk.paths != null and walk.history == .simplified_merges) try walk.simplifyMerges(io, list.items);
         try walk.ordered.ensureTotalCapacity(walk.gpa, list.items.len);
         for (list.items) |n| {
-            if (n.uninteresting or walk.outOfParents(n)) continue;
-            if (walk.rewrite_parents and walk.paths != null) {
+            if (n.uninteresting or (n.simplified != null and n.simplified != n) or walk.outOfParents(n)) continue;
+            if (walk.joinsShown()) {
                 if (n.treesame and !walk.joinsLines(n)) continue;
                 try walk.rewriteParents(n);
             }
             walk.ordered.appendAssumeCapacity(commitOf(n));
         }
     }
+
+    /// git's `simplify_merges`: what each commit of `list`, children before
+    /// their parents, comes down to (`Node.simplified`), its parents replaced
+    /// by what they come down to, less those that add nothing.
+    fn simplifyMerges(walk: *Walk, io: Io, list: []const *Node) ErrorNamespace.Error!void {
+        var ranked: usize = 0;
+        // A commit after its parents, those not in `list` too.
+        var pending: std.ArrayList(*Node) = .empty;
+        defer pending.deinit(walk.gpa);
+        var i = list.len;
+        while (i > 0) {
+            i -= 1;
+            try pending.append(walk.gpa, list[i]);
+            while (pending.getLastOrNull()) |n| {
+                try io.checkCancel();
+                const waits = pending.items.len;
+                if (n.simplified == null) for (walk.followed(n)) |parent| {
+                    const p = try walk.nodeOf(parent);
+                    if (p.simplified == null) try pending.append(walk.gpa, p);
+                };
+                if (pending.items.len != waits) continue;
+                if (n.simplified == null) {
+                    n.simplified = try walk.simplifiesTo(io, n);
+                    if (!n.uninteresting) {
+                        ranked += 1;
+                        n.rank = ranked;
+                    }
+                }
+                _ = pending.pop();
+            }
+        }
+    }
+
+    /// The parents `simplifyMerges` replaces: none of a hidden commit's, and
+    /// the first alone under `first_parent`.
+    fn followed(walk: *const Walk, n: *const Node) []const Oid {
+        if (n.uninteresting) return &.{};
+        return if (walk.first_parent and n.parents.len > 1) n.parents[0..1] else n.parents;
+    }
+
+    /// git's `simplify_one`, once every parent followed is simplified.
+    fn simplifiesTo(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!*Node {
+        const of = walk.followed(n);
+        if (of.len == 0) return n;
+        const parents = try walk.gpa.dupe(Oid, n.parents);
+        for (parents[0..of.len]) |*parent| parent.* = (try walk.nodeOf(parent.*)).simplified.?.oid;
+        walk.gpa.free(n.parents);
+        n.parents = parents;
+        if (!walk.first_parent) {
+            try walk.dropRepeated(n);
+            if (n.parents.len > 1) try walk.dropRedundant(io, n);
+        }
+        if (n.parents.len == 0 or !n.treesame) return n;
+        const only = walk.oneRelevantParent(n) orelse return n;
+        return (try walk.nodeOf(only)).simplified orelse n;
+    }
+
+    /// git's `remove_duplicate_parents`.
+    fn dropRepeated(walk: *Walk, n: *Node) Allocator.Error!void {
+        if (n.parents.len < 2) return;
+        const dropped = try walk.gpa.alloc(bool, n.parents.len);
+        defer walk.gpa.free(dropped);
+        for (n.parents, dropped, 0..) |parent, *drop, i| drop.* = for (n.parents[0..i]) |before| {
+            if (before.eql(parent)) break true;
+        } else false;
+        // It is as much the same as it was, but where one parent is left.
+        if (try walk.dropParents(n, dropped) and n.parents.len == 1) n.treesame = n.same[0];
+        walk.forgetSame(n);
+    }
+
+    /// The merge's parents that another reaches, and those that are roots the
+    /// paths are not in, taken away: git's `mark_redundant_parents`,
+    /// `mark_treesame_root_parents` and `leave_one_treesame_to_parent`.
+    fn dropRedundant(walk: *Walk, io: Io, n: *Node) ErrorNamespace.Error!void {
+        const nodes = try walk.gpa.alloc(*Node, n.parents.len);
+        defer walk.gpa.free(nodes);
+        for (nodes, n.parents) |*p, parent| p.* = try walk.nodeOf(parent);
+        const dropped = try walk.reachedByAnother(io, nodes);
+        defer walk.gpa.free(dropped);
+        for (nodes, dropped) |p, *drop| {
+            if (p.parents.len == 0 and p.treesame) drop.* = true;
+        }
+        // Of those it is the same as one stays, the first: that it took that
+        // side is what there is to see.
+        const first_same: ?usize = for (n.same, dropped) |same, drop| {
+            if (same and !drop) break null;
+        } else for (n.same, 0..) |same, i| {
+            if (same) break i;
+        } else null;
+        if (first_same) |i| dropped[i] = false;
+        if (!try walk.dropParents(n, dropped)) return;
+        switch (n.parents.len) {
+            0 => n.treesame = try walk.sameAsEmpty(io, n),
+            1 => n.treesame = n.same[0],
+            else => if (!n.treesame) walk.updateTreesame(n),
+        }
+        walk.forgetSame(n);
+    }
+
+    /// Take the parents `dropped` marks from `n`, and what `same` says of
+    /// them; whether there was one.
+    fn dropParents(walk: *Walk, n: *Node, dropped: []const bool) Allocator.Error!bool {
+        const kept = dropped.len - std.mem.countScalar(bool, dropped, true);
+        if (kept == dropped.len) return false;
+        const parents = try walk.gpa.alloc(Oid, kept);
+        errdefer walk.gpa.free(parents);
+        const same = try walk.gpa.alloc(bool, kept);
+        var at: usize = 0;
+        for (n.parents, n.same, dropped) |parent, is_same, drop| {
+            if (drop) continue;
+            parents[at] = parent;
+            same[at] = is_same;
+            at += 1;
+        }
+        walk.gpa.free(n.parents);
+        walk.gpa.free(n.same);
+        n.parents = parents;
+        n.same = same;
+        return true;
+    }
+
+    /// A commit that is no merge any more has `treesame` alone.
+    fn forgetSame(walk: *Walk, n: *Node) void {
+        if (n.parents.len > 1) return;
+        walk.gpa.free(n.same);
+        n.same = &.{};
+    }
+
+    /// Which of `commits`, each there once, another of them reaches, along the
+    /// parents they have now: git's `reduce_heads`.
+    fn reachedByAnother(walk: *Walk, io: Io, commits: []const *Node) ErrorNamespace.Error![]bool {
+        const reached = try walk.gpa.alloc(bool, commits.len);
+        errdefer walk.gpa.free(reached);
+        @memset(reached, false);
+        // Of wanted commits none is reached from one that ranks below them
+        // all. A hidden one ranks 0, and with it there is no such floor.
+        var floor = commits[0].rank;
+        for (commits[1..]) |c| floor = @min(floor, c.rank);
+        for (commits, 0..) |one, i| {
+            if (reached[i]) continue;
+            var paint: Paint = .{ .walk = walk, .floor = floor };
+            defer paint.deinit();
+            try paint.mark(one, Paint.of_one);
+            for (commits, reached, 0..) |other, gone, j| {
+                if (j != i and !gone) try paint.mark(other, Paint.of_others);
+            }
+            try paint.run(io);
+            if (paint.marks.get(one).? & Paint.of_others != 0) reached[i] = true;
+            for (commits, reached, 0..) |other, *gone, j| {
+                if (j != i and (paint.marks.get(other) orelse 0) & Paint.of_one != 0) gone.* = true;
+            }
+        }
+        return reached;
+    }
+
+    /// git's `paint_down_to_common`: what one commit reaches and what others
+    /// do, followed until all that is left is reached by both. Wanted commits
+    /// are taken by rank, hidden ones as git takes them.
+    const Paint = struct {
+        const of_one: u2 = 1;
+        const of_others: u2 = 2;
+
+        walk: *Walk,
+        /// Commits that rank below this are not gone into.
+        floor: usize,
+        marks: std.AutoHashMapUnmanaged(*Node, u2) = .empty,
+        queue: std.PriorityQueue(Queued, void, childrenFirst) = .empty,
+        /// How many of the queue are not reached by both.
+        open: usize = 0,
+        /// What is in the queue, once each.
+        waiting: std.AutoHashMapUnmanaged(*Node, void) = .empty,
+        seq: u64 = 0,
+
+        fn childrenFirst(_: void, a: Queued, b: Queued) std.math.Order {
+            if (a.node.rank != b.node.rank) return std.math.order(b.node.rank, a.node.rank);
+            if (a.node.generation != b.node.generation) return std.math.order(b.node.generation, a.node.generation);
+            return byDate({}, a, b);
+        }
+
+        fn deinit(p: *Paint) void {
+            p.marks.deinit(p.walk.gpa);
+            p.queue.deinit(p.walk.gpa);
+            p.waiting.deinit(p.walk.gpa);
+        }
+
+        fn mark(p: *Paint, n: *Node, by: u2) Allocator.Error!void {
+            if (n.rank < p.floor) return;
+            const gpa = p.walk.gpa;
+            const held = try p.marks.getOrPutValue(gpa, n, 0);
+            const had = held.value_ptr.*;
+            const both = had | by;
+            if (both == had) return;
+            held.value_ptr.* = both;
+            if ((try p.waiting.getOrPut(gpa, n)).found_existing) {
+                // It was open, and is reached by both now.
+                p.open -= 1;
+                return;
+            }
+            errdefer _ = p.waiting.remove(n);
+            try p.queue.push(gpa, .{ .node = n, .seq = p.seq });
+            p.seq += 1;
+            if (both != of_one | of_others) p.open += 1;
+        }
+
+        fn run(p: *Paint, io: Io) ErrorNamespace.Error!void {
+            while (p.open != 0) {
+                try io.checkCancel();
+                const n = p.queue.pop().?.node;
+                _ = p.waiting.remove(n);
+                const marks = p.marks.get(n).?;
+                if (marks != of_one | of_others) p.open -= 1;
+                try p.walk.parse(io, n);
+                for (n.parents) |parent| {
+                    const above = try p.walk.nodeOf(parent);
+                    try p.walk.parse(io, above);
+                    try p.mark(above, marks);
+                }
+            }
+        }
+    };
 
     /// git's `relevant_commit`: not reached from a hidden commit, or given
     /// hidden.
@@ -539,17 +841,22 @@ pub const Walk = struct {
         while (walk.nodes.get(OidKey.of(at))) |n| {
             if (n.uninteresting or !n.treesame) return at;
             if (n.parents.len == 0) return null;
-            // git's `one_relevant_parent`.
-            at = if (walk.first_parent or n.parents.len == 1) n.parents[0] else only: {
-                var found: ?Oid = null;
-                for (n.parents) |parent| if (walk.isRelevant(parent)) {
-                    if (found != null) return at;
-                    found = parent;
-                };
-                break :only found orelse return at;
-            };
+            at = walk.oneRelevantParent(n) orelse return at;
         }
         return at;
+    }
+
+    /// git's `one_relevant_parent`: the parent a commit that is the same
+    /// stands for, `null` where more than one matters or none of several
+    /// does. `n` has a parent.
+    fn oneRelevantParent(walk: *const Walk, n: *const Node) ?Oid {
+        if (walk.first_parent or n.parents.len == 1) return n.parents[0];
+        var found: ?Oid = null;
+        for (n.parents) |parent| if (walk.isRelevant(parent)) {
+            if (found != null) return null;
+            found = parent;
+        };
+        return found;
     }
 
     /// The next commit of the queue into `ordered`, as git's unlimited walk
@@ -628,7 +935,7 @@ pub const Walk = struct {
         var queue: std.PriorityQueue(Queued, void, byDate) = .empty;
         defer queue.deinit(walk.gpa);
         var seq: u64 = 0;
-        const by_date = walk.sort == .date_order;
+        const by_date = walk.sorting() == .date_order;
         for (list.items) |n| {
             if (indegree.get(n).? != 1) continue;
             if (by_date) {

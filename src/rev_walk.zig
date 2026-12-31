@@ -13,6 +13,7 @@ pub const shallow = @import("walk.zig").shallow;
 pub const Error = @import("walk/walk.zig").Error;
 pub const GraphUse = @import("walk/walk.zig").GraphUse;
 pub const Sort = @import("walk/walk.zig").Sort;
+pub const History = @import("walk/walk.zig").History;
 pub const Commit = @import("walk/walk.zig").Commit;
 pub const Walk = @import("walk/walk.zig").Walk;
 pub const Range = @import("walk/walk.zig").Range;

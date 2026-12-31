@@ -31,6 +31,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.blame.reverse`: `git blame --reverse <commit>..<until>`, the last commit that still has each line.
 - `diff.line_range`: the text of `-L` read, `<start>,<end>` and `:<function>`.
 - `pretty.graph`: `git log --graph`, drawn beside a log's entries and their diffs, with `--graph-lane-limit`, `--graph-indent` and `log.graphColors`.
+- `rev_walk.Walk.history`: of a history of some paths the whole (`--full-history`), or the whole less the merge parents that add nothing (`--simplify-merges`).
 - `rev_walk.Walk.rewrite_parents`: `--parents` with paths, the commits shown joined to each other, as a graph of them needs.
 - `rev_walk.line_log`: `git log -L`, the commits that changed some lines of a file, followed back as they moved and through renames, with `--first-parent` and `^<commit>`; `diff.UnifiedInputs.lines` writes their patches, each range whole.
 - `diff.Options.ignore_blank_lines`, `ignored_lines` and `function_context`: `--ignore-blank-lines`, `-I<regex>` (`diff.IgnoredLines`) and `-W`, in a patch, its counts, `diff.hunks` and, for blank lines, a combined diff.
@@ -44,6 +45,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.transfer.present`: which objects a remote has, with none moved.
 - `relic_lfs.locks.allowWrites`: files that are lockable no more made writable.
 - `worktree.attributes.Line.parse`, `worktree.attributes.Attrs.expand` and `worktree.attributes.Rule.text`: one line of an attributes file, what it comes to with its macros, and its pattern as written.
+
+### Fixed
+
+- A walk with both `rev_walk.Walk.paths` and `ancestry_path` goes on along every parent of a merge, as git's does. It went on along one the merge is the same as, and left out commits of the path.
 
 ## [0.33.0] - 2026-12-31
 
