@@ -35,9 +35,7 @@ fn expectSame(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *repo_mod.Reposi
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, blame_lines.marked);
     try args.appendSlice(arena, &.{ "blame", "--root", "--line-porcelain" });
-    if (!options.follow_renames) try args.append(arena, "--no-follow");
-    if (options.ignore_all_whitespace) try args.append(arena, "-w");
-    if (options.first_parent) try args.append(arena, "--first-parent");
+    try appendHow(arena, &args, options);
     for (options.ignore) |oid| try args.appendSlice(arena, &.{ "--ignore-rev", try hexOf(arena, oid) });
     for (options.lines) |range| {
         const spec = if (range.last) |last| try arena.print("{d},{d}", .{ range.first, last }) else try arena.print("{d}", .{range.first});
@@ -66,6 +64,50 @@ fn expectSame(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *repo_mod.Reposi
         std.debug.print("\n", .{});
         return err;
     };
+}
+
+/// The options a blame and a reverse one both take.
+fn appendHow(arena: Allocator, args: *std.ArrayList([]const u8), options: blame.Options) !void {
+    if (!options.follow_renames) try args.append(arena, "--no-follow");
+    if (options.ignore_all_whitespace) try args.append(arena, "-w");
+    if (options.first_parent) try args.append(arena, "--first-parent");
+    if (options.moves) |moves| try args.append(arena, try arena.print("-M{d}", .{moves.letters}));
+    if (options.copies) |copies| {
+        const times: usize = switch (copies.from) {
+            .changed => 0,
+            .any_at_creation => 1,
+            .any => 2,
+        };
+        for (0..times) |_| try args.append(arena, "-C");
+        try args.append(arena, try arena.print("-C{d}", .{copies.letters}));
+    }
+}
+
+/// A reverse blame and git's, which marks the first commit's lines with a
+/// boundary where relic does not. Where one refuses the other does too.
+fn expectSameReverse(gpa: Allocator, io: Io, git: *testgit.Repo, repo: *repo_mod.Repository, inputs: blame.ReverseInputs, options: blame.Options) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena, blame_lines.marked);
+    try args.appendSlice(arena, &.{ "blame", "--root", "--line-porcelain" });
+    try appendHow(arena, &args, options);
+    try args.appendSlice(arena, &.{ "--reverse", try arena.print("{s}..{s}", .{ try hexOf(arena, inputs.commit), try hexOf(arena, inputs.until) }), "--", inputs.path });
+    errdefer {
+        std.debug.print("git", .{});
+        for (args.items) |arg| std.debug.print(" {s}", .{arg});
+        std.debug.print("\n", .{});
+    }
+    var got = blame.reverse(gpa, io, repo.objectDatabase(), inputs, options) catch |err| {
+        if (err != error.NotOnFirstParentChain) return err;
+        return expect.failure(error.GitFailed, git.run(io, args.items));
+    };
+    defer got.deinit();
+    const porcelain = try git.run(io, args.items);
+    defer gpa.free(porcelain);
+    const wanted = try std.mem.replaceOwned(u8, arena, try blame_lines.ofPorcelain(arena, porcelain), " boundary\n", "\n");
+    try std.testing.expectEqualStrings(wanted, try blame_lines.ofBlame(arena, &got));
 }
 
 fn hexOf(arena: Allocator, oid: Oid) ![]const u8 {
@@ -292,6 +334,28 @@ test "blame of random histories with merges, renames and repeated lines agrees w
                 return err;
             };
         }
+        // Lines moved and copied, by runs short enough for these files, and
+        // the last commit that has each line of an old version.
+        for (tip.files.keys()) |path| for ([_]blame.Options{
+            .{ .moves = .{ .letters = 3 } },
+            .{ .copies = .{ .letters = 6 }, .moves = .{ .letters = 3 } },
+            .{ .copies = .{ .letters = 3 }, .moves = .{ .letters = 6 }, .first_parent = true },
+            .{ .copies = .{ .letters = 5, .from = .any_at_creation }, .moves = .{ .letters = 5 } },
+            .{ .copies = .{ .letters = 4, .from = .any }, .moves = .{ .letters = 4 }, .follow_renames = false },
+        }) |options| expectSameAsGit(gpa, io, &git, &repo, tip.oid, path, options) catch |err| {
+            std.debug.print("round {d}\n", .{round});
+            return err;
+        };
+        const old = commits.items[random.uintLessThan(usize, commits.items.len - 1)];
+        for (old.files.keys()) |path| for ([_]blame.Options{
+            .{},
+            .{ .first_parent = true },
+            .{ .moves = .{ .letters = 3 } },
+            .{ .copies = .{ .letters = 4 }, .moves = .{ .letters = 4 }, .ignore_all_whitespace = true },
+        }) |options| expectSameReverse(gpa, io, &git, &repo, .{ .commit = old.oid, .path = path, .until = tip.oid }, options) catch |err| {
+            std.debug.print("round {d}\n", .{round});
+            return err;
+        };
         // The tip again with commits along the way ignored, the tip itself
         // and back-to-back ones among them now and then.
         for (0..3) |_| {
@@ -435,6 +499,96 @@ fn linesOf(arena: Allocator, io: Io, repo: *repo_mod.Repository, inputs: blame.I
     var found = try blame.file(std.testing.allocator, io, repo.objectDatabase(), inputs, options);
     defer found.deinit();
     return blame_lines.ofBlame(arena, &found);
+}
+
+test "a block moved in its file or copied from another is blamed where it was written, if it says enough" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var h: History = .{ .gpa = gpa, .arena = .init(gpa), .repo = &repo, .io = io };
+    defer h.arena.deinit();
+    const a = h.arena.allocator();
+
+    const lines = [_][]const u8{ "the first line of a file", "the second line of it here", "the third one", "a fourth, longer than the third", "}", "the fifth line, and the last of them" };
+    var files: History.Files = .empty;
+    try files.put(a, "a", try text(a, &lines));
+    const root = try h.commit(&files, &.{}, 1000);
+    // The end moved to the front, and a brace with it.
+    try files.put(a, "a", try text(a, &.{ lines[3], lines[4], lines[5], lines[0], lines[1], lines[2] }));
+    const moved = try h.commit(&files, &.{root}, 2000);
+    // A new file of old lines, the file they are from not touched.
+    try files.put(a, "b", try text(a, &.{ "new here", lines[0], lines[1], "}", "new there" }));
+    const copied = try h.commit(&files, &.{moved}, 3000);
+    // And one beside a change of the file they are from.
+    try files.put(a, "a", try text(a, &.{ lines[3], lines[4], lines[5], lines[0], lines[1], "the third one, again" }));
+    try files.put(a, "c", try text(a, &.{ lines[1], lines[2] }));
+    const tip = try h.commit(&files, &.{copied}, 4000);
+
+    for ([_]blame.Options{
+        .{},
+        .{ .moves = .{} },
+        .{ .moves = .{ .letters = 200 } },
+        .{ .copies = .{} },
+        .{ .copies = .{ .from = .any_at_creation } },
+        .{ .copies = .{ .from = .any } },
+        .{ .copies = .{ .from = .any, .letters = 1 } },
+        .{ .copies = .{ .from = .any }, .lines = &.{.{ .first = 2, .last = 2 }} },
+    }) |options| for ([_][]const u8{ "a", "b", "c" }) |path| {
+        // git's `-C` has moves looked for by their own default.
+        try expectSameAsGit(gpa, io, &git, &repo, tip, path, options);
+    };
+    // Said once in full, for what the marks mean.
+    var got = try blame.file(gpa, io, repo.objectDatabase(), .{ .commit = tip, .path = "b" }, .{ .copies = .{ .from = .any_at_creation } });
+    defer got.deinit();
+    try expect.equal(3, got.hunks.len);
+    try std.testing.expect(got.hunks[1].commit.?.eql(root));
+    try std.testing.expectEqualStrings("a", got.hunks[1].path);
+    try expect.equal(1, got.hunks[1].orig_start);
+    try expect.equal(2, got.hunks[1].count);
+}
+
+test "in reverse each line is the last commit's that has it, and a line gone at once the first's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try repo_mod.Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    var h: History = .{ .gpa = gpa, .arena = .init(gpa), .repo = &repo, .io = io };
+    defer h.arena.deinit();
+    const a = h.arena.allocator();
+    var files: History.Files = .empty;
+    try files.put(a, "f", try text(a, &.{ "one", "two", "three" }));
+    const first = try h.commit(&files, &.{}, 1000);
+    try files.put(a, "f", try text(a, &.{ "two", "three" }));
+    const second = try h.commit(&files, &.{first}, 2000);
+    _ = files.orderedRemove("f");
+    try files.put(a, "g", try text(a, &.{ "two", "3" }));
+    const third = try h.commit(&files, &.{second}, 3000);
+    const side = try h.commit(&files, &.{first}, 2500);
+    const merged = try h.commit(&files, &.{ third, side }, 4000);
+
+    var got = try blame.reverse(gpa, io, repo.objectDatabase(), .{ .commit = first, .path = "f", .until = second }, .{});
+    defer got.deinit();
+    try expect.equal(2, got.hunks.len);
+    try std.testing.expect(got.hunks[0].commit.?.eql(first));
+    try std.testing.expect(got.hunks[1].commit.?.eql(second));
+    try expect.equal(1, got.hunks[1].orig_start);
+    for ([_]Oid{ second, third, side, merged }) |until| for ([_]bool{ false, true }) |first_parent|
+        try expectSameReverse(gpa, io, &git, &repo, .{ .commit = first, .path = "f", .until = until }, .{ .first_parent = first_parent });
+    try expect.failure(error.NotOnFirstParentChain, blame.reverse(gpa, io, repo.objectDatabase(), .{ .commit = side, .path = "g", .until = merged }, .{ .first_parent = true }));
+    try expect.failure(error.PathNotFound, blame.reverse(gpa, io, repo.objectDatabase(), .{ .commit = first, .path = "g", .until = merged }, .{}));
+    // A buffer's own lines moved from what the commit has.
+    const buffer: blame.Buffer = .{ .bytes = "and new\nthe old line three, moved up\nx\n" };
+    try files.put(a, "g", "x\nthe old line three, moved up\n");
+    const last = try h.commit(&files, &.{merged}, 5000);
+    var unsaved = try blame.file(gpa, io, repo.objectDatabase(), .{ .commit = last, .path = "g", .buffer = buffer }, .{ .moves = .{} });
+    defer unsaved.deinit();
+    try std.testing.expect(unsaved.hunks[0].commit == null);
+    try std.testing.expect(unsaved.hunks[1].commit != null);
 }
 
 test "ranges that overlap or touch, in any order, give each line once, and one past the end is refused" {

@@ -179,6 +179,11 @@ parents are the commit it was made from and those a merge in progress brings, so
 every option means for it what it means for a commit. Its own lines name no
 commit rather than a made-up one. worktree.blame reads the file, the index and
 MERGE_HEAD and calls the same function; blame itself reads no working tree.
+Lines under suspicion are held in runs, as git holds them, because what is moved
+or copied is looked for a run at a time: two runs that come to stand side by side
+stay two, or a block would be found that git does not find. Moves and copies are
+one search, over one file or many. The reverse blame is the same walk with
+children in the parents' place, the commits taken oldest first.
 
 A switch is one function, commit.switching.to, over parts others use too. The
 move of HEAD with its log line, its hooks and the end of what was under way is

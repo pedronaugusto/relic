@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - `diff.blame.Hunk.commit` may be `null`, for lines of a buffer that no commit has. Migration: `.?` where no `diff.blame.Inputs.buffer` is given.
-- `diff.blame.Error` and `diff.blame.IgnoreError` gain `WalkTooLong`, `LineRangeInvalid` and `LineRangePastEnd`. Migration: add the names to a switch without an `else`; none is returned without `diff.blame.Options.lines` or `diff.blame.Options.oldest`.
+- `diff.blame.Error` and `diff.blame.IgnoreError` gain `WalkTooLong`, `LineRangeInvalid`, `LineRangePastEnd` and `NotOnFirstParentChain`. Migration: add the names to a switch without an `else`; none is returned without `diff.blame.Options.lines` or `diff.blame.Options.oldest`.
 - `diff.TextError` gains `PatternTooComplex`, and the errors that hold it: `diff.blobNumStat`, `diff.numstat`, `diff.unifiedBody`, `diff.hunks.FileDiff.of` and what compares texts through them. Migration: add the name to a switch without an `else`; it is returned only with `diff.Options.ignored_lines`.
 
 ### Added
@@ -20,6 +20,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `diff.blame.Inputs.buffer`: a text no commit has, as an editor holds it, blamed as a version after the commit, with the commits a merge in progress brings.
 - `worktree.blame`: `git blame <path>` with no commit, of the working file as it stands.
 - `diff.blame.Options.lines`, `ignore_all_whitespace`, `first_parent` and `oldest`: `git blame`'s `-L`, `-w`, `--first-parent` and `^<commit>`, with `diff.blame.Hunk.boundary` for the lines `oldest` ends the blame at.
+- `diff.blame.Options.moves` and `copies`: `git blame -M` and `-C`, once, twice or three times, with the least letters a block needs. Neither is on unless asked for.
+- `diff.blame.reverse`: `git blame --reverse <commit>..<until>`, the last commit that still has each line.
 - `diff.line_range`: the text of `-L` read, `<start>,<end>` and `:<function>`.
 - `diff.Options.ignore_blank_lines`, `ignored_lines` and `function_context`: `--ignore-blank-lines`, `-I<regex>` (`diff.IgnoredLines`) and `-W`, in a patch, its counts, `diff.hunks` and, for blank lines, a combined diff.
 - `diff.check`: `git diff --check`, the conflict markers, whitespace errors and blank lines at the end that a change brings in.
