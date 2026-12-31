@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.names.Root` gains `checkout_autostash_head`, the ref `git checkout --merge` keeps set-aside changes at while it works. Migration: add the name to a switch without an `else`.
 - `worktree.attributes.Rule` gains `text`, the pattern as its line has it, unquoted, which has no default. Migration: none for a rule from `worktree.attributes.Attrs`; set it in one made by hand.
 - `odb.Odb.Filling` holds `odb.Odb.Filling.writer` and `odb.Odb.Filling.dir` in its new field `file`, which is `null` for a pack begun while writes are held back. Migration: `filling.file.?.writer` for `filling.writer`.
+- relic is on strand 0.20, uplink 0.17 and cloak 0.28: a program that uses one of them beside it moves to it. Migration: pin the same three in its manifest.
 
 ### Added
 
@@ -49,6 +50,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.transfer.present`: which objects a remote has, with none moved.
 - `relic_lfs.locks.allowWrites`: files that are lockable no more made writable.
 - `worktree.attributes.Line.parse`, `worktree.attributes.Attrs.expand` and `worktree.attributes.Rule.text`: one line of an attributes file, what it comes to with its macros, and its pattern as written.
+
+### Changed
+
+- Pins cloak 0.28.0, conduit 0.14.1, reactor 0.13.2, strand 0.20.0 and uplink 0.17.0.
 
 ### Fixed
 
