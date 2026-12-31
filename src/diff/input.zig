@@ -1,12 +1,15 @@
 //! The diff layer's input seam: where bytes from outside enter it, each read
 //! held to a limit named here. The order file `diff.orderFile` names and the
 //! working-tree copy a filter writes out for an external diff are read here
-//! and nowhere else in the diff layer; what reads the bytes these hand back
+//! and nowhere else in the diff layer, and an object no longer than a diff is
+//! to hold; what reads the bytes these hand back
 //! parses them as the input they are.
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const disk_names = @import("../fs.zig").disk_names;
+const odb_mod = @import("../odb/odb.zig");
+const Oid = @import("../hash/hash.zig").Oid;
 const Io = std.Io;
 
 /// How much a read takes: each read names the kind of input it is.
@@ -36,6 +39,19 @@ pub fn file(io: Io, dir: Io.Dir, path: []const u8, gpa: std.mem.Allocator, limit
 /// owned by the caller; the file stays the caller's to close.
 pub fn opened(io: Io, handle: Io.File, gpa: std.mem.Allocator, limit: Limit) aegis.own.ReadOpenedError![]u8 {
     return aegis.own.readOpened(io, handle, gpa, limit.bytes());
+}
+
+/// The object's bytes, the database allocator's, or `null` where it is
+/// longer than `limit` and was not read. A delta is read whatever its
+/// length, as making it whole is how its length is used.
+pub fn object(io: Io, db: *odb_mod.Odb, oid: Oid, limit: u64) odb_mod.Error!?[]u8 {
+    switch (try db.readOrStream(io, oid, limit)) {
+        .whole => |found| return found.bytes,
+        .stream => |stream| {
+            stream.close(io);
+            return null;
+        },
+    }
 }
 
 test "a read past its limit fails, and one within it is the file's bytes" {

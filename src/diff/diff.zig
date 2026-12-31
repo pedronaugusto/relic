@@ -1091,7 +1091,7 @@ pub const IgnoredLines = struct {
     /// Why a search did not end, which the diff that asked returns.
     failed: ?ere.Regex.FindError = null,
 
-    pub const InitError = Allocator.Error || error{
+    pub const Error = Allocator.Error || error{
         /// An expression that does not compile: git's "invalid regex given
         /// to -I".
         InvalidIgnorePattern,
@@ -1099,7 +1099,7 @@ pub const IgnoredLines = struct {
 
     /// `patterns` are extended expressions, each looked for in one line at
     /// a time.
-    pub fn init(gpa: Allocator, patterns: []const []const u8) InitError!IgnoredLines {
+    pub fn init(gpa: Allocator, patterns: []const []const u8) IgnoredLines.Error!IgnoredLines {
         const regexes = try gpa.alloc(ere.Regex, patterns.len);
         errdefer gpa.free(regexes);
         var room: usize = 1;
@@ -1523,7 +1523,7 @@ pub fn numstat(gpa: Allocator, io: Io, inputs: NumstatInputs, options: Options) 
                 if (entry.mode == .gitlink) {
                     bytes[s] = labels.gitlinkText(&gitlinks[s], entry.oid);
                 } else {
-                    read[s] = try readUpTo(io, db, entry.oid, try inputs.drivers.binaryPast(driver)) orelse {
+                    read[s] = try input.object(io, db, entry.oid, try inputs.drivers.binaryPast(driver)) orelse {
                         binary = true;
                         continue;
                     };
@@ -1536,19 +1536,6 @@ pub fn numstat(gpa: Allocator, io: Io, inputs: NumstatInputs, options: Options) 
         out[i] = try countLines(&differ, io, bytes[0], bytes[1], binary, chosen);
     }
     return out;
-}
-
-/// The object's bytes, the database allocator's, or `null` where it is
-/// longer than `limit` and was not read. A delta is read whatever its
-/// length, as making it whole is how its length is used.
-pub fn readUpTo(io: Io, db: *odb_mod.Odb, oid: Oid, limit: u64) odb_mod.Error!?[]u8 {
-    switch (try db.readOrStream(io, oid, limit)) {
-        .whole => |found| return found.bytes,
-        .stream => |stream| {
-            stream.close(io);
-            return null;
-        },
-    }
 }
 
 /// Errors from `unified`.
@@ -1963,7 +1950,7 @@ pub const FilePair = struct {
             } else {
                 const whole = conversion != null or !sources.by_size or sources.read_binary;
                 const limit = if (whole) std.math.maxInt(u64) else try sources.drivers.binaryPast(pair.drivers[i]);
-                pair.read[i] = try readUpTo(io, sources.db, e.oid, limit) orelse {
+                pair.read[i] = try input.object(io, sources.db, e.oid, limit) orelse {
                     pair.binary = true;
                     pair.binary_bytes = true;
                     continue;

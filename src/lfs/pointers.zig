@@ -21,7 +21,7 @@ const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
 
 /// Errors from reading the pointers.
-pub const Error = object_walk.Error || repo_mod.Error || odb_mod.Odb.PeelError || rev_walk.Error || diff_mod.Error || error{
+pub const Error = object_walk.Error || repo_mod.Error || odb_mod.PeelError || rev_walk.Error || diff_mod.Error || error{
     /// A tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
 };

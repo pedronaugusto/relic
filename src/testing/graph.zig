@@ -11,6 +11,7 @@ const testgit = @import("git.zig");
 const made_history = @import("made_history.zig");
 const repo_mod = @import("../repo/repo.zig");
 const diff = @import("../diff/diff.zig");
+const color = @import("../config/color.zig");
 const graph = @import("../pretty/graph.zig");
 const walk_mod = @import("../walk/walk.zig");
 const pathspec = @import("../patterns.zig").pathspec;
@@ -190,7 +191,7 @@ test "made histories with merges of many and several roots are drawn as git draw
         const count = 1 + random.uintLessThan(usize, commits.items.len);
         const hidden = [_]Oid{commits.items[random.uintLessThan(usize, commits.items.len)]};
         const limit = 1 + random.uintLessThan(u32, 5);
-        const few = [_]graph.Color{ graph.default_colors[0], graph.default_colors[8], graph.default_colors[3] };
+        const few = [_]color.Color{ graph.default_colors[0], graph.default_colors[8], graph.default_colors[3] };
         try git.setConfig(io, "log.graphColors", "red,bold yellow,blue");
         for ([_]Case{
             .{ .tips = tips.items },

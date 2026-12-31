@@ -20,6 +20,7 @@ const whitespace = @import("../text.zig").whitespace;
 const attributes = @import("../patterns.zig").attributes;
 const diff = @import("diff.zig");
 const driver_mod = @import("driver.zig");
+const input = @import("input.zig");
 const paint = @import("paint.zig");
 
 const Oid = hash.Oid;
@@ -223,7 +224,7 @@ const Text = struct {
     /// `null` for a blob longer than `limit`.
     fn read(io: Io, inputs: Inputs, oid: Oid, limit: u64) Error!?Text {
         if (inputs.contents) |contents| if (contents.get(oid)) |bytes| return .{ .bytes = bytes, .owned = null };
-        const bytes = try diff.readUpTo(io, inputs.db, oid, limit) orelse return null;
+        const bytes = try input.object(io, inputs.db, oid, limit) orelse return null;
         return .{ .bytes = bytes, .owned = bytes };
     }
 

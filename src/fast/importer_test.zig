@@ -746,3 +746,32 @@ test "an import lets go of the trees its branches leave, so what it holds does n
         return error.TestUnexpectedResult;
     }
 }
+
+test "an import while writes are held goes to memory, is read from there, and moves no ref" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const db = repo.objectDatabase();
+    db.holdWrites();
+    const blob = "blob\nmark :1\ndata 3\nhi\n\n";
+    {
+        var printed: Io.Writer.Allocating = .init(gpa);
+        defer printed.deinit();
+        var input: Io.Reader = .fixed(blob ++ "cat-blob :1\n");
+        var report = try fast_import.import(gpa, io, &repo, &input, .{ .who = who, .hooks = null, .output = &printed.writer, .cwd = .of(git.dir) });
+        defer report.deinit();
+        try std.testing.expectEqualStrings("45b983be36b73c0788dc9cbcb76cbb80fc7bb057 blob 3\nhi\n\n", printed.written());
+    }
+    try expect.equal(@as(usize, 1), db.heldSize().objects);
+    {
+        var input: Io.Reader = .fixed(blob ++ "commit refs/heads/main\ncommitter T <t@example.invalid> 1700000000 +0000\ndata 1\nm\nM 100644 :1 f\n\n");
+        try expect.failure(error.ObjectsHeld, fast_import.import(gpa, io, &repo, &input, .{ .who = who, .hooks = null, .cwd = .of(git.dir) }));
+    }
+    const count = try git.run(io, &.{ "count-objects", "-v" });
+    defer gpa.free(count);
+    try std.testing.expect(std.mem.startsWith(u8, count, "count: 0\n"));
+    try std.testing.expect(std.mem.find(u8, count, "\npacks: 0\n") != null);
+}

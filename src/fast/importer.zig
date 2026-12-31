@@ -1738,7 +1738,8 @@ const Importer = struct {
         if (imp.pending.contains(oid)) return oid;
         const db = imp.repo.objectDatabase();
         if (imp.pack == null) imp.pack = try db.beginPack(imp.io, .{});
-        const writer = imp.pack.?.writer;
+        // What goes to memory (`holdWrites`) is read from there.
+        const writer = if (imp.pack.?.file) |file| file.writer else return db.writeInto(imp.io, imp.pack.?, t, bytes);
         const held = writer.count();
         _ = try db.writeInto(imp.io, imp.pack.?, t, bytes);
         // One the pack or the repository has already is read from there, and
@@ -1765,10 +1766,11 @@ const Importer = struct {
     fn closePack(imp: *Importer) Error!void {
         const p = imp.pack orelse return;
         const db = imp.repo.objectDatabase();
-        if (p.writer.count() <= imp.unpack_limit) {
+        const small = if (p.file) |file| file.writer.count() <= imp.unpack_limit else false;
+        if (small) {
             // git's `loosen_small_pack`: `unpack-objects` of the pack, which
             // is then dropped.
-            for (p.writer.entries.items) |entry| {
+            for (p.file.?.writer.entries.items) |entry| {
                 const found = try imp.readObject(entry.oid);
                 defer db.allocator().free(found.bytes);
                 _ = try db.write(imp.io, found.type, found.bytes);
@@ -1788,7 +1790,7 @@ const Importer = struct {
     fn readObject(imp: *Importer, oid: Oid) Error!odb_mod.Odb.Read {
         const db = imp.repo.objectDatabase();
         if (imp.pending.get(oid)) |p| return .{ .type = p.type, .bytes = try db.allocator().dupe(u8, p.bytes) };
-        if (imp.pack) |p| if (try p.writer.read(imp.io, oid)) |found| return .{ .type = found.type, .bytes = found.bytes };
+        if (imp.pack) |p| if (p.file) |file| if (try file.writer.read(imp.io, oid)) |found| return .{ .type = found.type, .bytes = found.bytes };
         return db.read(imp.io, oid);
     }
 
