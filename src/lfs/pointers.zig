@@ -6,11 +6,14 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const core = @import("relic_core");
+const date = core.text.date;
+const diff_mod = core.diff;
 const hash = core.hash;
 const object_mod = core.object;
 const object_walk = core.walk.object.walk;
 const odb_mod = core.odb;
 const repo_mod = core.repo;
+const rev_walk = core.walk.engine;
 const lfs = @import("lfs.zig");
 const Object = @import("transfer.zig").Object;
 
@@ -18,7 +21,7 @@ const Oid = hash.Oid;
 const Repository = repo_mod.Repository;
 
 /// Errors from reading the pointers.
-pub const Error = object_walk.Error || repo_mod.Error || odb_mod.Odb.PeelError || error{
+pub const Error = object_walk.Error || repo_mod.Error || odb_mod.Odb.PeelError || rev_walk.Error || diff_mod.Error || error{
     /// A tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
 };
@@ -58,6 +61,10 @@ pub const Pointers = struct {
     repo: *Repository,
     /// What says which paths are fetched; `null` fetches every one.
     paths: ?*const lfs.Settings,
+    /// Whether a history's object that is not here is passed over, and
+    /// neither sent for nor an error: for a caller that asks what the
+    /// history here names.
+    only_here: bool = false,
     found: std.ArrayList(Object) = .empty,
     /// The LFS objects in `found`, by name.
     listed: std.StringHashMapUnmanaged(void) = .empty,
@@ -122,13 +129,14 @@ pub const Pointers = struct {
         const db = p.repo.objectDatabase();
         // A bitmap answers with no paths, and it is the paths that say what
         // is fetched and what the objects are called.
-        var collected = try object_walk.missing(p.arena, p.io, db, tips, .{ .exclude = exclude, .use_bitmaps = false, .whole_edges = true });
+        var collected = try object_walk.missing(p.arena, p.io, db, tips, .{ .exclude = exclude, .use_bitmaps = false, .whole_edges = true, .ignore_missing_links = p.only_here });
         defer collected.deinit();
         // The walk names each object once, by one path it is at. A blob
         // that path does not fetch may be at one that is.
         var elsewhere: Oid.Set = .empty;
         for (collected.entries) |e| {
             if (e.hint.len == 0) continue;
+            if (p.only_here and !try db.holds(p.io, e.oid)) continue;
             const header = try db.readHeader(p.io, e.oid);
             if (header.type != .blob or !maybePointer(header)) continue;
             if (p.fetched(e.hint)) try p.addBlob(e.oid, e.hint) else try elsewhere.put(p.arena, e.oid, {});
@@ -145,4 +153,66 @@ pub const Pointers = struct {
             try p.addTree(tree, &elsewhere, 0);
         }
     }
+
+    /// The versions of files that the commits of the `days` days before each
+    /// of `tips` replaced. None where `days` is none.
+    pub fn addReplaced(p: *Pointers, gpa: Allocator, tips: []const Oid, days: i64) Error!void {
+        if (days <= 0) return;
+        const db = p.repo.objectDatabase();
+        // The commits compared with what they replaced, for whichever tip.
+        var compared: Oid.Set = .empty;
+        defer compared.deinit(gpa);
+        for (tips) |tip| {
+            const tip_time = (try commitTime(p.arena, p.io, p.repo, tip)) orelse continue;
+            var walk = rev_walk.Walk.init(gpa, db);
+            defer walk.deinit();
+            // The `--since` git-lfs gives git log: the walk ends there.
+            walk.max_age = daysBefore(tip_time, days);
+            try walk.push(tip);
+            while (try walk.next(p.io)) |c| {
+                // git log -p shows no diff for a merge, and a root commit
+                // replaced nothing.
+                if (c.parents.len != 1) continue;
+                if ((try compared.getOrPut(gpa, c.oid)).found_existing) continue;
+                const old_tree = (try db.peelTo(p.io, c.parents[0], .tree)) orelse continue;
+                const new_tree = (try db.peelTo(p.io, c.oid, .tree)) orelse continue;
+                var changes = try diff_mod.tree(gpa, p.io, db, .{ .old = old_tree, .new = new_tree }, .{});
+                defer changes.deinit();
+                for (changes.items) |change| {
+                    const old = change.old orelse continue;
+                    if (old.mode != .file and old.mode != .exec) continue;
+                    try p.addBlob(old.oid, old.path);
+                }
+            }
+        }
+    }
 };
+
+/// `days` days (above zero) before `from`, as git-lfs's
+/// `AddDate(0, 0, -days)` asks: a span past what a timestamp holds reaches
+/// back past every commit, where the product overflowed.
+pub fn daysBefore(from: i64, days: i64) i64 {
+    const span = std.math.mul(i64, days, 86400) catch return std.math.minInt(i64);
+    return std.math.sub(i64, from, span) catch std.math.minInt(i64);
+}
+
+/// The committer time of `oid`, null when it is no commit or is not here, as
+/// git-lfs goes on past a ref whose commit is missing. One that cannot be
+/// read is an error: the fetch would leave out its objects and say nothing.
+pub fn commitTime(arena: Allocator, io: Io, repo: *Repository, oid: Oid) Error!?i64 {
+    const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {
+        error.ObjectNotFound => return null,
+        else => |e| return e,
+    };
+    defer repo.objectDatabase().allocator().free(found.bytes);
+    if (found.type != .commit) return null;
+    var commit = try object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes);
+    defer commit.deinit();
+    return commit.committer.when_secs;
+}
+
+test "a recent-fetch span past what a timestamp holds reaches back past every commit" {
+    try std.testing.expectEqual(@as(i64, 1_000_000 - 7 * 86400), daysBefore(1_000_000, 7));
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), daysBefore(1_000_000, std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), daysBefore(std.math.minInt(i64) + 1, 2));
+}

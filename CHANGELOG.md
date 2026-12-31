@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `relic_lfs.track`: `git lfs track` and `git lfs untrack`, with `--lockable`, `--not-lockable` and `--filename`, and the patterns the attributes files keep in LFS. Blank lines and what else a line says stay, where git-lfs drops them.
 - `relic_lfs.files`: `git lfs ls-files`, of the checkout, a commit, a history or a range, with `--deleted`, `--include` and `--exclude`.
 - `relic_lfs.fsck`: `git lfs fsck`, of the objects and of the pointers. It moves a corrupt object aside only when asked to, and reports a pointer that says another size than its object has.
+- `relic_lfs.prune`: `git lfs prune` in two steps. `plan` deletes nothing and says why each object stays; `delete` reads what needs an object and asks the remote again. Every ref, stash and reflog entry keeps its own objects, where git-lfs keeps the recent refs' and no reflog's.
+- `relic_lfs.transfer.present`: which objects a remote has, with none moved.
 - `relic_lfs.locks.allowWrites`: files that are lockable no more made writable.
 - `worktree.attributes.Line.parse`, `worktree.attributes.Attrs.expand` and `worktree.attributes.Rule.text`: one line of an attributes file, what it comes to with its macros, and its pattern as written.
 

@@ -509,6 +509,77 @@ pub fn upload(io: Io, server: *lfsapi.Server, objects: []const Object, options: 
     return run(io, server, .upload, objects, options);
 }
 
+/// Errors from `present`.
+pub const PresentError = transfer.Error || error{
+    /// The remote is reached through a standalone transfer agent, which
+    /// moves objects and answers no question about them.
+    LfsRemoteNotAsked,
+};
+
+/// Which of `objects` the remote has, in their order, by its own word:
+/// nothing is moved, and what it holds is not compared. One it answers with
+/// an error, with no download or not at all it does not have. The answer is
+/// `gpa`'s.
+///
+/// A remote on this machine is looked into. One that keeps its objects in
+/// this very store has none of its own.
+pub fn present(gpa: Allocator, io: Io, server: *lfsapi.Server, objects: []const Object) transfer.PresentError![]bool {
+    const out = try gpa.alloc(bool, objects.len);
+    errdefer gpa.free(out);
+    @memset(out, false);
+    if (objects.len == 0) return out;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const endpoint = try server.client.endpoint(io, .download);
+    if (try standaloneAgent(arena, server, endpoint)) |name| {
+        if (custom.find(try custom.configured(arena, server.settings.config), name, .download) != null) return error.LfsRemoteNotAsked;
+    }
+    if (endpoint.isLocal()) {
+        var remote = try LocalRemote.open(gpa, io, endpoint);
+        defer remote.deinit(io);
+        if (try sameStore(io, server.store(), &remote.lfs.store)) return out;
+        for (objects, out) |o, *is| is.* = try remote.lfs.store.contains(io, &o.asPointer());
+        return out;
+    }
+
+    const limits = Limits.read(&server.settings, .{});
+    var asked: std.StringHashMapUnmanaged(usize) = .empty;
+    var from: usize = 0;
+    while (from < objects.len) {
+        const chunk = objects[from..@min(objects.len, from + limits.batch_size)];
+        const answers = out[from..][0..chunk.len];
+        from += chunk.len;
+        asked.clearRetainingCapacity();
+        for (chunk, 0..) |*o, i| try asked.put(arena, &o.oid, i);
+        var answer = try batchRequest(io, server, .download, chunk, server.download_ref, limits, null);
+        defer answer.arena.deinit();
+        for (answer.response.objects) |*o| {
+            const i = asked.get(o.oid) orelse continue;
+            answers[i] = o.@"error" == null and o.action(.download) != null and (o.size == 0 or std.math.cast(u64, o.size) == chunk[i].size);
+        }
+    }
+    return out;
+}
+
+/// Whether the two stores are one directory: through a link, or because
+/// both repositories name it.
+fn sameStore(io: Io, one: *const lfs.Store, other: *const lfs.Store) Error!bool {
+    var paths: [2][lfs.Store.max_path]u8 = undefined;
+    var real: [2][]const u8 = undefined;
+    for ([_]*const lfs.Store{ one, other }, &paths, &real) |store, *buf, *path| {
+        var name_buf: [lfs.Store.max_path]u8 = undefined;
+        const name = std.mem.print(&name_buf, "{s}/objects", .{store.root}) catch return error.NameTooLong;
+        path.* = fs.realPathFile(io, store.base.get(), name, buf) catch |err| switch (err) {
+            // A store with no objects is not this one.
+            error.FileNotFound, error.NotDir => return false,
+            error.Canceled => |e| return e,
+            else => return error.LfsLocalRemoteUnreadable,
+        };
+    }
+    return std.mem.eql(u8, real[0], real[1]);
+}
+
 /// One object's transfer, for a worker.
 const Job = struct {
     result: *Result,
@@ -2275,6 +2346,32 @@ fn localUnreadable(err: anyerror) error{ Canceled, OutOfMemory, LfsLocalRemoteUn
     };
 }
 
+/// The repository a `file://` endpoint names, opened, and its store.
+const LocalRemote = struct {
+    dir: Io.Dir,
+    repo: Repository,
+    lfs: lfs.Lfs,
+
+    fn open(gpa: Allocator, io: Io, endpoint: lfsapi.Endpoint) Error!LocalRemote {
+        var dir = core.fs.disk_names.openDir(io, .cwd(), endpoint.local_path.?, .{}) catch |err| return localUnreadable(err);
+        errdefer dir.close(io);
+        var repo = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| return localUnreadable(err);
+        errdefer repo.deinit(io);
+        const loaded = lfs.Lfs.load(gpa, &.{ .gpa = gpa, .config = repo.configuration() }, .{
+            .common_dir = .of(repo.commonDirectory()),
+            .shared = repo.sharedPermissions(),
+        }) catch |err| return localUnreadable(err);
+        return .{ .dir = dir, .repo = repo, .lfs = loaded };
+    }
+
+    fn deinit(r: *LocalRemote, io: Io) void {
+        r.lfs.deinit();
+        r.repo.deinit(io);
+        r.dir.close(io);
+        r.* = undefined;
+    }
+};
+
 /// Copy objects between this store and the store of the repository a
 /// `file://` endpoint names.
 fn copyLocal(
@@ -2288,19 +2385,10 @@ fn copyLocal(
     limits: Limits,
     options: Options,
 ) Error!void {
-    const gpa = server.gpa;
-    const path = endpoint.local_path.?;
-    var dir = core.fs.disk_names.openDir(io, .cwd(), path, .{}) catch |err| return localUnreadable(err);
-    defer dir.close(io);
-    var remote = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| return localUnreadable(err);
+    var remote = try LocalRemote.open(server.gpa, io, endpoint);
     defer remote.deinit(io);
-    var remote_lfs = lfs.Lfs.load(gpa, &.{ .gpa = gpa, .config = remote.configuration() }, .{
-        .common_dir = .of(remote.commonDirectory()),
-        .shared = remote.sharedPermissions(),
-    }) catch |err| return localUnreadable(err);
-    defer remote_lfs.deinit();
     const here = server.store();
-    const there = &remote_lfs.store;
+    const there = &remote.lfs.store;
     const from = if (operation == .download) there else here;
     const to = if (operation == .download) here else there;
 
@@ -2486,7 +2574,7 @@ fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now
     }
 
     if (refs_days > 0) {
-        const since = daysBefore(now orelse return error.LfsRecentNeedsTime, refs_days);
+        const since = lfs_pointers.daysBefore(now orelse return error.LfsRecentNeedsTime, refs_days);
         var listing = try repo.refStore().list(server.gpa, io, "refs/");
         defer listing.deinit();
         const remote_prefix = try arena.print("refs/remotes/{s}/", .{server.remote});
@@ -2498,7 +2586,7 @@ fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now
                 if (!remote_refs or !std.mem.startsWith(u8, entry.name, remote_prefix)) continue;
             }
             const resolved = (try repo.refStore().resolve(arena, io, entry.name)) orelse continue;
-            const when = (try commitTime(arena, io, repo, resolved.oid)) orelse continue;
+            const when = (try lfs_pointers.commitTime(arena, io, repo, resolved.oid)) orelse continue;
             if (when < since) continue;
             if (containsOid(unique.items, resolved.oid)) continue;
             try unique.append(arena, resolved.oid);
@@ -2506,34 +2594,7 @@ fn addRecent(pointers: *Pointers, server: *lfsapi.Server, tips: []const Oid, now
         }
     }
 
-    if (commits_days > 0) {
-        // The commits compared with what they replaced, for whichever tip.
-        var compared: Oid.Set = .empty;
-        for (unique.items) |tip| {
-            const tip_time = (try commitTime(arena, io, repo, tip)) orelse continue;
-            const since = daysBefore(tip_time, commits_days);
-            var walk = rev_walk.Walk.init(server.gpa, repo.objectDatabase());
-            defer walk.deinit();
-            // The `--since` git-lfs gives git log: the walk ends there.
-            walk.max_age = since;
-            try walk.push(tip);
-            while (try walk.next(io)) |c| {
-                // git log -p shows no diff for a merge, and a root commit
-                // replaced nothing.
-                if (c.parents.len != 1) continue;
-                if ((try compared.getOrPut(arena, c.oid)).found_existing) continue;
-                const old_tree = try treeOfCommit(arena, io, repo, c.parents[0]);
-                const new_tree = try treeOfCommit(arena, io, repo, c.oid);
-                var changes = try diff_mod.tree(server.gpa, io, repo.objectDatabase(), .{ .old = old_tree, .new = new_tree }, .{});
-                defer changes.deinit();
-                for (changes.items) |change| {
-                    const old = change.old orelse continue;
-                    if (old.mode != .file and old.mode != .exec) continue;
-                    try pointers.addBlob(old.oid, old.path);
-                }
-            }
-        }
-    }
+    try pointers.addReplaced(server.gpa, unique.items, commits_days);
 }
 
 fn containsOid(list: []const Oid, oid: Oid) bool {
@@ -2541,29 +2602,6 @@ fn containsOid(list: []const Oid, oid: Oid) bool {
         if (o.eql(oid)) return true;
     }
     return false;
-}
-
-/// `days` days (above zero) before `from`, as git-lfs's
-/// `AddDate(0, 0, -days)` asks: a span past what a timestamp holds reaches
-/// back past every commit, where the product overflowed.
-fn daysBefore(from: i64, days: i64) i64 {
-    const span = std.math.mul(i64, days, 86400) catch return std.math.minInt(i64);
-    return std.math.sub(i64, from, span) catch std.math.minInt(i64);
-}
-
-/// The committer time of `oid`, null when it is no commit or is not here, as
-/// git-lfs goes on past a ref whose commit is missing. One that cannot be
-/// read is an error: the fetch would leave out its objects and say nothing.
-fn commitTime(arena: Allocator, io: Io, repo: *Repository, oid: Oid) FetchError!?i64 {
-    const found = repo.objectDatabase().read(io, oid) catch |err| switch (err) {
-        error.ObjectNotFound => return null,
-        else => |e| return e,
-    };
-    defer repo.objectDatabase().allocator().free(found.bytes);
-    if (found.type != .commit) return null;
-    var commit = try object_mod.Commit.parse(arena, repo.objectFormat(), found.bytes);
-    defer commit.deinit();
-    return commit.committer.when_secs;
 }
 
 fn treeOfCommit(arena: Allocator, io: Io, repo: *Repository, oid: Oid) FetchError!Oid {
@@ -2972,10 +3010,4 @@ test "LFS URL rewriting preserves allocation resource failures" {
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         try testing.expectError(error.OutOfMemory, rewriteHref(&state, failing.allocator(), "https://old/object"));
     }
-}
-
-test "a recent-fetch span past what a timestamp holds reaches back past every commit" {
-    try std.testing.expectEqual(@as(i64, 1_000_000 - 7 * 86400), daysBefore(1_000_000, 7));
-    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), daysBefore(1_000_000, std.math.maxInt(i64)));
-    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), daysBefore(std.math.minInt(i64) + 1, 2));
 }
