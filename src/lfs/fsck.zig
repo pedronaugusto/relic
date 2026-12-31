@@ -26,6 +26,7 @@ const index_mod = core.index;
 const repo_mod = core.repo;
 const worktree = core.worktree.engine;
 const lfs = @import("lfs.zig");
+const lfs_input = @import("input.zig");
 const lfs_settings = @import("settings.zig");
 const pointers = @import("pointers.zig");
 
@@ -258,7 +259,7 @@ fn inStore(io: Io, store: *const lfs.Store, object: Object, move_corrupt: bool) 
         };
         defer file.close(io);
         var buf: [64 * 1024]u8 = undefined;
-        var reader = file.reader(io, &buf);
+        var reader = lfs_input.stream(io, file, &buf);
         break :actual lfs.hashOnly(&reader.interface) catch |err| switch (err) {
             error.ReadFailed => switch (reader.err.?) {
                 error.Canceled => |e| return e,

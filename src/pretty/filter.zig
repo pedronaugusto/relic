@@ -208,7 +208,7 @@ pub const Filter = struct {
     /// `apply_mailmap_to_header` and `strip_timestamp`.
     fn shown(f: *const Filter, a: Allocator, value: []const u8) Allocator.Error![]const u8 {
         if (f.options.mailmap) |mailmap| mapped: {
-            const who = object.Signature.parse(value) catch break :mapped;
+            const who = object.Signature.parse(value) catch break :mapped; // no person is in it: it is shown as it stands
             const as = mailmap.lookup(who.name, who.email) orelse break :mapped;
             return a.print("{s} <{s}>", .{ as.name, as.email });
         }

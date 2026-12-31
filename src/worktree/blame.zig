@@ -2,8 +2,6 @@
 //! <path>` with no commit named. The file is read as git would store it and
 //! handed to `diff.blame` as a version after `HEAD`.
 
-const ErrorNamespace = @This();
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

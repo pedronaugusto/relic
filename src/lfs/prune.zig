@@ -38,7 +38,6 @@ const core = @import("relic_core");
 const fs = core.fs.engine;
 const hash = core.hash;
 const index_mod = core.index;
-const odb_mod = core.odb;
 const refs_mod = core.refs;
 const repo_mod = core.repo;
 const lfs = @import("lfs.zig");

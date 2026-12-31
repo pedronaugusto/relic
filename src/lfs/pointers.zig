@@ -6,7 +6,6 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const core = @import("relic_core");
-const date = core.text.date;
 const diff_mod = core.diff;
 const hash = core.hash;
 const object_mod = core.object;

@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const aegis = @import("aegis");
 
 const core = @import("relic_core");
 const attributes = core.patterns.attributes;
@@ -303,7 +304,8 @@ fn encoded(a: Allocator, pattern: []const u8, filename: bool) Error![]const u8 {
 
 /// One `.gitattributes`, a line at a time, each with its ending.
 const AttributesFile = struct {
-    wt: Io.Dir,
+    /// The working tree, the repository's to close.
+    wt: aegis.own.Unowned(Io.Dir),
     path: []const u8,
     /// At the top of the working tree, where a macro may be defined.
     top: bool,
@@ -327,7 +329,7 @@ const AttributesFile = struct {
             error.StreamTooLong => return error.AttributesTooLarge,
             else => |e| return e,
         }) orelse "";
-        var file: AttributesFile = .{ .wt = wt, .path = path, .top = directory.len == 0, .lines = .empty, .ending = "" };
+        var file: AttributesFile = .{ .wt = .of(wt), .path = path, .top = directory.len == 0, .lines = .empty, .ending = "" };
         var at: usize = 0;
         while (at < text.len) {
             const end = if (std.mem.findScalarPos(u8, text, at, '\n')) |nl| nl + 1 else text.len;
@@ -342,7 +344,7 @@ const AttributesFile = struct {
 
     /// The macros of the top's file, which any may use, into `attrs`.
     fn defineMacros(file: *const AttributesFile, io: Io, attrs: *attributes.Attrs) Error!void {
-        try attrs.addDirectory(io, .{ .wt = .of(file.wt), .behind = null }, "", 0);
+        try attrs.addDirectory(io, .{ .wt = file.wt, .behind = null }, "", 0);
     }
 
     fn parse(file: *const AttributesFile, a: Allocator, line: []const u8) Allocator.Error!?attributes.Line {
@@ -440,7 +442,7 @@ const AttributesFile = struct {
 
     fn write(file: *const AttributesFile, a: Allocator, io: Io) Error!void {
         const text = try std.mem.concat(a, u8, file.lines.items);
-        try fs.atomicWrite(io, file.wt, file.path, text, .{ .prefix = ".relic-attributes-", .permissions = .destination });
+        try fs.atomicWrite(io, file.wt.get(), file.path, text, .{ .prefix = ".relic-attributes-", .permissions = .destination });
     }
 };
 

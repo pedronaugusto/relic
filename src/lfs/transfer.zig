@@ -2337,26 +2337,26 @@ fn localUnreadable(err: anyerror) error{ Canceled, OutOfMemory, LfsLocalRemoteUn
 
 /// The repository a `file://` endpoint names, opened, and its store.
 const LocalRemote = struct {
-    dir: Io.Dir,
+    dir: aegis.own.Dir,
     repo: Repository,
     lfs: lfs.Lfs,
 
     fn open(gpa: Allocator, io: Io, endpoint: lfsapi.Endpoint) Error!LocalRemote {
-        var dir = core.fs.disk_names.openDir(io, .cwd(), endpoint.local_path.?, .{}) catch |err| return localUnreadable(err);
-        errdefer dir.close(io);
-        var repo = Repository.open(gpa, io, dir, .{ .discover = false }) catch |err| return localUnreadable(err);
+        var dir: aegis.own.Dir = .init(core.fs.disk_names.openDir(io, .cwd(), endpoint.local_path.?, .{}) catch |err| return localUnreadable(err));
+        errdefer dir.deinit(io);
+        var repo = Repository.open(gpa, io, dir.borrow().*, .{ .discover = false }) catch |err| return localUnreadable(err);
         errdefer repo.deinit(io);
         const loaded = lfs.Lfs.load(gpa, &.{ .gpa = gpa, .config = repo.configuration() }, .{
             .common_dir = .of(repo.commonDirectory()),
             .shared = repo.sharedPermissions(),
         }) catch |err| return localUnreadable(err);
-        return .{ .dir = dir, .repo = repo, .lfs = loaded };
+        return .{ .dir = dir.move(), .repo = repo, .lfs = loaded };
     }
 
     fn deinit(r: *LocalRemote, io: Io) void {
         r.lfs.deinit();
         r.repo.deinit(io);
-        r.dir.close(io);
+        r.dir.deinit(io);
         r.* = undefined;
     }
 };

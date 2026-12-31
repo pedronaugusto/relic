@@ -606,7 +606,7 @@ pub const Walk = struct {
         while (i > 0) {
             i -= 1;
             try pending.append(walk.gpa, list[i]);
-            while (pending.getLastOrNull()) |n| {
+            while (pending.last()) |n| {
                 try io.checkCancel();
                 const waits = pending.items.len;
                 if (n.simplified == null) for (walk.followed(n)) |parent| {

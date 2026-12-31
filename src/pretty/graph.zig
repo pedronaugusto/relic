@@ -95,7 +95,7 @@ pub fn configuredColors(arena: Allocator, config: *const config_mod.Config) Allo
     while (words.next()) |word| {
         // What follows a last comma is nothing, not the empty colour.
         if (word.len == 0 and words.peek() == null) break;
-        try out.append(arena, color.parse(word) catch continue);
+        try out.append(arena, color.parse(word) catch continue); // passed over, as git does
     }
     return out.items;
 }
@@ -115,6 +115,21 @@ const Column = struct {
     /// It is a parent of a merge other than the first, so a line leads to it
     /// already.
     merge_parent: bool = false,
+};
+
+/// The column the commit before was in, which only tells the lines right of
+/// it from the others.
+const PreviousColumn = enum(usize) {
+    first = 0,
+    _,
+
+    fn at(index: usize) PreviousColumn {
+        return @fromBackingInt(index);
+    }
+
+    fn isLeftOf(previous: PreviousColumn, index: usize) bool {
+        return @backingInt(previous) < index;
+    }
 };
 
 /// What an entry ends with.
@@ -154,7 +169,7 @@ pub const Graph = struct {
     line_width: usize = 0,
     expansion_row: usize = 0,
     commit_index: usize = 0,
-    prev_commit_index: usize = 0,
+    prev_commit: PreviousColumn = .first,
     /// 0 where a merge's first parent has a column on its left, 1 where it has
     /// not, -1 until that is known.
     merge_layout: isize = 0,
@@ -208,7 +223,7 @@ pub const Graph = struct {
             if (i != 0 and g.options.first_parent) break;
             if (g.isDrawn(parent)) try g.parents.append(g.gpa, parent);
         }
-        g.prev_commit_index = g.commit_index;
+        g.prev_commit = .at(g.commit_index);
         try g.updateColumns(commit.oid);
 
         const ahead = g.commits[g.taken..@min(end, g.taken + 2)];
@@ -516,7 +531,7 @@ pub const Graph = struct {
                 try out.text("~ ");
                 break;
             } else {
-                const moving = if (g.expansion_row == 0) g.prev_state == .post_merge and g.prev_commit_index < i else true;
+                const moving = if (g.expansion_row == 0) g.prev_state == .post_merge and g.prev_commit.isLeftOf(i) else true;
                 try out.column(column.color, if (seen and moving) '\\' else '|');
             }
             try out.spaces(1);
@@ -563,7 +578,7 @@ pub const Graph = struct {
                     '\\'
                 else if (seen and g.edges_added == 1)
                     // The line before may have been a merge's, going right.
-                    (if (g.prev_state == .post_merge and g.prev_edges_added > 0 and g.prev_commit_index < i) '\\' else '|')
+                    (if (g.prev_state == .post_merge and g.prev_edges_added > 0 and g.prev_commit.isLeftOf(i)) '\\' else '|')
                 else if (g.prev_state == .collapsing and g.old_mapping[2 * i + 1] == i and (g.mapping[2 * i] == null or g.mapping[2 * i].? < i))
                     '/'
                 else
