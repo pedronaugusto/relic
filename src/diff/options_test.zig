@@ -129,6 +129,8 @@ test "blank lines and matched lines start no hunk, and -W shows whole functions,
     defer generated.deinit();
     var either: diff.IgnoredLines = try .init(gpa, &.{ "^$", "return|[ab]\\(" });
     defer either.deinit();
+    var two: diff.IgnoredLines = try .init(gpa, &.{ "^# generated", "return|[ab]\\(" });
+    defer two.deinit();
 
     const Case = struct { args: []const []const u8, options: diff.Options };
     for ([_]Case{
@@ -138,6 +140,7 @@ test "blank lines and matched lines start no hunk, and -W shows whole functions,
         .{ .args = &.{ "--ignore-blank-lines", "-w" }, .options = .{ .ignore_blank_lines = true, .ignore_all_whitespace = true } },
         .{ .args = &.{"-I^# generated"}, .options = .{ .ignored_lines = &generated } },
         .{ .args = &.{ "-I^$", "-Ireturn|[ab]\\(" }, .options = .{ .ignored_lines = &either } },
+        .{ .args = &.{ "-I^# generated", "-Ireturn|[ab]\\(" }, .options = .{ .ignored_lines = &two } },
         .{ .args = &.{"-W"}, .options = .{ .function_context = true } },
         .{ .args = &.{ "-W", "-U1", "--inter-hunk-context=2" }, .options = .{ .function_context = true, .context = 1, .inter_hunk_context = 2 } },
         .{ .args = &.{ "-W", "--ignore-blank-lines", "-I^# generated" }, .options = .{ .function_context = true, .ignore_blank_lines = true, .ignored_lines = &generated } },
@@ -183,6 +186,31 @@ test "the lines as values are the ones the patch has, and what no hunk shows sta
     var none = try hunks.FileDiff.of(gpa, io, .{ .old = "a\nb\n", .new = "a\n\nb\n" }, .{ .ignore_blank_lines = true });
     defer none.deinit();
     try expect.equal(0, none.hunks.len);
+}
+
+test "an expression is looked for in a line and its newline, as git diff -I looks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r = try testgit.Repo.init(gpa, io, &.{});
+    defer r.deinit();
+    const old = "one\ntwo\n";
+    for ([_][]const u8{ "one\nTWO\n", "one\nTWO", "one\n\ntwo\n" }) |new| {
+        try r.writeFile(io, "old", old);
+        try r.writeFile(io, "new", new);
+        for ([_][]const u8{ "^$", "^", "$", "^t", "o$", "O$|o$", "^.$", "^[^a]", "[^a-zA-Z]", "x*$", "^.*$", "[[:space:]]", "^x|^$" }) |pattern| {
+            errdefer std.debug.print("-I'{s}' with '{s}'\n", .{ pattern, new });
+            const arg = try gpa.print("-I{s}", .{pattern});
+            defer gpa.free(arg);
+            // Exit 1 is git's for files that differ.
+            var said = try r.capture(io, &.{ "diff", "--no-index", arg, "old", "new" });
+            defer said.deinit(gpa);
+            try testing.expect(said.code <= 1);
+            var ignored: diff.IgnoredLines = try .init(gpa, &.{pattern});
+            defer ignored.deinit();
+            const counts = try diff.blobNumStat(gpa, io, old, new, .{ .ignored_lines = &ignored });
+            try expect.equal(std.mem.find(u8, said.stdout, "\n@@") != null, counts.plus + counts.minus != 0);
+        }
+    }
 }
 
 test "an expression git refuses is refused, and a search past its budget ends the diff" {

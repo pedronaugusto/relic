@@ -1098,7 +1098,9 @@ pub const IgnoredLines = struct {
     };
 
     /// `patterns` are extended expressions, each looked for in one line at
-    /// a time.
+    /// a time, its newline with it, as git looks: `^` and `$` match after
+    /// that newline too, so `^$` matches every line that ends in one, not
+    /// the empty ones alone. `Options.ignore_blank_lines` is for those.
     pub fn init(gpa: Allocator, patterns: []const []const u8) IgnoredLines.Error!IgnoredLines {
         const regexes = try gpa.alloc(ere.Regex, patterns.len);
         errdefer gpa.free(regexes);
@@ -1128,9 +1130,8 @@ pub const IgnoredLines = struct {
     /// and `finish` reports it.
     pub fn matches(ignored: ?*IgnoredLines, line: []const u8) bool {
         const i = ignored orelse return false;
-        const bare = std.mem.cutSuffix(u8, line, "\n") orelse line;
         for (i.regexes) |*regex| {
-            const found = regex.findWith(&i.vm, bare, false) catch |err| {
+            const found = regex.findWith(&i.vm, line, false) catch |err| {
                 i.failed = err;
                 return false;
             };
