@@ -173,14 +173,15 @@ pub const FileDiff = struct {
         var ends: [2][]const u8 = .{ old, new };
         if (options.context == 0) common_tail.trim(&ends[0], &ends[1]);
         const found = try differ.lines(ends[0], ends[1], options.lines(io));
-        const hunk_options: parallax.HunkOptions = .{ .context = options.context, .inter_hunk_context = options.inter_hunk_context };
-        var collected: Collector = .{ .arena = arena, .rule = options.function_line, .ranges = found.hunks(hunk_options) };
+        const hunk_options = options.grouping();
+        var collected: Collector = .{ .arena = arena, .options = &options, .ranges = found.hunks(hunk_options) };
         var nowhere: Io.Writer.Discarding = .init(&.{});
         parallax.writeUnified(&nowhere.writer, found, .{ .hunks = hunk_options, .function_names = options.function_context_names }, Collecting{ .into = &collected }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // The collector writes nothing, and what discards it never fails.
             error.WriteFailed => unreachable,
         };
+        try diff_mod.IgnoredLines.finish(options.ignored_lines);
         return .{
             .arena = arena_state,
             .old = old,
@@ -228,7 +229,9 @@ pub const FileDiff = struct {
     /// it has none. `git apply` joins the two lines there.
     ///
     /// Under a whitespace option the lines that differ only in what it
-    /// ignores are not among the changes, and stay as the old text has them.
+    /// ignores are not among the changes, and stay as the old text has them,
+    /// and so do the changes `ignore_blank_lines` or `ignored_lines` leaves
+    /// out of every hunk.
     pub fn apply(d: *const FileDiff, gpa: Allocator, chosen: *const Chosen) Allocator.Error![]u8 {
         return d.make(gpa, chosen, .old);
     }
@@ -321,7 +324,7 @@ const Made = struct {
 /// that a hunk's heading and what it holds are the patch's own.
 const Collector = struct {
     arena: Allocator,
-    rule: ?diff_mod.FunctionLine,
+    options: *const diff_mod.Options,
     /// The hunks the writer writes, asked for a second time.
     ranges: parallax.HunkIterator,
     lines: std.ArrayList(Line) = .empty,
@@ -335,7 +338,11 @@ const Collecting = struct {
     into: *Collector,
 
     pub fn heading(c: Collecting, line: []const u8) ?[]const u8 {
-        return diff_mod.FunctionLine.heading(c.into.rule, line);
+        return diff_mod.FunctionLine.heading(c.into.options.function_line, line);
+    }
+
+    pub fn ignore(c: Collecting, line: []const u8) bool {
+        return diff_mod.IgnoredLines.matches(c.into.options.ignored_lines, line);
     }
 
     pub fn paint(c: Collecting, w: *Io.Writer, line: parallax.UnifiedLine) (Io.Writer.Error || Allocator.Error)!void {

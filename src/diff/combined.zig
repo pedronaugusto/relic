@@ -198,7 +198,7 @@ pub const WriteInputs = struct {
 /// How a combined diff is written.
 pub const Options = struct {
     /// The content diff each parent's lines are found by -- its algorithm,
-    /// what whitespace it overlooks, the indent heuristic -- the context
+    /// what whitespace and blank lines it overlooks, the indent heuristic -- the context
     /// around a hunk, the `index` line's names, the prefixes of the `---`
     /// and `+++` lines, the quoting of paths and the colours.
     diff: diff.Options = .{},
@@ -427,7 +427,8 @@ const Lines = struct {
         var ends: [2][]const u8 = .{ parent, l.result };
         common_tail.trim(&ends[0], &ends[1]);
         const d = try differ.lines(ends[0], ends[1], options.lines(io));
-        for (d.changes) |c| {
+        var hunks = d.hunks(.{ .context = 0, .ignore_blank_lines = options.ignore_blank_lines });
+        while (hunks.next(.{})) |hunk| for (hunk.changes) |c| {
             // The lost lines hang before the line the change starts at.
             const bucket = &l.lines[c.new_start];
             for (0..c.old_len) |k| {
@@ -436,7 +437,7 @@ const Lines = struct {
                 try bucket.pending.append(a, .{ .line = bare, .parents = nmask });
             }
             for (l.lines[c.new_start..][0..c.new_len]) |*added| added.flag |= nmask;
-        }
+        };
         var p_lno: usize = 1;
         for (l.lines[0 .. l.cnt + 1], 0..) |*line, lno| {
             line.p_lno[n] = p_lno;

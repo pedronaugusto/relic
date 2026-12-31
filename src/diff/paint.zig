@@ -171,11 +171,9 @@ pub const Painter = struct {
     pub fn init(colors: ?*const Colors, rule: whitespace.Rule, highlight: WsErrorHighlight, of_patches: ?DiffOfPatches, old: []const u8, new: []const u8) Painter {
         var p: Painter = .{ .colors = colors orelse &plain, .reset = if (colors != null) color.reset else "", .rule = rule, .highlight = highlight, .of_patches = of_patches };
         if (rule & whitespace.blank_at_eof != 0) {
-            const l1 = trailingBlank(old);
-            const l2 = trailingBlank(new);
-            if (l2 > l1) {
-                p.blank_at_eof_old = countLines(old) - l1 + 1;
-                p.blank_at_eof_new = countLines(new) - l2 + 1;
+            if (blankAtEnd(old, new)) |at| {
+                p.blank_at_eof_old = at.old;
+                p.blank_at_eof_new = at.new;
             }
         }
         return p;
@@ -492,6 +490,16 @@ fn emitLine(w: *Io.Writer, set_sign: ?[]const u8, set: ?[]const u8, reverse: boo
 fn start(header: []const u8, sign: u8) u32 {
     const at = std.mem.findScalar(u8, header, sign) orelse return 0;
     return std.math.cast(u32, decimal.strtol(header[at + 1 ..], 10, 64).value) orelse 0;
+}
+
+/// git's `check_blank_at_eof`: where the blank lines each text ends in
+/// begin, counted from one, or `null` where the new text ends in no more of
+/// them than the old.
+pub fn blankAtEnd(old: []const u8, new: []const u8) ?struct { old: u32, new: u32 } {
+    const before = trailingBlank(old);
+    const after = trailingBlank(new);
+    if (after <= before) return null;
+    return .{ .old = countLines(old) - before + 1, .new = countLines(new) - after + 1 };
 }
 
 /// git's `count_trailing_blank`: the blank lines a text ends with. As

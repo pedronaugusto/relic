@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `diff.blame.Hunk.commit` may be `null`, for lines of a buffer that no commit has. Migration: `.?` where no `diff.blame.Inputs.buffer` is given.
 - `diff.blame.Error` and `diff.blame.IgnoreError` gain `WalkTooLong`, `LineRangeInvalid` and `LineRangePastEnd`. Migration: add the names to a switch without an `else`; none is returned without `diff.blame.Options.lines` or `diff.blame.Options.oldest`.
+- `diff.TextError` gains `PatternTooComplex`, and the errors that hold it: `diff.blobNumStat`, `diff.numstat`, `diff.unifiedBody`, `diff.hunks.FileDiff.of` and what compares texts through them. Migration: add the name to a switch without an `else`; it is returned only with `diff.Options.ignored_lines`.
 
 ### Added
 
@@ -20,6 +21,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `worktree.blame`: `git blame <path>` with no commit, of the working file as it stands.
 - `diff.blame.Options.lines`, `ignore_all_whitespace`, `first_parent` and `oldest`: `git blame`'s `-L`, `-w`, `--first-parent` and `^<commit>`, with `diff.blame.Hunk.boundary` for the lines `oldest` ends the blame at.
 - `diff.line_range`: the text of `-L` read, `<start>,<end>` and `:<function>`.
+- `diff.Options.ignore_blank_lines`, `ignored_lines` and `function_context`: `--ignore-blank-lines`, `-I<regex>` (`diff.IgnoredLines`) and `-W`, in a patch, its counts, `diff.hunks` and, for blank lines, a combined diff.
+- `diff.check`: `git diff --check`, the conflict markers, whitespace errors and blank lines at the end that a change brings in.
 - `relic_lfs.track`: `git lfs track` and `git lfs untrack`, with `--lockable`, `--not-lockable` and `--filename`, and the patterns the attributes files keep in LFS. Blank lines and what else a line says stay, where git-lfs drops them.
 - `relic_lfs.files`: `git lfs ls-files`, of the checkout, a commit, a history or a range, with `--deleted`, `--include` and `--exclude`.
 - `relic_lfs.fsck`: `git lfs fsck`, of the objects and of the pointers. It moves a corrupt object aside only when asked to, and reports a pointer that says another size than its object has.

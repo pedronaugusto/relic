@@ -180,6 +180,12 @@ every option means for it what it means for a commit. Its own lines name no
 commit rather than a made-up one. worktree.blame reads the file, the index and
 MERGE_HEAD and calls the same function; blame itself reads no working tree.
 
+What starts a hunk is said once, in Options.grouping, and every reader of a line
+diff takes it from there: the patch, its counts, the lines as values. The counts
+leave out function_context alone, as git's do. diff.check takes none of these
+options, because git's check looks at every added line whatever the patch beside
+it leaves out; it answers with values, and Report.write makes git's text of them.
+
 Pack storage operations group borrowed input identities and policy separately
 from output writers. Writer.open owns file handles until deinit(io); a nullable
 OpenInputs count selects header patching at finish, while openStream requires a

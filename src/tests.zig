@@ -170,6 +170,7 @@ test {
         _ = @import("odb/verify_test.zig");
         _ = @import("wire/guarantees_test.zig");
         _ = @import("diff/diff_test.zig");
+        _ = @import("diff/options_test.zig");
         _ = @import("diff/blame_test.zig");
         _ = @import("diff/pickaxe_test.zig");
         _ = @import("diff/line_range.zig");
@@ -331,6 +332,7 @@ test {
     _ = @import("text/urlmatch_test.zig");
     _ = @import("diff/patch_id.zig");
     _ = @import("diff/pickaxe.zig");
+    _ = @import("diff/check.zig");
     _ = @import("diff/similarity.zig");
     _ = @import("diff/moved.zig");
     _ = @import("checkout/filter.zig");

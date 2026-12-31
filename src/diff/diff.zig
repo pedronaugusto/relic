@@ -85,6 +85,9 @@ pub const TextError = Allocator.Error || Io.Cancelable || error{
     /// A side exceeds Git's 1023 MiB limit, or the two hold 2^32 lines or more
     /// between them: more than a line diff numbers.
     InputTooLarge,
+    /// An expression of `Options.ignored_lines` took more work on a line
+    /// than a search may.
+    PatternTooComplex,
 };
 
 /// Errors from a diff.
@@ -883,6 +886,17 @@ pub const Options = struct {
     ignore_all_whitespace: bool = false,
     ignore_whitespace_change: bool = false,
     ignore_trailing_whitespace: bool = false,
+    /// `--ignore-blank-lines`: a change of blank lines alone starts no
+    /// hunk. It is shown where another change's hunk reaches it, and counted
+    /// there.
+    ignore_blank_lines: bool = false,
+    /// `-I<regex>`: the same of a change whose every line one of these
+    /// matches. A combined diff has no such option in git and does not read
+    /// it.
+    ignored_lines: ?*IgnoredLines = null,
+    /// `-W`, `--function-context`: each hunk shows the whole function it
+    /// changes. What starts one is `function_line`. It changes no count.
+    function_context: bool = false,
     /// How many hexadecimal characters the `index` line carries. git's own
     /// default is seven in a small repository and grows with the object
     /// count; a caller that wants git's exact line passes what
@@ -974,6 +988,17 @@ pub const Options = struct {
         };
     }
 
+    /// Which changes make a hunk and what it shows around them, as parallax
+    /// takes it. `IgnoredLines` is the context's to ask.
+    pub fn grouping(options: Options) parallax.HunkOptions {
+        return .{
+            .context = options.context,
+            .inter_hunk_context = options.inter_hunk_context,
+            .ignore_blank_lines = options.ignore_blank_lines,
+            .function_context = options.function_context,
+        };
+    }
+
     /// The options `change`'s lines are compared with: with the algorithm
     /// of the driver its old path names, as git's `run_diff_cmd` and
     /// `run_diffstat` set it, a name git does not know changing nothing.
@@ -1054,6 +1079,71 @@ pub const Prefixes = struct {
 /// (`porcelain`), or colour alone (`color`). git's `--word-diff=color` and
 /// `--color-words` turn colour on as well, which is `Options.colors`.
 pub const WordDiff = words.Style;
+
+/// The expressions of `-I<regex>`, ready for any number of diffs, one at a
+/// time: a search keeps its scratch space here.
+pub const IgnoredLines = struct {
+    gpa: Allocator,
+    regexes: []ere.Regex,
+    vm: ere.Vm,
+    /// Why a search did not end, which the diff that asked returns.
+    failed: ?ere.Regex.FindError = null,
+
+    pub const InitError = Allocator.Error || error{
+        /// An expression that does not compile: git's "invalid regex given
+        /// to -I".
+        InvalidIgnorePattern,
+    };
+
+    /// `patterns` are extended expressions, each looked for in one line at
+    /// a time.
+    pub fn init(gpa: Allocator, patterns: []const []const u8) InitError!IgnoredLines {
+        const regexes = try gpa.alloc(ere.Regex, patterns.len);
+        errdefer gpa.free(regexes);
+        var room: usize = 1;
+        var made: usize = 0;
+        errdefer for (regexes[0..made]) |*regex| regex.deinit();
+        for (patterns, regexes) |pattern, *regex| {
+            regex.* = ere.Regex.compile(gpa, pattern, .{ .syntax = .extended, .newline = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPattern, error.PatternTooComplex => return error.InvalidIgnorePattern,
+            };
+            made += 1;
+            room = @max(room, regex.program.len);
+        }
+        return .{ .gpa = gpa, .regexes = regexes, .vm = try .init(gpa, room) };
+    }
+
+    pub fn deinit(ignored: *IgnoredLines) void {
+        for (ignored.regexes) |*regex| regex.deinit();
+        ignored.gpa.free(ignored.regexes);
+        ignored.vm.deinit(ignored.gpa);
+        ignored.* = undefined;
+    }
+
+    /// Whether one of the expressions matches `line`, which may end in a
+    /// newline; `false` with no expressions. A search that fails says no,
+    /// and `finish` reports it.
+    pub fn matches(ignored: ?*IgnoredLines, line: []const u8) bool {
+        const i = ignored orelse return false;
+        const bare = std.mem.cutSuffix(u8, line, "\n") orelse line;
+        for (i.regexes) |*regex| {
+            const found = regex.findWith(&i.vm, bare, false) catch |err| {
+                i.failed = err;
+                return false;
+            };
+            if (found != null) return true;
+        }
+        return false;
+    }
+
+    /// Whether every line since the last call was looked at to its end.
+    pub fn finish(ignored: ?*IgnoredLines) ere.Regex.FindError!void {
+        const i = ignored orelse return;
+        defer i.failed = null;
+        if (i.failed) |err| return err;
+    }
+};
 
 /// A rule for the text after a hunk's `@@` in place of git's default: given
 /// a line without its newline, the part to show when the line starts a
@@ -1342,8 +1432,29 @@ pub fn blobNumStat(gpa: Allocator, io: Io, old: []const u8, new: []const u8, opt
 fn countLines(differ: *parallax.Differ, io: Io, old: []const u8, new: []const u8, binary: bool, options: Options) Self.TextError!NumStat {
     if (binary) return .{ .plus = 0, .minus = 0, .binary = true };
     try checkTextSize(old, new);
-    const counts = (try changedLines(differ, io, .{ .old = old, .new = new }, options)).stat();
-    return .{ .plus = counts.added, .minus = counts.removed, .binary = false };
+    const found = try changedLines(differ, io, .{ .old = old, .new = new }, options);
+    const counts = found.stat();
+    if (!options.ignore_blank_lines and options.ignored_lines == null) return .{ .plus = counts.added, .minus = counts.removed, .binary = false };
+    // Of the hunks' lines alone, and those as they are without the function
+    // around them, as git's stat has them.
+    var grouping = options.grouping();
+    grouping.function_context = false;
+    var hunks = found.hunks(grouping);
+    var out: NumStat = .{ .plus = 0, .minus = 0, .binary = false };
+    while (hunks.next(Lines{ .options = &options })) |hunk| for (hunk.changes) |change| {
+        out.plus += change.new_len;
+        out.minus += change.old_len;
+    };
+    try IgnoredLines.finish(options.ignored_lines);
+    return out;
+}
+
+/// Whether a hunk is made of what `found` holds.
+fn hasHunk(found: parallax.Diff, options: Options) Self.TextError!bool {
+    var hunks = found.hunks(options.grouping());
+    const any = hunks.next(Lines{ .options = &options }) != null;
+    try IgnoredLines.finish(options.ignored_lines);
+    return any;
 }
 
 /// The lines `options` finds changed between `texts`, as git's `xdi_diff`
@@ -1426,7 +1537,7 @@ pub fn numstat(gpa: Allocator, io: Io, inputs: NumstatInputs, options: Options) 
 /// The object's bytes, the database allocator's, or `null` where it is
 /// longer than `limit` and was not read. A delta is read whatever its
 /// length, as making it whole is how its length is used.
-fn readUpTo(io: Io, db: *odb_mod.Odb, oid: Oid, limit: u64) odb_mod.Error!?[]u8 {
+pub fn readUpTo(io: Io, db: *odb_mod.Odb, oid: Oid, limit: u64) odb_mod.Error!?[]u8 {
     switch (try db.readOrStream(io, oid, limit)) {
         .whole => |found| return found.bytes,
         .stream => |stream| {
@@ -1946,9 +2057,9 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     defer differ.deinit();
     const chosen = try options.ofDriver(pair.arena.allocator(), io, inputs.drivers, change);
     const lines: ?parallax.Diff = if (binary) null else try changedLines(&differ, io, texts, chosen);
-    // Sides that convert to one text, or differ in whitespace not looked
-    // at, have no hunk.
-    if (lines) |found| if (found.changes.len == 0 and !mustShowHeader(header)) return;
+    // Sides that convert to one text, or differ in whitespace or lines not
+    // looked at, have no hunk.
+    if (lines) |found| if (!mustShowHeader(header) and !try hasHunk(found, chosen)) return;
     try writeHeader(gpa, w, colors, header);
 
     // The mode is on the index line only when it did not change and the
@@ -1982,7 +2093,7 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     if (new) |entry| if (entry.mode == .symlink) {
         body_options.whitespace_rule &= ~whitespace.incomplete_line;
     };
-    if (options.function_line == null and options.function_context_names) body_options.function_line = try pair.functionLine();
+    if (options.function_line == null and (options.function_context_names or options.function_context)) body_options.function_line = try pair.functionLine();
     const word_regex = if (options.word_diff == .none) null else options.word_regex orelse pair.wordRegex() orelse options.configured_word_regex;
     try writeBody(true, gpa, io, w, .{ .texts = texts, .diff = lines.? }, body_options, .{ .files = .{ .old = old_label, .new = new_label }, .recorder = inputs.recorder, .word_regex = word_regex });
     try pair.finish();
@@ -2171,29 +2282,38 @@ fn writeBody(comptime words_allowed: bool, gpa: Allocator, io: Io, w: *Io.Writer
         out.* = try std.mem.concat(gpa, u8, &.{ name, if (tab) "\t" else "" });
     };
     const unified_options: parallax.UnifiedOptions = .{
-        .hunks = .{ .context = options.context, .inter_hunk_context = options.inter_hunk_context },
+        .hunks = options.grouping(),
         .function_names = options.function_context_names,
         .files = if (files != null) .{ .old = names[0], .new = names[1] } else null,
         .suppress_blank_empty = options.suppress_blank_empty,
     };
     if (words_allowed) {
-        if (word_diff) return writeWords(gpa, io, w, .{ .diff = diff, .options = unified_options, .rule = options.function_line, .painter = painter.? }, options, extras.word_regex);
+        if (word_diff) {
+            try writeWords(gpa, io, w, .{ .diff = diff, .options = unified_options, .painter = painter.? }, options, extras.word_regex);
+            return IgnoredLines.finish(options.ignored_lines);
+        }
     }
-    try parallax.writeUnified(w, diff, unified_options, Lines{ .rule = options.function_line, .painter = painter });
+    try parallax.writeUnified(w, diff, unified_options, Lines{ .options = &options, .painter = painter });
+    try IgnoredLines.finish(options.ignored_lines);
 }
 
 /// `paint.Painter`, named where a `paint` method would hide the module.
 const PatchPainter = paint.Painter;
 
 /// What parallax's unified writer asks of each line: the function lines by
-/// the caller's rule, git's default where there is none, and the lines
-/// through the painter where there is one.
+/// the caller's rule, git's default where there is none, the lines whose
+/// changes start no hunk, and the lines through the painter where there is
+/// one.
 const Lines = struct {
-    rule: ?FunctionLine,
-    painter: ?*PatchPainter,
+    options: *const Options,
+    painter: ?*PatchPainter = null,
 
     pub fn heading(l: Lines, line: []const u8) ?[]const u8 {
-        return FunctionLine.heading(l.rule, line);
+        return FunctionLine.heading(l.options.function_line, line);
+    }
+
+    pub fn ignore(l: Lines, line: []const u8) bool {
+        return IgnoredLines.matches(l.options.ignored_lines, line);
     }
 
     pub fn paint(l: Lines, w: *Io.Writer, line: parallax.UnifiedLine) Io.Writer.Error!void {
@@ -2205,11 +2325,15 @@ const Lines = struct {
 /// The unified writer's lines under a word diff: the content lines' words
 /// through `words.Painter`, which hands it the rest.
 const WordLines = struct {
-    rule: ?FunctionLine,
+    options: *const Options,
     painter: *words.Painter,
 
     pub fn heading(l: WordLines, line: []const u8) ?[]const u8 {
-        return FunctionLine.heading(l.rule, line);
+        return FunctionLine.heading(l.options.function_line, line);
+    }
+
+    pub fn ignore(l: WordLines, line: []const u8) bool {
+        return IgnoredLines.matches(l.options.ignored_lines, line);
     }
 
     pub fn paint(l: WordLines, w: *Io.Writer, line: parallax.UnifiedLine) words.Error!void {
@@ -2217,12 +2341,11 @@ const WordLines = struct {
     }
 };
 
-/// A diff to write as a word diff, and how: the unified writer's options,
-/// the function line rule, and the painter of the file and hunk lines.
+/// A diff to write as a word diff, and how: the unified writer's options
+/// and the painter of the file and hunk lines.
 const WordBody = struct {
     diff: parallax.Diff,
     options: parallax.UnifiedOptions,
-    rule: ?FunctionLine,
     painter: *paint.Painter,
 };
 
@@ -2246,7 +2369,7 @@ fn writeWords(gpa: Allocator, io: Io, w: *Io.Writer, body: WordBody, options: Op
         .inner = body.painter,
     };
     defer painter.deinit();
-    try parallax.writeUnified(w, body.diff, body.options, WordLines{ .rule = body.rule, .painter = &painter });
+    try parallax.writeUnified(w, body.diff, body.options, WordLines{ .options = &options, .painter = &painter });
     try painter.finish(w);
 }
 

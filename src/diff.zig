@@ -1,6 +1,7 @@
 //! Public diff namespace. Implementation is in `diff/diff.zig`.
 
 pub const blame = @import("diff/blame.zig");
+pub const check = @import("diff/check.zig");
 pub const combined = @import("diff/combined.zig");
 pub const driver = @import("diff/driver.zig");
 pub const external = @import("diff/external.zig");
@@ -29,6 +30,7 @@ pub const index = @import("diff/diff.zig").index;
 pub const NumStat = @import("diff/diff.zig").NumStat;
 pub const Options = @import("diff/diff.zig").Options;
 pub const FunctionLine = @import("diff/diff.zig").FunctionLine;
+pub const IgnoredLines = @import("diff/diff.zig").IgnoredLines;
 pub const FilePair = @import("diff/diff.zig").FilePair;
 pub const WordDiff = @import("diff/diff.zig").WordDiff;
 pub const WordDiffError = @import("diff/diff.zig").WordDiffError;

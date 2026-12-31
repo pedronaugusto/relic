@@ -144,6 +144,7 @@ test {
     _ = @import("text/glob.zig");
     _ = @import("diff/patch_id.zig");
     _ = @import("diff/pickaxe.zig");
+    _ = @import("diff/check.zig");
     _ = @import("diff/similarity.zig");
     _ = @import("diff/moved.zig");
     _ = @import("checkout/filter.zig");
