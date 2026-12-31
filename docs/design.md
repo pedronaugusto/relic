@@ -185,6 +185,14 @@ stay two, or a block would be found that git does not find. Moves and copies are
 one search, over one file or many. The reverse blame is the same walk with
 children in the parents' place, the commits taken oldest first.
 
+A line log is rev_walk's, because it walks commits, and it writes nothing: each
+entry has the commit's changes and the lines as that commit has them, and
+diff.unified takes both. The lines are an input of the patch, not an option,
+because they belong to one file of one commit. Which lines changed is always
+decided by git's plain comparison; the options a patch is written with may leave
+it without a hunk, never without its commit. The ranges -L names are read,
+ordered and joined in diff.line_range, for blame and the log alike.
+
 A switch is one function, commit.switching.to, over parts others use too. The
 move of HEAD with its log line, its hooks and the end of what was under way is
 repo/switched.zig's, which bisect calls after its own move of the tree. Merging

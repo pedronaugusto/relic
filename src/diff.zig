@@ -62,6 +62,7 @@ pub const SubmoduleFormat = @import("diff/diff.zig").SubmoduleFormat;
 pub const SubmoduleChange = @import("diff/diff.zig").SubmoduleChange;
 pub const SubmoduleWriter = @import("diff/diff.zig").SubmoduleWriter;
 pub const PathHeader = @import("diff/diff.zig").PathHeader;
+pub const PathLines = @import("diff/diff.zig").PathLines;
 pub const unified = @import("diff/diff.zig").unified;
 pub const Texts = @import("diff/diff.zig").Texts;
 pub const unifiedBody = @import("diff/diff.zig").unifiedBody;

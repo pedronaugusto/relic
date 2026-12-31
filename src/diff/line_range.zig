@@ -31,6 +31,51 @@ pub const LineRange = struct {
     last: ?u32 = null,
 };
 
+/// Lines counted from zero, `end` the first after them.
+pub const Span = struct {
+    start: u32,
+    end: u32,
+
+    fn lessThan(_: void, a: Span, b: Span) bool {
+        return a.start < b.start;
+    }
+};
+
+/// How many lines `text` has, the last with a line ending or without.
+pub fn countLines(text: []const u8) error{InputTooLarge}!u32 {
+    if (text.len > std.math.maxInt(u32)) return error.InputTooLarge;
+    const newlines = std.mem.count(u8, text, "\n");
+    const unterminated = text.len != 0 and text[text.len - 1] != '\n';
+    return @intCast(newlines + @intFromBool(unterminated));
+}
+
+/// `ranges` of a file of `line_count` lines in the file's order, those that
+/// overlap or touch made one; the whole file where there is none.
+pub fn spans(arena: Allocator, ranges: []const LineRange, line_count: u32) (Allocator.Error || error{ LineRangeInvalid, LineRangePastEnd })![]const Span {
+    if (ranges.len == 0) return arena.dupe(Span, &.{.{ .start = 0, .end = line_count }});
+    const given = try arena.alloc(Span, ranges.len);
+    for (ranges, given) |range, *span| {
+        const last = range.last orelse @max(range.first, line_count);
+        if (range.first == 0 or last < range.first) return error.LineRangeInvalid;
+        // From the first line to the last is a file with no line in it too.
+        const everything = range.first == 1 and range.last == null;
+        if (range.first > line_count and !everything) return error.LineRangePastEnd;
+        span.* = .{ .start = range.first - 1, .end = @min(last, line_count) };
+    }
+    // Unique: spans that begin alike become one, whichever is first.
+    std.mem.sortUnstable(Span, given, {}, Span.lessThan);
+    var kept: usize = 0;
+    for (given[1..]) |span| {
+        if (span.start <= given[kept].end) {
+            given[kept].end = @max(given[kept].end, span.end);
+        } else {
+            kept += 1;
+            given[kept] = span;
+        }
+    }
+    return given[0 .. kept + 1];
+}
+
 /// What a range is read by.
 pub const Options = struct {
     /// The last line of the range given before this one: a search begins on

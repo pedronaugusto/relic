@@ -40,7 +40,9 @@ const sorting = @import("../sorting.zig");
 const moved = @import("moved.zig");
 const binarypatch = @import("binary.zig");
 const labels = @import("labels.zig");
+const clipped = @import("clipped.zig");
 const common_tail = @import("common_tail.zig");
+const LineRange = @import("line_range.zig").LineRange;
 
 const Oid = hash.Oid;
 
@@ -1449,10 +1451,12 @@ fn countLines(differ: *parallax.Differ, io: Io, old: []const u8, new: []const u8
     return out;
 }
 
-/// Whether a hunk is made of what `found` holds.
-fn hasHunk(found: parallax.Diff, options: Options) Self.TextError!bool {
+/// Whether a hunk is made of what `found` holds, or of what `lines` cut from
+/// it.
+fn hasHunk(found: parallax.Diff, options: Options, lines: ?[]const LineRange) Self.TextError!bool {
+    const context: Lines = .{ .options = &options };
     var hunks = found.hunks(options.grouping());
-    const any = hunks.next(Lines{ .options = &options }) != null;
+    const any = if (lines) |only| clipped.any(found, options.grouping(), only, context) else hunks.next(context) != null;
     try IgnoredLines.finish(options.ignored_lines);
     return any;
 }
@@ -1633,7 +1637,16 @@ pub const UnifiedInputs = struct {
     /// alone, and every file comes in the order of its old path, as git
     /// sorts its queue for them. `null` writes `changes` as they are.
     headers: ?[]const PathHeader = null,
+    /// `git log -L`: of a file named here by its new path, only these lines
+    /// are shown, a hunk for each range that something in it changed, which
+    /// holds the whole range and no context beside it. The ranges are in
+    /// order, no two touching, and name their last line, as
+    /// `rev_walk.line_log.Entry.lines` has them.
+    lines: []const PathLines = &.{},
 };
+
+/// Lines of the file at `path`.
+pub const PathLines = struct { path: []const u8, lines: []const LineRange };
 
 /// A header line, or lines, for a path's patch: `UnifiedInputs.headers`.
 /// `path` is the path's old one where it has one.
@@ -1825,7 +1838,9 @@ fn writeMetainfo(gpa: Allocator, io: Io, inputs: UnifiedInputs, change: Change, 
 }
 
 fn writeChange(gpa: Allocator, io: Io, inputs: UnifiedInputs, change: Change, w: *Io.Writer, options: Options, r: ?*paint.Recorder) UnifiedError!void {
-    const file: FileInputs = .{ .db = inputs.db, .drivers = inputs.drivers, .textconv = inputs.textconv, .change = change, .recorder = r, .headers = inputs.headers orelse &.{} };
+    const file: FileInputs = .{ .db = inputs.db, .drivers = inputs.drivers, .textconv = inputs.textconv, .change = change, .recorder = r, .headers = inputs.headers orelse &.{}, .lines = for (inputs.lines) |of| {
+        if (change.new != null and std.mem.eql(u8, of.path, change.new.?.path)) break of.lines;
+    } else null };
     if (change.old != null and change.new != null and typeChanged(change.old.?.mode, change.new.?.mode)) {
         try writeSide(gpa, io, inputs, file, w, options, change.old, null);
         return writeSide(gpa, io, inputs, file, w, options, null, change.new);
@@ -1858,6 +1873,8 @@ const FileInputs = struct {
     change: Change,
     recorder: ?*paint.Recorder,
     headers: []const PathHeader,
+    /// `UnifiedInputs.lines` of the change's path, where it is named there.
+    lines: ?[]const LineRange,
 };
 
 /// Whether a patch decides a side past `core.bigFileThreshold` binary for
@@ -2059,7 +2076,7 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     const lines: ?parallax.Diff = if (binary) null else try changedLines(&differ, io, texts, chosen);
     // Sides that convert to one text, or differ in whitespace or lines not
     // looked at, have no hunk.
-    if (lines) |found| if (!mustShowHeader(header) and !try hasHunk(found, chosen)) return;
+    if (lines) |found| if (!mustShowHeader(header) and !try hasHunk(found, chosen, inputs.lines)) return;
     try writeHeader(gpa, w, colors, header);
 
     // The mode is on the index line only when it did not change and the
@@ -2095,7 +2112,7 @@ fn writeFilePatch(gpa: Allocator, io: Io, inputs: FileInputs, w: *Io.Writer, opt
     };
     if (options.function_line == null and (options.function_context_names or options.function_context)) body_options.function_line = try pair.functionLine();
     const word_regex = if (options.word_diff == .none) null else options.word_regex orelse pair.wordRegex() orelse options.configured_word_regex;
-    try writeBody(true, gpa, io, w, .{ .texts = texts, .diff = lines.? }, body_options, .{ .files = .{ .old = old_label, .new = new_label }, .recorder = inputs.recorder, .word_regex = word_regex });
+    try writeBody(true, gpa, io, w, .{ .texts = texts, .diff = lines.? }, body_options, .{ .files = .{ .old = old_label, .new = new_label }, .recorder = inputs.recorder, .word_regex = word_regex, .lines = inputs.lines });
     try pair.finish();
 }
 
@@ -2248,6 +2265,7 @@ const BodyExtras = struct {
     files: ?FileNames = null,
     recorder: ?*paint.Recorder = null,
     word_regex: ?[]const u8 = null,
+    lines: ?[]const LineRange = null,
 };
 
 /// Two texts and the diff of their lines.
@@ -2289,12 +2307,17 @@ fn writeBody(comptime words_allowed: bool, gpa: Allocator, io: Io, w: *Io.Writer
     };
     if (words_allowed) {
         if (word_diff) {
-            try writeWords(gpa, io, w, .{ .diff = diff, .options = unified_options, .painter = painter.? }, options, extras.word_regex);
+            try writeWords(gpa, io, w, .{ .diff = diff, .options = unified_options, .painter = painter.?, .lines = extras.lines }, options, extras.word_regex);
             return IgnoredLines.finish(options.ignored_lines);
         }
     }
-    try parallax.writeUnified(w, diff, unified_options, Lines{ .options = &options, .painter = painter });
+    try writeHunks(w, diff, unified_options, extras.lines, Lines{ .options = &options, .painter = painter });
     try IgnoredLines.finish(options.ignored_lines);
+}
+
+/// Every hunk, or with `lines` theirs.
+fn writeHunks(w: *Io.Writer, found: parallax.Diff, options: parallax.UnifiedOptions, lines: ?[]const LineRange, context: anytype) parallax.WriteError(@TypeOf(context))!void {
+    return if (lines) |only| clipped.write(w, found, options, only, context) else parallax.writeUnified(w, found, options, context);
 }
 
 /// `paint.Painter`, named where a `paint` method would hide the module.
@@ -2347,6 +2370,7 @@ const WordBody = struct {
     diff: parallax.Diff,
     options: parallax.UnifiedOptions,
     painter: *paint.Painter,
+    lines: ?[]const LineRange,
 };
 
 /// The hunks as a word diff: the file and hunk lines by `body`'s painter,
@@ -2369,7 +2393,7 @@ fn writeWords(gpa: Allocator, io: Io, w: *Io.Writer, body: WordBody, options: Op
         .inner = body.painter,
     };
     defer painter.deinit();
-    try parallax.writeUnified(w, body.diff, body.options, WordLines{ .options = &options, .painter = &painter });
+    try writeHunks(w, body.diff, body.options, body.lines, WordLines{ .options = &options, .painter = &painter });
     try painter.finish(w);
 }
 

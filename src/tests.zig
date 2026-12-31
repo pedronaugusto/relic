@@ -225,6 +225,7 @@ test {
         _ = @import("testing/ref_transactions.zig");
         _ = @import("testing/long_names.zig");
         _ = @import("testing/follow.zig");
+        _ = @import("testing/line_log.zig");
         _ = @import("testing/textconv.zig");
         _ = @import("testing/hunk_headers.zig");
         _ = @import("testing/word_diff.zig");

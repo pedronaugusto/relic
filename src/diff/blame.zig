@@ -291,42 +291,6 @@ fn sameCommit(a: ?Oid, b: ?Oid) bool {
     return one.eql(b orelse return false);
 }
 
-/// Lines counted from zero, `end` the first after them.
-const Span = struct {
-    start: u32,
-    end: u32,
-
-    fn lessThan(_: void, a: Span, b: Span) bool {
-        return a.start < b.start;
-    }
-};
-
-/// `ranges` in the file's order, those that overlap or touch made one.
-fn spans(arena: Allocator, ranges: []const LineRange, line_count: u32) (Allocator.Error || error{ LineRangeInvalid, LineRangePastEnd })![]const Span {
-    if (ranges.len == 0) return arena.dupe(Span, &.{.{ .start = 0, .end = line_count }});
-    const given = try arena.alloc(Span, ranges.len);
-    for (ranges, given) |range, *span| {
-        const last = range.last orelse @max(range.first, line_count);
-        if (range.first == 0 or last < range.first) return error.LineRangeInvalid;
-        // From the first line to the last is a file with no line in it too.
-        const everything = range.first == 1 and range.last == null;
-        if (range.first > line_count and !everything) return error.LineRangePastEnd;
-        span.* = .{ .start = range.first - 1, .end = @min(last, line_count) };
-    }
-    // Unique: spans that begin alike become one, whichever is first.
-    std.mem.sortUnstable(Span, given, {}, Span.lessThan);
-    var kept: usize = 0;
-    for (given[1..]) |span| {
-        if (span.start <= given[kept].end) {
-            given[kept].end = @max(given[kept].end, span.end);
-        } else {
-            kept += 1;
-            given[kept] = span;
-        }
-    }
-    return given[0 .. kept + 1];
-}
-
 /// The commits a blame that ends at `options.oldest` goes through: what
 /// `git rev-list <commit> <merging>... ^<oldest>...` lists.
 fn newerThan(arena: Allocator, gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: Inputs, options: Options) rev_walk.Error!Oid.Set {
@@ -419,16 +383,6 @@ pub fn marks(config: *const config_mod.Config) config_mod.ValueError!Marks {
         .ignored = try config.getBool("blame.markignoredlines", false),
         .unblamable = try config.getBool("blame.markunblamablelines", false),
     };
-}
-
-/// How many lines `text` holds, a last one without a newline counted: a
-/// `u32` numbers them, as a diff does, so a text of 4 GiB or more is
-/// `error.InputTooLarge`.
-fn lineCount(text: []const u8) error{InputTooLarge}!u32 {
-    if (text.len > std.math.maxInt(u32)) return error.InputTooLarge;
-    const newlines = std.mem.count(u8, text, "\n");
-    const unterminated = text.len != 0 and text[text.len - 1] != '\n';
-    return @intCast(newlines + @intFromBool(unterminated));
 }
 
 /// Lines under suspicion, git's `blame_entry`: where they begin in the file
@@ -622,9 +576,9 @@ const Scoreboard = struct {
         var out_arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer out_arena.deinit();
         const text = try s.textFor(blamed);
-        const line_count = try lineCount(text);
+        const line_count = try line_range.countLines(text);
         if (s.options.moves != null or s.options.copies != null) s.final = try .of(s.arena, text, line_count);
-        const asked = try spans(s.arena, s.options.lines, line_count);
+        const asked = try line_range.spans(s.arena, s.options.lines, line_count);
         var asked_count: usize = 0;
         for (asked) |span| asked_count += span.end - span.start;
         for (asked) |span| if (span.end != span.start) try blamed.suspects.append(s.gpa, .{ .final = span.start, .at = span.start, .len = span.end - span.start });
