@@ -67,7 +67,7 @@
       "name": "release",
       "dispatch": true,
       "at_once": {
-        "jobs": 14,
+        "jobs": 12,
         "macos": 2
       },
       "jobs": [
@@ -117,19 +117,19 @@
           "work": "343d8095818cc07d55359f6018b8721764ea577a24f393b567c90fe286746371"
         },
         {
-          "name": "compile Linux release legs (ReleaseFast, hardened) 1/3 (ci-test -Doptimize=fast -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3 -Dci-compile-part=1/2)",
+          "name": "compile (ubuntu-latest, ReleaseFast) 1/2",
           "os": "ubuntu-latest",
-          "work": "f74400cdd222250b8ffb458465ac8da6e88e65dc87c9fa7243be9280dd78d00e"
+          "work": "4716ca45ae274d21a4efadce7cff32052738e1ddcc49d147b4d61682be3bbd04"
         },
         {
-          "name": "compile Linux release legs (ReleaseFast, hardened) 2/3 (ci-test -Doptimize=fast -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3 -Dci-compile-part=2/2)",
+          "name": "compile (ubuntu-latest, ReleaseFast) 2/2",
           "os": "ubuntu-latest",
-          "work": "3f49cae2eb335b37f2d7d700df04bd875051765c13c1d3681b7d5df9967bb0ac"
+          "work": "50a31d1985cb1b4252cf5dd7bead8bf90e7942ad653252859c740dff1c6dd841"
         },
         {
-          "name": "compile Linux release legs (ReleaseFast, hardened) 3/3 (hardened -Dci-lint=false -Dci-bench-smoke=false -Dcpu=x86_64_v3)",
+          "name": "compile hardened",
           "os": "ubuntu-latest",
-          "work": "326f575ef9a0de912775bee981ffbd01e891a31aaf458bd563db96750894007a"
+          "work": "8a14166d1296d6de5e227654256dfdfe940ef0b248a8fb3eadf93ac745cacbfe"
         },
         {
           "name": "test (ubuntu-latest, Debug)",
@@ -172,9 +172,9 @@
           "work": "e4ba74933329f4853dc9b5a99ced645aa24c0e11f2766fb76df9cd2b4ca14dc0"
         },
         {
-          "name": "Linux release legs (ReleaseFast, hardened)",
+          "name": "test (ubuntu-latest, ReleaseFast)",
           "os": "ubuntu-latest",
-          "work": "6e3835b93bf7be13dfd99090bc4f399830b88b3bd814aabeb8228e18a3e7597d"
+          "work": "03bacfe09d1643e9c143a9f1c4bae81cc93d0f06b67364c9a78a09212e15233d"
         },
         {
           "name": "SDK link (Windows)",
@@ -185,6 +185,11 @@
           "name": "link (macOS)",
           "os": "ubuntu-latest",
           "work": "ae234811cf74d75af5b15ead49615f15c9981bbd836998de1bff06fcbfb7f455"
+        },
+        {
+          "name": "hardened",
+          "os": "ubuntu-latest",
+          "work": "10c16a74a872f9ff6478d5333497826fb50fcc535cc62d00fe86d31f563b8e67"
         }
       ]
     },
@@ -327,24 +332,29 @@
           "work": "7acdd9c5b37ac159dcd7eeba4ed37a62428d844d37fac987de2291f54f427b05"
         },
         {
-          "name": "test (windows-11-arm, ReleaseSafe) shard 1/4",
+          "name": "test (windows-11-arm, ReleaseSafe) shard 1/5",
           "os": "windows-11-arm",
-          "work": "0fd3dc91b920854e929ff4d94e53f3491acb5d17bd25c64ea942c9e56e7fbb04"
+          "work": "f507012906cc61018dd993500635d651d6e4005e327da7fd1d32586fca52465c"
         },
         {
-          "name": "test (windows-11-arm, ReleaseSafe) shard 2/4",
+          "name": "test (windows-11-arm, ReleaseSafe) shard 2/5",
           "os": "windows-11-arm",
-          "work": "0edfc931b8b11d02b599388629cf80747bfd2c4b4d0d416c4df8436dc992e24e"
+          "work": "5c9ac46ef67ff419010404f3aa08656b49099b69042501668dc9559796d9202b"
         },
         {
-          "name": "test (windows-11-arm, ReleaseSafe) shard 3/4",
+          "name": "test (windows-11-arm, ReleaseSafe) shard 3/5",
           "os": "windows-11-arm",
-          "work": "d4a168c2a2b592d91444c36c1ba57f97289f95a97bcb08a9fb89f86478864d3b"
+          "work": "0b258e3f130b6340db04e044446c9fc0a0fbcf53e70dfde5e427c320367ab822"
         },
         {
-          "name": "test (windows-11-arm, ReleaseSafe) shard 4/4",
+          "name": "test (windows-11-arm, ReleaseSafe) shard 4/5",
           "os": "windows-11-arm",
-          "work": "faf507fd9ea85e091521e59dfdb2ae71835fd5810b3ba5dc7364946c8722df17"
+          "work": "3541ea60c21debec61197e1d4f69436c9a0c3a9e39ca36bbbd14f004b6536f85"
+        },
+        {
+          "name": "test (windows-11-arm, ReleaseSafe) shard 5/5",
+          "os": "windows-11-arm",
+          "work": "d82f857bd122a8f113a7fae80da85fa57d86b72df2612f3b1d42fdfab84b6143"
         },
         {
           "name": "test (x86_64-linux-musl on ubuntu-latest, Debug)",

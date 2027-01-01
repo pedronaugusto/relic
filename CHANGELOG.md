@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.34.0] - 2027-01-01
+
 ### Breaking
 
 - `diff.blame.Hunk.commit` may be `null`, for lines of a buffer that no commit has. Migration: `.?` where no `diff.blame.Inputs.buffer` is given.
@@ -18,7 +20,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `refs.names.Root` gains `checkout_autostash_head`, the ref `git checkout --merge` keeps set-aside changes at while it works. Migration: add the name to a switch without an `else`.
 - `worktree.attributes.Rule` gains `text`, the pattern as its line has it, unquoted, which has no default. Migration: none for a rule from `worktree.attributes.Attrs`; set it in one made by hand.
 - `odb.Odb.Filling` holds `odb.Odb.Filling.writer` and `odb.Odb.Filling.dir` in its new field `file`, which is `null` for a pack begun while writes are held back. Migration: `filling.file.?.writer` for `filling.writer`.
-- relic is on strand 0.20, uplink 0.17 and cloak 0.28: a program that uses one of them beside it moves to it. Migration: pin the same three in its manifest.
+- relic is on strand 0.21, uplink 0.18, reactor 0.14, conduit 0.15 and cloak 0.28: a program that uses one of them beside it moves to it. Migration: pin the same in its manifest.
+- uplink 0.18 cancels the handler of a request whose client has gone. So a push or a fetch `relic_net.http_backend` serves ends there, as where its connection is lost: the refs of a push are moved or they are not, and nobody hears its report. Migration: `cancel_gone = false` in the server's options where each is to run to its end.
 
 ### Added
 
@@ -53,7 +56,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Pins cloak 0.28.0, conduit 0.14.1, reactor 0.13.2, strand 0.20.0 and uplink 0.17.0.
+- Pins cloak 0.28.0, conduit 0.15.0, reactor 0.14.0, strand 0.21.0 and uplink 0.18.0; developed on preflight 0.28.1.
 
 ### Fixed
 
@@ -3057,7 +3060,8 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.33.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/pedronaugusto/relic/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/pedronaugusto/relic/compare/v0.32.1...v0.33.0
 [0.32.1]: https://github.com/pedronaugusto/relic/compare/v0.32.0...v0.32.1
 [0.32.0]: https://github.com/pedronaugusto/relic/compare/v0.31.2...v0.32.0

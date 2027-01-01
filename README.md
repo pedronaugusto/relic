@@ -13,7 +13,7 @@ Its architecture is described in [docs/design.md](docs/design.md).
 ## Install
 
 ```sh
-zig fetch --save "git+https://github.com/pedronaugusto/relic#v0.33.0"
+zig fetch --save "git+https://github.com/pedronaugusto/relic#v0.34.0"
 ```
 
 ```zig
