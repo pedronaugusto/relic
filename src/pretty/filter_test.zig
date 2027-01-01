@@ -71,10 +71,10 @@ fn expectSame(io: Io, r: *testgit.Repo, repo: *repo_mod.Repository, args: []cons
 /// nothing, its whole log, where the git at hand does not answer them so. One
 /// built with a regcomp that takes no empty expression (FreeBSD's) refuses an
 /// empty pattern, and git for Windows leaves a commit with an empty message
-/// out of `--grep=^$`, which git elsewhere shows for the blank line that ends
-/// its headers.
+/// out of every `--grep`, where git elsewhere matches the blank line that
+/// ends its headers.
 fn askedForEvery(io: Io, r: *testgit.Repo, args: []const []const u8) ![]const []const u8 {
-    if (std.mem.eql(u8, args[0], "--grep=^$")) return if (builtin.target.os.tag == .windows) &.{} else args;
+    if (builtin.target.os.tag == .windows and std.mem.startsWith(u8, args[0], "--grep=")) return &.{};
     var c = try r.capture(io, &.{ "log", "--format=%H", args[0] });
     defer c.deinit(r.gpa);
     return if (c.code == 128 and std.mem.find(u8, c.stderr, "empty (sub)expression") != null) &.{} else args;

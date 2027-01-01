@@ -32,7 +32,7 @@
       "ReleaseSafe": 3
     },
     "linux_arm": 1,
-    "windows_arm": 4,
+    "windows_arm": 5,
     "tsan": 1,
     "freebsd": 1,
     "riscv64": 1,
