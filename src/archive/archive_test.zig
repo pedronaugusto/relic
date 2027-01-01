@@ -109,6 +109,7 @@ test "a commit is archived as git archives it: tar with every kind of entry, att
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try expect.failure(error.PathspecNoMatch, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .pathspecs = &.{"nowhere"}, .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
+    try expect.failure(error.PrefixHoldsNul, archive_mod.archive(gpa, io, &out.writer, .{ .repo = &repo, .treeish = head }, .{ .prefix = "a\x00b/", .grants = .{ .programs = null, .hooks = null, .filters = .configured } }));
 }
 
 test "export-subst names people by the mailmap and commits by their refs, and tar.umask=user is the process's" {

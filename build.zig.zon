@@ -38,6 +38,11 @@
             .hash = "warp-0.8.0-JASxFUo7OwCUVNwBbaF5IUVum2Gi7jtHsDWCp_WlsvLs",
         },
 
+        .hold = .{
+            .url = "git+https://github.com/pedronaugusto/hold?ref=v0.6.1#dfd20a9e656029e044bc1285c40acbea7e94fb16",
+            .hash = "hold-0.6.1-jtBiepiyDQA80n4GzpBburUiikAYuN8FNkXQV1rQrqGS",
+        },
+
         .almanac = .{
             .url = "git+https://github.com/pedronaugusto/almanac?ref=v0.3.0#44fc6705ffa231f9c34e620ff33d97ce3de4406f",
             .hash = "almanac-0.3.0-sQeSOQQSDgDo1Sytcorq5W5BgOzXflphQotTlVasPEXB",

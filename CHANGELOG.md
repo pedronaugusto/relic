@@ -22,6 +22,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `odb.Odb.Filling` holds `odb.Odb.Filling.writer` and `odb.Odb.Filling.dir` in its new field `file`, which is `null` for a pack begun while writes are held back. Migration: `filling.file.?.writer` for `filling.writer`.
 - relic is on strand 0.21, uplink 0.18, reactor 0.14, conduit 0.15 and cloak 0.28: a program that uses one of them beside it moves to it. Migration: pin the same in its manifest.
 - uplink 0.18 cancels the handler of a request whose client has gone. So a push or a fetch `relic_net.http_backend` serves ends there, as where its connection is lost: the refs of a push are moved or they are not, and nobody hears its report. Migration: `cancel_gone = false` in the server's options where each is to run to its end.
+- relic is on strand 0.20, uplink 0.17 and cloak 0.28: a program that uses one of them beside it moves to it. Migration: pin the same three in its manifest.
+- `archive.Error` gains `PrefixHoldsNul`, for an `archive.Options.prefix` that holds a NUL, which was written into the names. Migration: add the name to a switch without an `else`.
 
 ### Added
 

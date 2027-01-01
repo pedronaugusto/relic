@@ -29,6 +29,7 @@ const Self = @This();
 
 const std = @import("std");
 const aegis = @import("aegis");
+const hold = @import("hold");
 const warp = @import("warp");
 const Allocator = std.mem.Allocator;
 const assert = aegis.assert;
@@ -72,6 +73,8 @@ pub const Error = error{
     /// A pathspec names nothing in the tree: git's "did not match any
     /// files".
     PathspecNoMatch,
+    /// `Options.prefix` holds a NUL, which no archive's name can.
+    PrefixHoldsNul,
     /// A path longer than a zip can hold.
     PathTooLong,
     /// `tar.umask` is not a number.
@@ -212,240 +215,120 @@ pub const Options = struct {
     user_umask: ?u32 = null,
 };
 
-const record_size = 512;
-const block_size = record_size * 20;
-
+/// The tar as git spells one: hold writes its headers, records and blocks.
 const Tar = struct {
-    w: *Io.Writer,
-    block: [block_size]u8 = undefined,
-    offset: usize = 0,
+    archive: hold.tar.Writer,
     umask: u32,
-    /// The entries' time as git holds one, unsigned: a commit dated before
-    /// 1970 is a time past the ustar field, written to a pax header.
-    time: u64,
+    /// The entries' time, which a global record carries where it is past
+    /// what a header holds.
+    time: Io.Timestamp = .zero,
 
-    fn writeIfNeeded(t: *Tar) Io.Writer.Error!void {
-        if (t.offset == block_size) {
-            try t.w.writeAll(&t.block);
-            t.offset = 0;
-        }
+    const max_time: u64 = 0o77777777777;
+
+    fn init(w: *Io.Writer, umask: u32) Tar {
+        return .{
+            .umask = umask,
+            .archive = .init(w, &.{}, .{
+                .checksum = .nul,
+                .ustar_prefix = 154,
+                .raw_names = true,
+                // gzip would end a block where its writer is flushed, and git's does not.
+                .flush = false,
+            }),
+        };
     }
 
-    fn doWriteBlocked(t: *Tar, data_in: []const u8) Io.Writer.Error!void {
-        var data = data_in;
-        if (t.offset != 0) {
-            const chunk = @min(block_size - t.offset, data.len);
-            @memcpy(t.block[t.offset..][0..chunk], data[0..chunk]);
-            t.offset += chunk;
-            data = data[chunk..];
-            try t.writeIfNeeded();
+    /// The archive's first header, when there is a commit to name or a time
+    /// no header holds. `seconds` is the time as git holds one, unsigned: a
+    /// commit dated before 1970 is a time past what a header holds.
+    fn start(t: *Tar, commit: ?Oid, seconds: u64) Error!void {
+        t.time = hold.Entry.seconds(@intCast(@min(seconds, max_time)));
+        var records: [2]hold.tar.Record = undefined;
+        var n: usize = 0;
+        var hex: [hash.max_hex_len]u8 = undefined;
+        if (commit) |c| {
+            records[n] = .{ .key = "comment", .value = c.hex(&hex) };
+            n += 1;
         }
-        while (data.len >= block_size) {
-            try t.w.writeAll(data[0..block_size]);
-            data = data[block_size..];
+        var digits: [20]u8 = undefined;
+        if (seconds > max_time) {
+            records[n] = .{ .key = "mtime", .value = digits[0..std.fmt.printInt(&digits, seconds, 10, .lower, .{})] };
+            n += 1;
         }
-        if (data.len > 0) {
-            @memcpy(t.block[t.offset..][0..data.len], data);
-            t.offset += data.len;
-        }
+        if (n == 0) return;
+        t.archive.global(.{
+            .entry = .{ .name = "pax_global_header", .uname = "root", .gname = "root", .mtime = t.time },
+            .pax_mode = 0o666,
+            .records = records[0..n],
+        }) catch |err| return begun(err);
     }
 
-    fn finishRecord(t: *Tar) Io.Writer.Error!void {
-        const tail = t.offset % record_size;
-        if (tail != 0) {
-            @memset(t.block[t.offset..][0 .. record_size - tail], 0);
-            t.offset += record_size - tail;
-        }
-        assert.invariant(t.offset % record_size == 0, "a record ends on a record");
-        assert.invariant(t.offset <= block_size, "a record ends within the block");
-        try t.writeIfNeeded();
+    fn entry(t: *Tar, oid: Oid, path: []const u8, mode: u32, body: Body) Error!void {
+        const kind: hold.Entry.Kind = switch (mode & 0o170000) {
+            0o040000, 0o160000 => .directory,
+            0o120000 => .symlink,
+            else => .file,
+        };
+        // What stands in the header for a name or a link that is in a record.
+        var hex: [hash.max_hex_len]u8 = undefined;
+        const oid_hex = oid.hex(&hex);
+        var name_buffer: [hash.max_hex_len + ".data".len]u8 = undefined;
+        var link_buffer: [hash.max_hex_len + "see .paxheader".len]u8 = undefined;
+        const see = bounded(&link_buffer, "see {s}.paxheader", oid_hex);
+        t.archive.begin(.{
+            .entry = .{
+                .kind = kind,
+                .name = path,
+                .link = if (kind == .symlink) body.content else "",
+                .size = if (kind == .file) body.size() else 0,
+                .mode = switch (kind) {
+                    .directory => (mode | 0o777) & ~t.umask,
+                    .symlink => mode | 0o777,
+                    else => (mode | @as(u32, if (mode & 0o100 != 0) 0o777 else 0o666)) & ~t.umask,
+                },
+                .uname = "root",
+                .gname = "root",
+                .mtime = t.time,
+            },
+            .pax_name = see["see ".len..],
+            .pax_mode = 0o666,
+            .ustar_name = bounded(&name_buffer, "{s}.data", oid_hex),
+            .ustar_link = see,
+        }) catch |err| return begun(err);
+        if (kind == .file) try body.pump(t, writePiece);
+        t.archive.end() catch |err| return ended(err);
     }
 
-    /// A piece of an entry's content, the record finished after the last.
-    fn writePiece(t: *Tar, data: []const u8) Error!void {
-        try t.doWriteBlocked(data);
+    fn writePiece(t: *Tar, piece: []const u8) Error!void {
+        try t.archive.contents().writeAll(piece);
     }
 
-    fn writeBlocked(t: *Tar, data: []const u8) Io.Writer.Error!void {
-        try t.doWriteBlocked(data);
-        try t.finishRecord();
+    fn finish(t: *Tar) Error!void {
+        t.archive.finish() catch |err| switch (err) {
+            error.EntryOpen => aegis.assert.never("every entry is ended where it is begun"),
+            error.TooShort, error.TooLong, error.WriteFailed => |e| return ended(e),
+        };
     }
 
-    fn trailer(t: *Tar) Io.Writer.Error!void {
-        const tail = block_size - t.offset;
-        @memset(t.block[t.offset..], 0);
-        try t.w.writeAll(&t.block);
-        if (tail < 2 * record_size) {
-            @memset(&t.block, 0);
-            try t.w.writeAll(&t.block);
-        }
+    fn bounded(buffer: []u8, comptime format: []const u8, oid_hex: []const u8) []const u8 {
+        return std.fmt.bufPrint(buffer, format, .{oid_hex}) catch aegis.assert.never("the buffer holds the longest object name");
+    }
+
+    fn begun(err: hold.tar.Writer.BeginError) Error {
+        return switch (err) {
+            error.WriteFailed => error.WriteFailed,
+            error.EntryOpen => aegis.assert.never("every entry is ended where it is begun"),
+            error.Unrepresentable => aegis.assert.never("the prefix holds no NUL, and a tree's names neither one nor a slash"),
+        };
+    }
+
+    fn ended(err: hold.tar.Writer.EndError) Error {
+        return switch (err) {
+            error.WriteFailed => error.WriteFailed,
+            error.TooShort, error.TooLong => aegis.assert.never("an object's stream gives the bytes its size says, or fails"),
+        };
     }
 };
-
-const Header = extern struct {
-    name: [100]u8,
-    mode: [8]u8,
-    uid: [8]u8,
-    gid: [8]u8,
-    size: [12]u8,
-    mtime: [12]u8,
-    chksum: [8]u8,
-    typeflag: [1]u8,
-    linkname: [100]u8,
-    magic: [6]u8,
-    version: [2]u8,
-    uname: [32]u8,
-    gname: [32]u8,
-    devmajor: [8]u8,
-    devminor: [8]u8,
-    prefix: [155]u8,
-};
-
-comptime {
-    if (@sizeOf(Header) != 500) @compileError("a tar header is 500 bytes");
-    // A header is one record, padded; records fill a block exactly, so a
-    // block written whole ends on a record.
-    if (@sizeOf(Header) > record_size) @compileError("a tar header fits one record");
-    if (block_size % record_size != 0) @compileError("records fill a block exactly");
-    // `prepareHeader` sums the checksum field as spaces by these offsets.
-    if (@offsetOf(Header, "chksum") != 148) @compileError("the checksum field is at 148");
-    if (@sizeOf(@FieldType(Header, "chksum")) != 8) @compileError("the checksum field is 8 bytes");
-}
-
-fn octal(field: []u8, value: u64) void {
-    // "%0<n>o" with its NUL, as xsnprintf writes it
-    const digits = field.len - 1;
-    var v = value;
-    var i = digits;
-    while (i > 0) {
-        i -= 1;
-        field[i] = '0' + @as(u8, @intCast(v & 7));
-        v >>= 3;
-    }
-    // Every value written fits its field: sizes and times past the ustar
-    // limit go to a pax header instead.
-    aegis.assert.invariant(v == 0, "v == 0");
-    field[digits] = 0;
-}
-
-fn prepareHeader(h: *Header, mode: u32, size: u64, time: u64) void {
-    octal(&h.mode, mode & 0o7777);
-    octal(&h.size, if (mode & 0o170000 == 0o100000) size else 0);
-    octal(&h.mtime, time);
-    octal(&h.uid, 0);
-    octal(&h.gid, 0);
-    @memcpy(h.uname[0..4], "root");
-    @memcpy(h.gname[0..4], "root");
-    octal(&h.devmajor, 0);
-    octal(&h.devminor, 0);
-    @memcpy(&h.magic, "ustar\x00");
-    @memcpy(&h.version, "00");
-    const bytes = std.mem.asBytes(h);
-    var sum: u32 = 0;
-    for (bytes, 0..) |b, i| {
-        if (i >= 148 and i < 156) sum += ' ' else sum += b;
-    }
-    octal(&h.chksum, sum);
-}
-
-fn appendExtHeader(a: Allocator, out: *std.ArrayList(u8), keyword: []const u8, value: []const u8) Allocator.Error!void {
-    var len: usize = 1 + 1 + keyword.len + 1 + value.len + 1;
-    var tmp: usize = 1;
-    while (len / 10 >= tmp) : (tmp *= 10) len += 1;
-    try out.print(a, "{d} {s}=", .{ len, keyword });
-    try out.appendSlice(a, value);
-    try out.append(a, '\n');
-}
-
-fn getPathPrefix(path: []const u8, maxlen: usize) usize {
-    var i = path.len;
-    if (i > 1 and path[i - 1] == '/') i -= 1;
-    if (i > maxlen) i = maxlen;
-    while (true) {
-        i -= 1;
-        if (i == 0 or path[i] == '/') break;
-    }
-    return i;
-}
-
-const ustar_max_size: u64 = 0o77777777777;
-
-fn tarEntry(t: *Tar, a: Allocator, oid: Oid, path: []const u8, mode_in: u32, body: Body) Error!void {
-    const content = body.content;
-    const size = body.size();
-    var h: Header = std.mem.zeroes(Header);
-    var ext: std.ArrayList(u8) = .empty;
-    var mode = mode_in;
-    const kind = mode & 0o170000;
-    if (kind == 0o040000 or kind == 0o160000) {
-        h.typeflag[0] = '5';
-        mode = (mode | 0o777) & ~t.umask;
-    } else if (kind == 0o120000) {
-        h.typeflag[0] = '2';
-        mode |= 0o777;
-    } else {
-        h.typeflag[0] = '0';
-        mode = (mode | (if (mode & 0o100 != 0) @as(u32, 0o777) else 0o666)) & ~t.umask;
-    }
-    var hex: [hash.max_hex_len]u8 = undefined;
-    const oid_hex = oid.hex(&hex);
-    if (path.len > h.name.len) {
-        const plen = getPathPrefix(path, h.prefix.len);
-        const rest = path.len - plen - 1;
-        if (plen > 0 and rest <= h.name.len) {
-            @memcpy(h.prefix[0..plen], path[0..plen]);
-            @memcpy(h.name[0..rest], path[plen + 1 ..]);
-        } else {
-            const name = try a.print("{s}.data", .{oid_hex});
-            @memcpy(h.name[0..@min(name.len, h.name.len - 1)], name[0..@min(name.len, h.name.len - 1)]);
-            try appendExtHeader(a, &ext, "path", path);
-        }
-    } else @memcpy(h.name[0..path.len], path);
-    if (kind == 0o120000) {
-        if (content.len > h.linkname.len) {
-            const name = try a.print("see {s}.paxheader", .{oid_hex});
-            @memcpy(h.linkname[0..@min(name.len, h.linkname.len - 1)], name[0..@min(name.len, h.linkname.len - 1)]);
-            try appendExtHeader(a, &ext, "linkpath", content);
-        } else @memcpy(h.linkname[0..content.len], content);
-    }
-    var size_in_header: u64 = size;
-    if (kind == 0o100000 and size > ustar_max_size) {
-        size_in_header = 0;
-        try appendExtHeader(a, &ext, "size", try a.print("{d}", .{size}));
-    }
-    prepareHeader(&h, mode, size_in_header, t.time);
-    if (ext.items.len > 0) {
-        var eh: Header = std.mem.zeroes(Header);
-        eh.typeflag[0] = 'x';
-        const name = try a.print("{s}.paxheader", .{oid_hex});
-        @memcpy(eh.name[0..@min(name.len, eh.name.len - 1)], name[0..@min(name.len, eh.name.len - 1)]);
-        prepareHeader(&eh, 0o100666, ext.items.len, t.time);
-        try t.writeBlocked(std.mem.asBytes(&eh));
-        try t.writeBlocked(ext.items);
-    }
-    try t.writeBlocked(std.mem.asBytes(&h));
-    if (kind == 0o100000 and size > 0) {
-        try body.pump(t, Tar.writePiece);
-        try t.finishRecord();
-    }
-}
-
-fn tarGlobalHeader(t: *Tar, a: Allocator, commit: ?Oid) Error!void {
-    var ext: std.ArrayList(u8) = .empty;
-    var hex: [hash.max_hex_len]u8 = undefined;
-    if (commit) |c| try appendExtHeader(a, &ext, "comment", c.hex(&hex));
-    if (t.time > ustar_max_size) {
-        try appendExtHeader(a, &ext, "mtime", try a.print("{d}", .{t.time}));
-        t.time = ustar_max_size;
-    }
-    if (ext.items.len == 0) return;
-    var h: Header = std.mem.zeroes(Header);
-    h.typeflag[0] = 'g';
-    @memcpy(h.name[0.."pax_global_header".len], "pax_global_header");
-    prepareHeader(&h, 0o100666, ext.items.len, t.time);
-    try t.writeBlocked(std.mem.asBytes(&h));
-    try t.writeBlocked(ext.items);
-}
 
 //=========================================================================
 // zip
@@ -901,7 +784,7 @@ const Walk = struct {
     }
 
     fn emit(wk: *Walk, oid: Oid, path: []const u8, mode: u32, body: Body) Error!void {
-        if (wk.tar) |t| try tarEntry(t, wk.entry.allocator(), oid, path, mode, body) else try zipEntry(wk.zip.?, path, mode, body);
+        if (wk.tar) |t| try t.entry(oid, path, mode, body) else try zipEntry(wk.zip.?, path, mode, body);
     }
 
     fn writeQueued(wk: *Walk) Error!void {
@@ -1112,6 +995,7 @@ pub const Inputs = struct { repo: *Repository, treeish: Oid };
 pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: Options) Self.Error!void {
     const repo = inputs.repo;
     const treeish = inputs.treeish;
+    if (std.mem.findScalar(u8, options.prefix, 0) != null) return error.PrefixHoldsNul;
     var arena_instance: std.heap.ArenaAllocator = .init(gpa);
     defer arena_instance.deinit();
     const a = arena_instance.allocator();
@@ -1182,9 +1066,9 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
     switch (options.format) {
         .tar, .filtered => {
             const umask = try tarUmask(repo, options.user_umask);
-            tar = .{ .w = try filter.open(io, repo.configuration(), options, w), .umask = umask, .time = @bitCast(time) };
+            tar = .init(try filter.open(io, repo.configuration(), options, w), umask);
             wk.tar = &tar;
-            tarEntries(&wk, tree) catch |err| return filter.refused(err);
+            tarEntries(&wk, tree, @bitCast(time)) catch |err| return filter.refused(err);
             return filter.finish();
         },
         .zip => {
@@ -1216,10 +1100,10 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
 }
 
 /// A tar from its first header to its trailer.
-fn tarEntries(wk: *Walk, tree: Oid) Self.Error!void {
-    try tarGlobalHeader(wk.tar.?, wk.a, wk.commit);
+fn tarEntries(wk: *Walk, tree: Oid, seconds: u64) Self.Error!void {
+    try wk.tar.?.start(wk.commit, seconds);
     try entries(wk, tree);
-    try wk.tar.?.trailer();
+    try wk.tar.?.finish();
 }
 
 /// Every entry, first the prefix where it is a directory, which is an entry
@@ -1309,12 +1193,3 @@ const Filter = struct {
         f.command.deinit(f.gpa);
     }
 };
-
-test "a tar header's checksum and octal fields are git's" {
-    var h: Header = std.mem.zeroes(Header);
-    @memcpy(h.name[0..5], "a.txt");
-    h.typeflag[0] = '0';
-    prepareHeader(&h, 0o100664, 5, 1700000000);
-    try std.testing.expectEqualStrings("0000664\x00", &h.mode);
-    try std.testing.expectEqualStrings("00000000005\x00", &h.size);
-}

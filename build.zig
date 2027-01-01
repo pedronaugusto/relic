@@ -9,7 +9,7 @@ const Suite = enum { whole, quick, arch };
 const RefFormats = enum { files, reftable, both };
 
 /// What a project that depends on relic builds: the `relic` module, on aegis,
-/// conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and ladar. The
+/// conduit, reactor, sweep, parallax, airlock, warp, hold, xenoglyph and ladar. The
 /// modules over it are made when a build asks for them, each by a function
 /// named for it: `lfs`, Git LFS, over strand; and `net`, the network relic
 /// reaches remotes over, over uplink, cloak and almanac too. Those four are lazy
@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     // The module. aegis owns its secrets; conduit runs programs and carries
     // its platform linkage; command preparation and the permission to run
     // remain here. sweep matches git's globs, parallax diffs and merges
-    // lines, warp compresses, airlock makes writes durable and xenoglyph
+    // lines, warp compresses, hold writes tars, airlock makes writes durable and xenoglyph
     // composes the names macOS hands back decomposed.
     //=====================================================================
 
@@ -107,7 +107,7 @@ pub fn net(dep: *std.Build.Dependency) ?*std.Build.Module {
 /// relic's core, from `p`, relic's own build, for `target` and `optimize`:
 /// every file but the public roots and LFS's, rooted at `src/core.zig`,
 /// made with `createModule` so that no consumer can name it. It imports
-/// aegis, conduit, reactor, sweep, parallax, airlock, warp, xenoglyph and
+/// aegis, conduit, reactor, sweep, parallax, airlock, warp, hold, xenoglyph and
 /// ladar; uplink, cloak and almanac are `net`'s to give it.
 fn coreModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) Core {
     return .{
@@ -190,7 +190,7 @@ fn rootImports(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
 /// `optimize`: the packages every project that depends on relic fetches. A
 /// public root takes the same.
 fn moduleImports(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) []const std.Build.Module.Import {
-    const names = [_][]const u8{ "aegis", "conduit", "reactor", "sweep", "parallax", "airlock", "warp", "xenoglyph", "ladar" };
+    const names = [_][]const u8{ "aegis", "conduit", "reactor", "sweep", "parallax", "airlock", "warp", "hold", "xenoglyph", "ladar" };
     const imports = p.allocator.alloc(std.Build.Module.Import, names.len) catch @panic("out of memory");
     for (imports, names) |*import, name| import.* = .{ .name = name, .module = p.dependency(name, .{ .target = target, .optimize = optimize }).module(name) };
     return imports;

@@ -1042,6 +1042,7 @@ Three modules, `relic`, `relic_lfs` and `relic_net`, over one core, with [condui
 running programs, [reactor](https://github.com/pedronaugusto/reactor) for Unix sockets, [sweep](https://github.com/pedronaugusto/sweep) for git's globs,
 [parallax](https://github.com/pedronaugusto/parallax) for line diffs and merges,
 [warp](https://github.com/pedronaugusto/warp) for checksums and DEFLATE,
+[hold](https://github.com/pedronaugusto/hold) for tar archives,
 [airlock](https://github.com/pedronaugusto/airlock) for durable writes, and
 [xenoglyph](https://github.com/pedronaugusto/xenoglyph) for the Unicode composition behind `core.precomposeUnicode`. Conduit carries its libc linkage on POSIX; Windows needs
 no C runtime. SHA-256 comes from `std.crypto`; SHA-1 is in the package.
