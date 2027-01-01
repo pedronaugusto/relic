@@ -168,9 +168,9 @@ pub fn untrack(gpa: Allocator, io: Io, repo: *Repository, patterns: []const []co
 pub const Entry = struct {
     /// The pattern as the file has it, from the top of the working tree.
     pattern: []const u8,
-    /// The file it is in, from the top of the working tree;
-    /// `info/attributes` is the repository's own, and any other path the
-    /// file `core.attributesFile` names.
+    /// The file it is in, from the top of the working tree, with `/` on
+    /// every system; `info/attributes` is the repository's own, and any
+    /// other path the file `core.attributesFile` names.
     source: []const u8,
     /// `filter=lfs`. Without it the pattern keeps its paths out of LFS:
     /// git-lfs's excluded patterns.
@@ -310,8 +310,9 @@ const AttributesFile = struct {
     /// At the top of the working tree, where a macro may be defined.
     top: bool,
     lines: std.ArrayList([]const u8),
-    /// What a new line ends in: the file's first ending, else the one
-    /// `core.autocrlf` asks for, as git-lfs has it.
+    /// What a new line ends in: the file's first ending, else git-lfs's for
+    /// a new file, CRLF on Windows and where `core.autocrlf` is true.
+    /// git-lfs writes the other lines' endings anew; here they stay.
     ending: []const u8,
 
     fn read(a: Allocator, io: Io, repo: *Repository, directory: []const u8) Error!AttributesFile {
@@ -463,8 +464,8 @@ fn appendAssignment(a: Allocator, line: *std.ArrayList(u8), assignment: attribut
     }
 }
 
-/// `core.autocrlf` as git-lfs reads it for a new line's ending: `true`, `t`
-/// or `1`.
+/// Whether git-lfs ends a new file's lines in CRLF: where `core.autocrlf` is
+/// `true`, `t` or `1`, and on Windows whatever it says.
 fn convertsLineEndings(config: *const config_mod.Config) bool {
     if (config.get("core.autocrlf")) |value| for ([_][]const u8{ "true", "t", "1" }) |yes| {
         if (std.ascii.eqlIgnoreCase(value, yes)) return true;

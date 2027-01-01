@@ -2,6 +2,7 @@
 //! both, the same `.gitattributes` after.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 const core = @import("relic_core");
@@ -18,6 +19,8 @@ const Twin = struct {
     io: Io,
     ours: testgit.Repo,
     theirs: testgit.Repo,
+    /// What git-lfs is told `core.autocrlf` is, on its command line, where the fixtures turn it off.
+    autocrlf: []const u8 = "core.autocrlf=false",
 
     fn init(gpa: std.mem.Allocator, io: Io, files: []const [2][]const u8) !Twin {
         var ours = try testgit.Repo.init(gpa, io, &.{});
@@ -40,7 +43,7 @@ const Twin = struct {
 
     fn lfs(t: *Twin, args: []const []const u8) ![]u8 {
         const gpa = t.ours.gpa;
-        const whole = try std.mem.concat(gpa, []const u8, &.{ &.{"lfs"}, args });
+        const whole = try std.mem.concat(gpa, []const u8, &.{ &.{ "-c", t.autocrlf, "lfs" }, args });
         defer gpa.free(whole);
         return testlfs.git(gpa, t.io, t.theirs.dir, &t.theirs.isolated.?, whole, true);
     }
@@ -52,6 +55,21 @@ const Twin = struct {
         const ours = (try t.ours.readOptional(t.io, path)) orelse try gpa.dupe(u8, "");
         defer gpa.free(ours);
         try testing.expectEqualStrings(theirs, ours);
+    }
+
+    /// The same lines, each of ours ending in CRLF where `crlf` is true, else in LF, whatever
+    /// git-lfs ended its own in.
+    fn expectSameLines(t: *Twin, path: []const u8, crlf: bool) !void {
+        const gpa = t.ours.gpa;
+        const theirs = try t.theirs.readFile(t.io, path);
+        defer gpa.free(theirs);
+        const plain = try std.mem.replaceOwned(u8, gpa, theirs, "\r\n", "\n");
+        defer gpa.free(plain);
+        const wanted = try std.mem.replaceOwned(u8, gpa, plain, "\n", if (crlf) "\r\n" else "\n");
+        defer gpa.free(wanted);
+        const ours = try t.ours.readFile(t.io, path);
+        defer gpa.free(ours);
+        try testing.expectEqualStrings(wanted, ours);
     }
 };
 
@@ -75,15 +93,20 @@ test "patterns are tracked and untracked as git-lfs writes them" {
         .{ .patterns = &.{ "nothing", "a b.dat" }, .untrack = true },
     };
     // An empty file, one with other lines, one whose lines end as Windows
-    // ends them, one cut short.
-    for ([_][]const u8{ "", "# note\n*.txt text\n", "*.crlf filter=lfs diff=lfs merge=lfs -text\r\n*.txt text\r\n", "*.a text" }) |start| {
+    // ends them, one cut short; each with git asked to convert endings and not.
+    for ([_][]const u8{ "", "# note\n*.txt text\n", "*.crlf filter=lfs diff=lfs merge=lfs -text\r\n*.txt text\r\n", "*.a text" }) |start| for ([_][]const u8{ "core.autocrlf=false", "core.autocrlf=true" }) |autocrlf| {
+        errdefer std.debug.print("{s}, from \"{f}\"\n", .{ autocrlf, std.zig.fmtString(start) });
         var t: Twin = try .init(gpa, io, if (start.len == 0) &.{} else &.{.{ ".gitattributes", start }});
         defer t.deinit();
+        t.autocrlf = autocrlf;
+        try t.ours.exec(io, &.{ "config", "core.autocrlf", autocrlf["core.autocrlf=".len..] });
         var repo = try repo_mod.Repository.open(gpa, io, t.ours.dir, .{});
         defer repo.deinit(io);
+        // A new line ends as git-lfs ends it: as the file's first line does, and where no line has
+        // an ending, in CRLF where `core.autocrlf` is true and on Windows always.
+        const windows = std.mem.endsWith(u8, autocrlf, "true") or builtin.target.os.tag == .windows;
+        const crlf = if (std.mem.findScalar(u8, start, '\n')) |end| end != 0 and start[end - 1] == '\r' else windows;
         for (steps) |step| {
-            // git-lfs's untrack writes every ending anew.
-            if (step.untrack and std.mem.find(u8, start, "\r") != null) continue;
             var args: std.ArrayList([]const u8) = .empty;
             defer args.deinit(gpa);
             try args.append(gpa, if (step.untrack) "untrack" else "track");
@@ -96,9 +119,12 @@ test "patterns are tracked and untracked as git-lfs writes them" {
                 var tracked = try lfstrack.track(gpa, io, &repo, step.patterns, .{ .lockable = step.lockable, .filenames = step.filenames, .environ = &t.ours.isolated.? });
                 tracked.deinit();
             }
-            try t.expectSame(".gitattributes");
+            // git-lfs writes every ending of the file anew: LF as it untracks, and as it tracks in a
+            // file that tracks nothing yet, what it would end a new file's lines in. relic leaves
+            // the lines it was not asked about as they stand.
+            if (step.untrack or std.mem.startsWith(u8, start, "# note")) try t.expectSameLines(".gitattributes", crlf) else try t.expectSame(".gitattributes");
         }
-    }
+    };
 }
 
 test "the patterns listed are the ones git-lfs lists" {
@@ -124,8 +150,12 @@ test "the patterns listed are the ones git-lfs lists" {
     // file's.
     try testing.expectEqual(theirs.value.patterns.len, ours.entries.len);
     for (theirs.value.patterns) |want| {
+        // git-lfs names the file as the system writes a path, relic as git does.
+        const source = try gpa.dupe(u8, want.source);
+        defer gpa.free(source);
+        if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, source, '\\', '/');
         for (ours.entries) |have| {
-            if (std.mem.eql(u8, want.pattern, have.pattern) and std.mem.eql(u8, want.source, have.source)) {
+            if (std.mem.eql(u8, want.pattern, have.pattern) and std.mem.eql(u8, source, have.source)) {
                 try testing.expectEqual(want.tracked, have.tracked);
                 try testing.expectEqual(want.lockable, have.lockable);
                 break;

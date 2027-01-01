@@ -2,6 +2,7 @@
 //! history, the same patterns, the same commits.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -66,6 +67,19 @@ fn expectSame(io: Io, r: *testgit.Repo, repo: *repo_mod.Repository, args: []cons
     };
 }
 
+/// What git is asked for a pattern that matches every commit: `args`, or
+/// nothing, its whole log, where the git at hand does not answer them so. One
+/// built with a regcomp that takes no empty expression (FreeBSD's) refuses an
+/// empty pattern, and git for Windows leaves a commit with an empty message
+/// out of `--grep=^$`, which git elsewhere shows for the blank line that ends
+/// its headers.
+fn askedForEvery(io: Io, r: *testgit.Repo, args: []const []const u8) ![]const []const u8 {
+    if (std.mem.eql(u8, args[0], "--grep=^$")) return if (builtin.target.os.tag == .windows) &.{} else args;
+    var c = try r.capture(io, &.{ "log", "--format=%H", args[0] });
+    defer c.deinit(r.gpa);
+    return if (c.code == 128 and std.mem.find(u8, c.stderr, "empty (sub)expression") != null) &.{} else args;
+}
+
 test "a log is filtered by author, committer and message as git log filters it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -75,7 +89,12 @@ test "a log is filtered by author, committer and message as git log filters it" 
     var repo = try repo_mod.Repository.open(gpa, io, r.dir, .{});
     defer repo.deinit(io);
 
-    const Case = struct { args: []const []const u8, options: filter_mod.Options };
+    const Case = struct {
+        args: []const []const u8,
+        options: filter_mod.Options,
+        /// Whether its one pattern matches every commit.
+        every: bool = false,
+    };
     for ([_]Case{
         .{ .args = &.{}, .options = .{} },
         .{ .args = &.{"--author=Ann"}, .options = .{ .author = &.{"Ann"} } },
@@ -85,7 +104,7 @@ test "a log is filtered by author, committer and message as git log filters it" 
         .{ .args = &.{ "--author=Ann", "--committer=Dan" }, .options = .{ .author = &.{"Ann"}, .committer = &.{"Dan"} } },
         .{ .args = &.{"--author=Ann\nOld"}, .options = .{ .author = &.{"Ann\nOld"} } },
         .{ .args = &.{ "-i", "--author=ANN" }, .options = .{ .author = &.{"ANN"}, .ignore_case = true } },
-        .{ .args = &.{"--author="}, .options = .{ .author = &.{""} } },
+        .{ .args = &.{"--author="}, .options = .{ .author = &.{""} }, .every = true },
         // no date is matched, and no header is the message's
         .{ .args = &.{"--author=+0"}, .options = .{ .author = &.{"+0"} } },
         .{ .args = &.{"--grep=Ann"}, .options = .{ .message = &.{"Ann"} } },
@@ -99,14 +118,17 @@ test "a log is filtered by author, committer and message as git log filters it" 
         .{ .args = &.{ "--author=Ann", "--grep=alpha", "--invert-grep" }, .options = .{ .author = &.{"Ann"}, .message = &.{"alpha"}, .invert_message = true } },
         .{ .args = &.{ "--author=Ann", "--invert-grep" }, .options = .{ .author = &.{"Ann"}, .invert_message = true } },
         .{ .args = &.{ "--author=Ann", "--grep=beta", "--grep=three", "--all-match" }, .options = .{ .author = &.{"Ann"}, .message = &.{ "beta", "three" }, .all_match = true } },
-        .{ .args = &.{"--grep=^$"}, .options = .{ .message = &.{"^$"} } },
-        .{ .args = &.{"--grep="}, .options = .{ .message = &.{""} } },
+        .{ .args = &.{"--grep=^$"}, .options = .{ .message = &.{"^$"} }, .every = true },
+        .{ .args = &.{"--grep="}, .options = .{ .message = &.{""} }, .every = true },
         .{ .args = &.{"--grep=(ray)"}, .options = .{ .message = &.{"(ray)"} } },
         .{ .args = &.{"--grep=(ray)$"}, .options = .{ .message = &.{"(ray)$"} } },
         .{ .args = &.{ "-E", "--grep=(ray|beta)$" }, .options = .{ .message = &.{"(ray|beta)$"}, .syntax = .extended } },
         .{ .args = &.{ "-F", "--grep=a.pha" }, .options = .{ .message = &.{"a.pha"}, .syntax = .fixed } },
         .{ .args = &.{"--grep=caf\u{e9}"}, .options = .{ .message = &.{"caf\u{e9}"} } },
-    }) |case| try expectSame(io, &r, &repo, case.args, case.options);
+    }) |case| {
+        const asked = if (case.every) try askedForEvery(io, &r, case.args) else case.args;
+        try expectSame(io, &r, &repo, asked, case.options);
+    }
 }
 
 test "a filter reads names under the mailmap it is given" {
