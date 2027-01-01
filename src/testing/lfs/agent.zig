@@ -14,6 +14,8 @@
 const std = @import("std");
 const Io = std.Io;
 
+const strand = @import("strand");
+
 const Message = struct {
     event: []const u8 = "",
     oid: []const u8 = "",
@@ -55,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
         in.interface.toss(1);
         try log_writer.interface.print("{s}\n", .{line.written()});
         try log_writer.interface.flush();
-        const msg = try std.json.parseFromSliceLeaky(Message, arena, line.written(), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const msg = try strand.json.parseLeakyOwned(Message, arena, line.written(), .{ .ignore_unknown_fields = true });
         if (std.mem.eql(u8, msg.event, "init")) {
             try w.writeAll(if (refuse_init) "{\"error\":{\"code\":32,\"message\":\"refused by the agent\"}}\n" else "{}\n");
         } else if (std.mem.eql(u8, msg.event, "upload")) {
@@ -76,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
                 const named = if (linked) try arena.print("{s}/tmp-{s}-{x}", .{ objects, msg.oid, &raw }) else tmp;
                 if (linked) try Io.Dir.cwd().symLink(io, tmp, named, .{});
                 try w.print("{{\"event\":\"complete\",\"oid\":\"{s}\",\"path\":", .{msg.oid});
-                try std.json.Stringify.value(named, .{}, w);
+                try strand.json.writeString(w, named, .replace);
                 try w.writeAll("}\n");
             } else |_| {
                 try w.print("{{\"event\":\"complete\",\"oid\":\"{s}\",\"error\":{{\"code\":404,\"message\":\"no such object\"}}}}\n", .{msg.oid});

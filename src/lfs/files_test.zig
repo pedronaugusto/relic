@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 
 const core = @import("relic_core");
+const strand = @import("strand");
 const fs = core.fs.engine;
 const hash = core.hash;
 const repo_mod = core.repo;
@@ -67,7 +68,7 @@ const Fixture = struct {
         defer gpa.free(whole);
         const said = try testlfs.git(gpa, f.io, f.r.dir, &f.r.isolated.?, whole, true);
         defer gpa.free(said);
-        const theirs = try std.json.parseFromSlice(struct { files: ?[]const Theirs = null }, gpa, said, .{});
+        const theirs = try strand.json.parse(struct { files: ?[]const Theirs = null }, gpa, said, .{});
         defer theirs.deinit();
         const want = theirs.value.files orelse &.{};
 

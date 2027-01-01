@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 
 const core = @import("relic_core");
+const strand = @import("strand");
 const repo_mod = core.repo;
 const fs = core.fs.engine;
 const lfstrack = @import("track.zig");
@@ -141,7 +142,7 @@ test "the patterns listed are the ones git-lfs lists" {
     const said = try t.lfs(&.{ "track", "--json" });
     defer gpa.free(said);
     const Said = struct { patterns: []const lfstrack.Entry };
-    const theirs = try std.json.parseFromSlice(Said, gpa, said, .{});
+    const theirs = try strand.json.parse(Said, gpa, said, .{});
     defer theirs.deinit();
 
     var ours = try lfstrack.list(gpa, io, &repo);

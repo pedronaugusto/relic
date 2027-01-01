@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const core = @import("relic_core");
+const strand = @import("strand");
 const repo_mod = core.repo;
 const lfs = @import("lfs.zig");
 const lfsapi = @import("api.zig");
@@ -122,22 +123,21 @@ const Fixture = struct {
             var split = std.mem.splitScalar(u8, text, '\n');
             while (split.next()) |l| {
                 if (l.len == 0) continue;
-                var parsed = try std.json.parseFromSlice(std.json.Value, fx.gpa, l, .{});
-                defer parsed.deinit();
+                var arena_state: std.heap.ArenaAllocator = .init(fx.gpa);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                const message = try strand.json.parseLeaky(strand.json.Value, arena, l, .{});
                 // Normalize the decoded filesystem path, leaving URLs and
                 // other protocol fields intact. JSON escapes Windows slashes.
-                var normalized: ?[]u8 = null;
-                defer if (normalized) |p| fx.gpa.free(p);
-                if (parsed.value.object.getPtr("path")) |value| {
-                    if (value.* == .string) {
-                        const path_text = try fx.gpa.dupe(u8, value.string);
-                        defer fx.gpa.free(path_text);
-                        if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, path_text, '\\', '/');
-                        normalized = try std.mem.replaceOwned(u8, fx.gpa, path_text, repo_path, "<repo>");
-                        value.* = .{ .string = normalized.? };
-                    }
+                const members = try arena.dupe(strand.core.Pair([]const u8, strand.json.Value), message.object);
+                for (members) |*member| {
+                    if (!std.mem.eql(u8, member.key, "path") or member.value != .string) continue;
+                    const path_text = try arena.dupe(u8, member.value.string);
+                    if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, path_text, '\\', '/');
+                    member.value = .{ .string = try std.mem.replaceOwned(u8, arena, path_text, repo_path, "<repo>") };
                 }
-                try lines.append(fx.gpa, try std.json.Stringify.valueAlloc(fx.gpa, parsed.value, .{}));
+                const line = try strand.json.Raw.encode(arena, strand.json.Value{ .object = members }, .{});
+                try lines.append(fx.gpa, try fx.gpa.dupe(u8, line.bytes));
             }
         }
         order.bytes([]u8, lines.items);

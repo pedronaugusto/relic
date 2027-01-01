@@ -19,6 +19,7 @@ const std = @import("std");
 const testing_io = @import("io.zig");
 const expect = @import("shakedown").expect;
 const warp = @import("warp");
+const strand = @import("strand");
 const suite = @import("helpers.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -779,7 +780,7 @@ pub const Server = struct {
     fn serveVerify(s: *Server, arena: Allocator, request: *http.Server.Request, body: []const u8) !void {
         if (s.takeFault(.verify)) |f| return respondFault(request, f);
         const Want = struct { oid: []const u8, size: u64 };
-        const want = std.json.parseFromSliceLeaky(Want, arena, body, .{ .ignore_unknown_fields = true }) catch
+        const want = strand.json.parseLeaky(Want, arena, body, .{ .ignore_unknown_fields = true }) catch
             return request.respond("", .{ .status = .unprocessable_entity, .keep_alive = false });
         const have = try s.object(arena, want.oid) orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
         if (have.len != want.size) return request.respond("", .{ .status = .not_found, .keep_alive = false });
@@ -820,7 +821,7 @@ pub const Server = struct {
         const Wanted = struct { oid: []const u8, size: u64 };
         const Ref = struct { name: ?[]const u8 = null };
         const Batch = struct { operation: []const u8, objects: []const Wanted, ref: ?Ref = null };
-        const b = std.json.parseFromSliceLeaky(Batch, arena, body, .{ .ignore_unknown_fields = true }) catch
+        const b = strand.json.parseLeaky(Batch, arena, body, .{ .ignore_unknown_fields = true }) catch
             return request.respond("{\"message\":\"malformed batch\"}", .{ .status = .unprocessable_entity, .keep_alive = false });
         {
             s.mutex.lockUncancelable(s.io);
@@ -890,7 +891,7 @@ pub const Server = struct {
 
         if (method == .POST and std.mem.eql(u8, route, "/locks")) {
             const Create = struct { path: []const u8 };
-            const want = std.json.parseFromSliceLeaky(Create, arena, body, .{ .ignore_unknown_fields = true }) catch
+            const want = strand.json.parseLeaky(Create, arena, body, .{ .ignore_unknown_fields = true }) catch
                 return request.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .extra_headers = json_header });
             for (s.locks.items) |l| {
                 if (!std.mem.eql(u8, l.path, want.path)) continue;
@@ -914,7 +915,7 @@ pub const Server = struct {
         }
         if (method == .POST and std.mem.eql(u8, route, "/locks/verify")) {
             const Verify = struct { cursor: ?[]const u8 = null, limit: ?usize = null };
-            const v = std.json.parseFromSliceLeaky(Verify, arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
+            const v = strand.json.parseLeaky(Verify, arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
                 return request.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .extra_headers = json_header });
             const pg = s.pageOf(v.cursor, v.limit);
             try w.writeAll("{\"ours\":[");
@@ -941,7 +942,7 @@ pub const Server = struct {
         if (method == .POST and std.mem.startsWith(u8, route, "/locks/") and std.mem.endsWith(u8, route, "/unlock")) {
             const id = route["/locks/".len .. route.len - "/unlock".len];
             const Unlock = struct { force: bool = false };
-            const u = std.json.parseFromSliceLeaky(Unlock, arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
+            const u = strand.json.parseLeaky(Unlock, arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
                 return request.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .extra_headers = json_header });
             for (s.locks.items, 0..) |l, i| {
                 if (!std.mem.eql(u8, l.id, id)) continue;
@@ -1109,7 +1110,7 @@ fn respondFault(request: *http.Server.Request, f: Fault) !void {
 
 fn writeLock(w: *std.Io.Writer, l: Lock) !void {
     try w.print("{{\"id\":\"{s}\",\"path\":", .{l.id});
-    try std.json.Stringify.value(l.path, .{}, w);
+    try strand.json.writeString(w, l.path, .replace);
     try w.print(",\"locked_at\":\"{s}\",\"owner\":{{\"name\":\"{s}\"}}}}", .{ l.locked_at, l.owner });
 }
 

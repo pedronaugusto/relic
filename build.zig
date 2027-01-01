@@ -337,6 +337,7 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = fixture_mode,
         }),
     });
+    if (lazyModule(p, "strand", target, fixture_mode)) |strand| lfs_agent.root_module.addImport("strand", strand);
 
     const process_fixture = b.addExecutable(.{
         .name = "relic-process-fixture",
