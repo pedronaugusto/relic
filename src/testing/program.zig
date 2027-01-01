@@ -1,12 +1,20 @@
-//! Locate a child program in a test helper's inherited environment.
+//! What the test helpers that run another program share: where that program
+//! is, in the environment the helper was given, and the status to end with.
 //!
-//! Git for Windows can hand a native hook `Path` instead of `PATH`. Zig's
-//! process launcher looks up the latter, so resolve the executable before
-//! starting another native child.
+//! Git for Windows can hand a native hook `Path` instead of `PATH`, so the
+//! program is found here, by either, before it is started.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const conduit = @import("conduit");
 const Io = std.Io;
+
+/// The status a helper ends with when what it ran ended as `term` says: the
+/// same one, or 255, ssh's own, for an end that gives none to pass on.
+pub fn status(term: conduit.Term) u8 {
+    const code = conduit.exitCode(term) orelse return 255;
+    return std.math.cast(u8, code) orelse 255;
+}
 
 pub fn path(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) ![]const u8 {
     if (builtin.target.os.tag != .windows) return name;

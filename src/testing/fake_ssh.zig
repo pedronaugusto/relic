@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const conduit = @import("conduit");
 const testprogram = @import("program.zig");
 
 /// Answer an SSH probe or run the requested Git service locally.
@@ -146,6 +147,9 @@ fn act(io: Io, executable: []const u8, fixture: Fixture) !void {
             _ = SetHandleInformation(Io.File.stdin().handle, handle_flag_inherit, 0);
             _ = SetHandleInformation(Io.File.stdout().handle, handle_flag_inherit, 0);
         }
+        // std's spawn, where the rest of this is conduit's: this program
+        // ends first, and on Windows the job conduit holds a child in
+        // ends one that was not waited for.
         var grandchild = try std.process.spawn(io, .{
             .argv = &.{ executable, "--hold-stderr", fixture.release },
             .stdin = .ignore,
@@ -225,24 +229,21 @@ fn run(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, execut
         error.FileNotFound => null,
         else => return err,
     };
-    var child = std.process.spawn(io, .{ .argv = command, .environ_map = environ, .stdin = if (capture == null) .inherit else .pipe }) catch |err| {
+    var child = conduit.Child.spawn(arena, io, .{
+        .argv = command,
+        .environ = environ,
+        .stdio = .{ .streams = .{ .stdin = if (capture == null) .inherit else .pipe } },
+    }) catch |err| {
         if (err == error.FileNotFound) std.process.exit(127);
         return err;
     };
-    defer child.kill(io);
+    defer child.deinit(io);
     var feeding: ?Io.Future(void) = null;
-    if (capture) |path| {
-        const pipe = child.stdin.?;
-        child.stdin = null;
-        feeding = try io.concurrent(teeStdin, .{ io, pipe, path });
-    }
+    if (capture) |path| feeding = try io.concurrent(teeStdin, .{ io, child.takeStdin().?, path });
     defer if (feeding) |*task| task.cancel(io);
-    const term = try child.wait(io);
+    const status = testprogram.status(try child.wait(io));
     if (feeding) |*task| task.await(io);
-    switch (term) {
-        .exited => |code| if (code != 0) std.process.exit(code),
-        else => std.process.exit(255),
-    }
+    if (status != 0) std.process.exit(status);
 }
 
 /// `daemon`: a `core.gitProxy` program, run with the host and the port,
@@ -254,16 +255,14 @@ fn serveDaemon(arena: Allocator, io: Io, environ: *const std.process.Environ.Map
     const log = try Io.Dir.cwd().createFile(io, try arena.print("{s}.daemon", .{executable}), .{});
     defer log.close(io);
     const git = try testprogram.path(arena, io, environ, "git");
-    var child = try std.process.spawn(io, .{
+    var child = try conduit.Child.spawn(arena, io, .{
         .argv = &.{ git, "daemon", "--inetd", "--verbose", "--export-all", try arena.print("--base-path={s}", .{base}) },
-        .environ_map = environ,
-        .stderr = .{ .file = log },
+        .environ = environ,
+        .stderr_to = .of(log),
     });
-    defer child.kill(io);
-    switch (try child.wait(io)) {
-        .exited => |code| if (code != 0) std.process.exit(code),
-        else => std.process.exit(255),
-    }
+    defer child.deinit(io);
+    const status = testprogram.status(try child.wait(io));
+    if (status != 0) std.process.exit(status);
 }
 
 const handle_flag_inherit: std.os.windows.DWORD = 1;
@@ -283,14 +282,15 @@ fn holdStderr(io: Io, release: []const u8) !void {
     std.process.exit(0);
 }
 
-fn teeStdin(io: Io, pipe: Io.File, path: []const u8) void {
-    defer pipe.close(io);
+fn teeStdin(io: Io, owned_pipe: conduit.OwnedFile, path: []const u8) void {
+    var pipe = owned_pipe;
+    defer pipe.deinit(io);
     const log = Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true }) catch return;
     defer log.close(io);
     var input_buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &input_buf);
     var pipe_buf: [8192]u8 = undefined;
-    var output = pipe.writerStreaming(io, &pipe_buf);
+    var output = pipe.get().writerStreaming(io, &pipe_buf);
     while (true) {
         input.interface.fillMore() catch break;
         const chunk = input.interface.buffered();

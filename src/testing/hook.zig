@@ -11,6 +11,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const conduit = @import("conduit");
 const testprogram = @import("program.zig");
 
 /// Run the hook action named by the sidecar beside this executable.
@@ -276,8 +277,9 @@ fn commitRecord(h: *const Hook) !u8 {
     } else if (std.mem.eql(u8, h.data, "stage")) {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = "gen.txt", .data = "generated\n" });
         const git = try testprogram.path(arena, io, h.environ, "git");
-        const staged = try std.process.run(arena, io, .{ .argv = &.{ git, "add", "gen.txt" }, .environ_map = h.environ });
-        if (staged.term != .exited or staged.term.exited != 0) return error.GitFailed;
+        var staged = try conduit.run(arena, io, .{ .argv = &.{ git, "add", "gen.txt" }, .environ = h.environ });
+        defer staged.deinit();
+        if (!conduit.succeeded(staged.term())) return error.GitFailed;
     }
     return 0;
 }
@@ -294,9 +296,10 @@ fn rewriteLog(h: *const Hook) !u8 {
     try entry.append(arena, '\n');
     const input = try h.readStdin();
     const git = try testprogram.path(arena, h.io, h.environ, "git");
-    const head_result = try std.process.run(arena, h.io, .{ .argv = &.{ git, "rev-parse", "HEAD" }, .environ_map = h.environ });
-    if (head_result.term != .exited or head_result.term.exited != 0) return error.GitFailed;
-    const head = std.mem.trim(u8, head_result.stdout, "\r\n");
+    var head_result = try conduit.run(arena, h.io, .{ .argv = &.{ git, "rev-parse", "HEAD" }, .environ = h.environ });
+    defer head_result.deinit();
+    if (!conduit.succeeded(head_result.term())) return error.GitFailed;
+    const head = std.mem.trim(u8, head_result.stdout(), "\r\n");
     var at: usize = 0;
     while (std.mem.findPos(u8, input.items, at, head)) |found| {
         try entry.appendSlice(arena, input.items[at..found]);
@@ -328,14 +331,9 @@ fn signingWrapper(h: *const Hook) !u8 {
     var command: std.ArrayList([]const u8) = .empty;
     try command.append(h.arena, try testprogram.path(h.arena, h.io, h.environ, "ssh-keygen"));
     try command.appendSlice(h.arena, h.args[1..]);
-    var child = try std.process.spawn(h.io, .{ .argv = command.items, .environ_map = h.environ });
-    defer child.kill(h.io);
-    const term = try child.wait(h.io);
-    switch (term) {
-        .exited => |code| if (code != 0) std.process.exit(code),
-        else => std.process.exit(255),
-    }
-    return 0;
+    var child = try conduit.Child.spawn(h.arena, h.io, .{ .argv = command.items, .environ = h.environ });
+    defer child.deinit(h.io);
+    return testprogram.status(try child.wait(h.io));
 }
 
 /// `gpg --verify`: the data as its status lines, and a line for a person.
@@ -385,20 +383,17 @@ fn historyRecord(h: *const Hook) !u8 {
             const git = try testprogram.path(arena, io, h.environ, "git");
             const message_file = try Io.Dir.cwd().openFile(io, h.args[1], .{});
             defer message_file.close(io);
-            var child = try std.process.spawn(io, .{
+            var child = try conduit.Child.spawn(arena, io, .{
                 .argv = &.{ git, "stripspace", "-s" },
-                .environ_map = h.environ,
-                .stdin = .{ .file = message_file },
-                .stdout = .pipe,
+                .environ = h.environ,
+                .stdio = .{ .streams = .{ .stdin = .{ .file = .of(message_file) }, .stdout = .pipe } },
             });
-            defer child.kill(io);
-            var stdout_buf: [4096]u8 = undefined;
-            var stdout = child.stdout.?.readerStreaming(io, &stdout_buf);
-            const stripped = try stdout.interface.allocRemaining(arena, .limited(1 << 20));
-            const term = try child.wait(io);
-            if (term != .exited or term.exited != 0) return error.GitFailed;
+            defer child.deinit(io);
+            var stripped = try child.output(arena, io, .{});
+            defer stripped.deinit();
+            if (!conduit.succeeded(stripped.term()) or stripped.stdoutTruncated()) return error.GitFailed;
             try entry.appendSlice(arena, " edited=[");
-            try appendTranslated(arena, &entry, stripped, '|');
+            try appendTranslated(arena, &entry, stripped.stdout(), '|');
         }
         try entry.append(arena, ']');
     }
@@ -437,9 +432,10 @@ fn appendFile(io: Io, path: []const u8, bytes: []const u8) !void {
 fn atGitTop(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !bool {
     const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
     const git = try testprogram.path(arena, io, env, "git");
-    const top = try std.process.run(arena, io, .{ .argv = &.{ git, "rev-parse", "--show-toplevel" }, .environ_map = env });
-    if (top.term != .exited or top.term.exited != 0) return false;
-    return samePath(cwd, std.mem.trim(u8, top.stdout, "\r\n"));
+    var top = try conduit.run(arena, io, .{ .argv = &.{ git, "rev-parse", "--show-toplevel" }, .environ = env });
+    defer top.deinit();
+    if (!conduit.succeeded(top.term())) return false;
+    return samePath(cwd, std.mem.trim(u8, top.stdout(), "\r\n"));
 }
 
 fn samePath(a: []const u8, b: []const u8) bool {

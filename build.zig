@@ -339,6 +339,10 @@ pub fn dev(b: *std.Build, tools: type) void {
     });
     if (lazyModule(p, "strand", target, fixture_mode)) |strand| lfs_agent.root_module.addImport("strand", strand);
 
+    // The fixtures that run a program run it with conduit, as relic does.
+    const fixture_conduit = p.dependency("conduit", .{ .target = target, .optimize = fixture_mode }).module("conduit");
+    for ([_]*std.Build.Step.Compile{ hook_fixture, fake_ssh, lfs_tool, remote_helper }) |fixture| fixture.root_module.addImport("conduit", fixture_conduit);
+
     const process_fixture = b.addExecutable(.{
         .name = "relic-process-fixture",
         .root_module = b.createModule(.{
@@ -448,6 +452,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .root_source_file = p.path("src/testing/held_git.zig"),
         .target = target,
         .optimize = fixture_mode,
+        .imports = &.{.{ .name = "conduit", .module = fixture_conduit }},
     }) });
     const ask_git = b.addRunArtifact(held_git);
     ask_git.has_side_effects = true;

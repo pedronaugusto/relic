@@ -24,6 +24,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const conduit = @import("conduit");
 const program = @import("program.zig");
 
 const Helper = struct {
@@ -53,33 +54,16 @@ const Helper = struct {
         try argv.append(h.gpa, try program.path(h.gpa, h.io, h.environ, "git"));
         if (git_dir.len != 0) try argv.appendSlice(h.gpa, &.{ "--git-dir", git_dir });
         try argv.appendSlice(h.gpa, args);
-        var child = try std.process.spawn(h.io, .{
+        var child = try conduit.Child.spawn(h.gpa, h.io, .{
             .argv = argv.items,
-            .environ_map = h.environ,
-            .stdin = if (input != null) .pipe else .ignore,
-            .stdout = .pipe,
-            .stderr = .inherit,
+            .environ = h.environ,
+            .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe } },
         });
-        defer child.kill(h.io);
-        if (input) |bytes| {
-            var buf: [4096]u8 = undefined;
-            var w = child.stdin.?.writer(h.io, &buf);
-            try w.interface.writeAll(bytes);
-            try w.interface.flush();
-            child.stdin.?.close(h.io);
-            child.stdin = null;
-        }
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(h.gpa);
-        var buf: [4096]u8 = undefined;
-        var reader = child.stdout.?.reader(h.io, &buf);
-        try reader.interface.appendRemainingUnlimited(h.gpa, &out);
-        const term = try child.wait(h.io);
-        switch (term) {
-            .exited => |code| if (code != 0) return error.GitFailed,
-            else => return error.GitFailed,
-        }
-        return out.toOwnedSlice(h.gpa);
+        defer child.deinit(h.io);
+        var said = try child.exchange(h.gpa, h.io, input orelse "", .{});
+        defer said.deinit();
+        if (!conduit.succeeded(said.term()) or said.stdoutTruncated()) return error.GitFailed;
+        return said.takeStdout();
     }
 
     fn line(h: *Helper, buf: *std.ArrayList(u8)) !?[]const u8 {

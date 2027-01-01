@@ -2,6 +2,7 @@
 //! used by the LFS tests. A `.fixture` beside a copy gives it its arguments.
 
 const std = @import("std");
+const conduit = @import("conduit");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -174,13 +175,10 @@ fn transfer(t: *const Tool, fields: *Fields) !void {
     try command.appendSlice(arena, &.{ program, try arena.print("--root={s}", .{root}), try arena.print("--log={s}", .{log_dir}) });
     if (extra.len != 0) try command.append(arena, extra);
     try command.appendSlice(arena, t.args[1..]);
-    var child = try std.process.spawn(t.io, .{ .argv = command.items, .environ_map = t.environ });
-    defer child.kill(t.io);
-    const term = try child.wait(t.io);
-    switch (term) {
-        .exited => |code| if (code != 0) std.process.exit(code),
-        else => std.process.exit(255),
-    }
+    var child = try conduit.Child.spawn(arena, t.io, .{ .argv = command.items, .environ = t.environ });
+    defer child.deinit(t.io);
+    const code = conduit.exitCode(try child.wait(t.io)) orelse 255;
+    if (code != 0) std.process.exit(std.math.cast(u8, code) orelse 255);
 }
 
 fn appendLog(arena: Allocator, io: Io, stem: []const u8, bytes: []const u8) !void {

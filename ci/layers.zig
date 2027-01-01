@@ -139,12 +139,14 @@ pub const owned: []const gantry.rules.TokenRule = &.{
     // test process's own, which holds the person's git, gpg and ssh
     // settings: only `testing/git.zig` reads that environment, and only it
     // starts a child, refusing one left to inherit it; the stand-in
-    // programs run in the environment git, relic or the build gave them
+    // programs run in the environment git, relic or the build gave them.
+    // conduit starts them all: std's spawn is the ssh stand-in's alone, for
+    // the program it leaves running behind it
     .{ .name = "a test's environment", .sequences = &.{&.{ "testing", ".", "environ" }}, .owners = &.{"src/testing/git.zig"} },
     .{
         .name = "a test's children",
         .sequences = &.{ &.{ "process", ".", "spawn" }, &.{ "process", ".", "run" } },
-        .owners = &.{ "src/testing/git.zig", "src/testing/held_git.zig", "src/testing/fake_ssh.zig", "src/testing/hook.zig", "src/testing/remote_helper.zig", "src/testing/lfs/tool.zig" },
+        .owners = &.{"src/testing/fake_ssh.zig"},
     },
 };
 
