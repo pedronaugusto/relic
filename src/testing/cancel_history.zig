@@ -95,7 +95,8 @@ const Run = struct {
         return n;
     }
 
-    /// bisect's next step between `v0` and `main`, which checks it out.
+    /// bisect's next step between `v0` and `main`, which checks nothing out:
+    /// the search alone.
     fn bisected(io: Io, r: *const Run) !void {
         var repo = try open(io, r);
         defer repo.deinit(io);
@@ -130,7 +131,7 @@ const Run = struct {
         // Counting the depth.
         try cancel.expectCanceled(io, cases[4].at, 0, described, .{ r, "main", past_vs });
 
-        try r.repo.exec(testing.io, &.{ "bisect", "start", "main", "v0" });
+        try r.repo.exec(testing.io, &.{ "bisect", "start", "--no-checkout", "main", "v0" });
         defer r.repo.exec(testing.io, &.{ "bisect", "reset" }) catch {};
         const bisect_points = try pointsOf(io, bisected, .{r});
         // The walk listing the candidates, a point for each commit popped
@@ -139,7 +140,6 @@ const Run = struct {
         // line's last, halfway, has its own.
         const candidates = 2 * length + 1;
         try testing.expect(bisect_points >= 3 * candidates + length);
-        try r.repo.exec(testing.io, &.{ "checkout", "-q", "main" });
         // In the walk, in the distance, then in the weights.
         for ([_]u64{ bisect_points / 4, bisect_points - length - length / 2, bisect_points - length / 2 }) |at| {
             try cancel.expectCanceled(io, at, 0, bisected, .{r});

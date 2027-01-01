@@ -82,7 +82,11 @@ pub fn expectCanceled(io: Io, at: u64, after: u64, function: anytype, args: anyt
         std.debug.print("the computation stopped at point {d} was canceled and finished all the same\n", .{at});
         return error.TestUnexpectedResult;
     } else |err| try expect.equal(error.Canceled, err);
-    try testing.expect(counter.state.after_stop.load(.monotonic) <= after);
+    const past = counter.state.after_stop.load(.monotonic);
+    if (past > after) {
+        std.debug.print("canceled at point {d}, the computation asked {d} more on its way out, where {d} may be\n", .{ at, past, after });
+        return error.TestUnexpectedResult;
+    }
 }
 
 /// Run `function(io, args...)`, which returns nothing, as a task on `io`, and

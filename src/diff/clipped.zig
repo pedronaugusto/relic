@@ -153,14 +153,16 @@ test "a range shows itself whole where something in it changed, and what was rem
     const found = try differ.lines("fn a  \n1\n2\n3\n4\n5\n6\n7", "fn a  \n1\n3\n4\nx\ny\n5\n6\n8", .{});
     for ([_]struct { []const LineRange, []const u8 }{
         // Lines 1 to 9 of the new text: fn a, 1, 3, 4, x, y, 5, 6, 8.
+        // All that changed is one hunk, from the first line, and as in git it
+        // has no heading.
         .{ &.{.{ .first = 1, .last = 1 }}, "" },
         .{ &.{.{ .first = 1, .last = 2 }}, "@@ -1,3 +1,2 @@\n fn a  \n 1\n-2\n" },
-        .{ &.{.{ .first = 3, .last = 4 }}, "@@ -3,3 +3,2 @@ fn a\n-2\n 3\n 4\n" },
-        .{ &.{.{ .first = 4, .last = 5 }}, "@@ -5,1 +4,2 @@ fn a\n 4\n+x\n" },
-        .{ &.{.{ .first = 5, .last = 6 }}, "@@ -6,0 +5,2 @@ fn a\n+x\n+y\n" },
-        .{ &.{.{ .first = 6, .last = 7 }}, "@@ -6,1 +6,2 @@ fn a\n+y\n 5\n" },
+        .{ &.{.{ .first = 3, .last = 4 }}, "@@ -3,3 +3,2 @@\n-2\n 3\n 4\n" },
+        .{ &.{.{ .first = 4, .last = 5 }}, "@@ -5,1 +4,2 @@\n 4\n+x\n" },
+        .{ &.{.{ .first = 5, .last = 6 }}, "@@ -6,0 +5,2 @@\n+x\n+y\n" },
+        .{ &.{.{ .first = 6, .last = 7 }}, "@@ -6,1 +6,2 @@\n+y\n 5\n" },
         .{ &.{.{ .first = 7, .last = 7 }}, "" },
-        .{ &.{ .{ .first = 2, .last = 3 }, .{ .first = 9, .last = 9 } }, "@@ -2,3 +2,2 @@ fn a\n 1\n-2\n 3\n@@ -8,1 +9,1 @@ fn a\n-7\n\\ No newline at end of file\n+8\n\\ No newline at end of file\n" },
+        .{ &.{ .{ .first = 2, .last = 3 }, .{ .first = 9, .last = 9 } }, "@@ -2,3 +2,2 @@\n 1\n-2\n 3\n@@ -8,1 +9,1 @@\n-7\n\\ No newline at end of file\n+8\n\\ No newline at end of file\n" },
     }) |case| {
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
@@ -168,4 +170,11 @@ test "a range shows itself whole where something in it changed, and what was rem
         try std.testing.expectEqualStrings(case[1], out.written());
         try expect.equal(case[1].len != 0, any(found, .{}, case[0], Plain{}));
     }
+
+    // One that starts past the function's line has it, trimmed.
+    const further = try differ.lines("fn a  \n1\n2\n3\n4\n5\n6\n7\n8\n", "fn a  \n1\n2\n3\n4\n5\n6\n7\nx\n", .{});
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try write(&out.writer, further, .{ .function_names = true }, &.{.{ .first = 9, .last = 9 }}, Plain{});
+    try std.testing.expectEqualStrings("@@ -9,1 +9,1 @@ fn a\n-8\n+x\n", out.written());
 }
