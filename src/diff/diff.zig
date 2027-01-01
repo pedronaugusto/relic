@@ -98,7 +98,7 @@ pub const Error = error{
     NotATree,
     /// The trees nest deeper than `Odb.maxTreeDepth`.
     TreeTooDeep,
-} || rename.Error || Allocator.Error || odb_mod.Error || object.TreeParseError;
+} || rename.Error || Allocator.Error || odb_mod.Error || object.TreeParseError || pathspec.MatchError;
 
 /// What happened to a path.
 pub const Status = enum {
@@ -409,7 +409,7 @@ pub fn index(gpa: Allocator, io: Io, db: *odb_mod.Odb, inputs: IndexInputs, opti
         if (order != .gt) i += 1;
         if (order != .lt) j += 1;
         const path = if (tree_side) |e| e.path else index_side.?.path();
-        if (!scope.wants(path, if (index_side) |s| s.mode() else tree_side.?.mode)) continue;
+        if (!try scope.wants(io, path, if (index_side) |s| s.mode() else tree_side.?.mode)) continue;
         var change = oneWay(tree_side, index_side) orelse continue;
         // The index's own path is borrowed from it, which may go first.
         if (index_side != null) {
@@ -477,7 +477,7 @@ fn stagedSide(old: *const TreeFiles, ix: *const index_mod.Index, hide_intent_to_
         if (e.intent_to_add and hide_intent_to_add) continue;
         if (e.isSparseDirectory()) {
             const dir = e.path[0 .. e.path.len - 1];
-            if (!old.scope.wants(dir, .tree)) continue;
+            if (!try old.scope.wants(old.io, dir, .tree)) continue;
             var sparse: TreeFiles = .{ .arena = arena, .io = old.io, .db = old.db, .scope = old.scope };
             try sparse.add(e.oid, dir, null, 0);
             for (sparse.files.values()) |f| try out.append(arena, .{ .entry = f });
@@ -509,13 +509,13 @@ const Scope = struct {
     /// Whether the prefix and the pathspec keep the entry at `path`: a file
     /// they name, or a subtree that lies inside them or holds what they
     /// name. A gitlink is named as a directory is, by `dir/` too.
-    fn wants(s: Scope, path: []const u8, mode: object.Mode) bool {
+    fn wants(s: Scope, io: Io, path: []const u8, mode: object.Mode) pathspec.MatchError!bool {
         const in_prefix = underPrefix(path, s.prefix) or
             (mode.isTree() and std.mem.startsWith(u8, s.prefix, path) and s.prefix[path.len] == '/');
         if (!in_prefix) return false;
         const paths = s.paths orelse return true;
         if (mode.isTree()) return paths.matchesDir(path) or paths.couldMatchUnder(path);
-        return paths.matchesEntry(path, mode == .gitlink);
+        return paths.matchesEntry(io, path, mode == .gitlink);
     }
 };
 
@@ -576,7 +576,7 @@ const Walk = struct {
     /// of a subtree.
     fn oneSide(w: *Walk, e: object.Tree.Entry, base: []const u8, status: Status, depth: u32) Error!void {
         const path = try w.pathOf(e, base);
-        if (!w.scope.wants(path, e.mode)) return;
+        if (!try w.scope.wants(w.io, path, e.mode)) return;
         const entry: Entry = .{ .path = path, .mode = e.mode, .oid = e.oid };
         if (e.mode.isTree() and w.enters(path)) {
             if (w.list_trees) try w.out.append(w.arena, if (status == .deleted)
@@ -595,8 +595,8 @@ const Walk = struct {
     fn bothSides(w: *Walk, a: object.Tree.Entry, b: object.Tree.Entry, base: []const u8, depth: u32) Error!void {
         if (a.oid.eql(b.oid) and a.mode == b.mode) return;
         const path = try w.pathOf(a, base);
-        const old_wanted = w.scope.wants(path, a.mode);
-        const new_wanted = if (b.mode == a.mode) old_wanted else w.scope.wants(path, b.mode);
+        const old_wanted = try w.scope.wants(w.io, path, a.mode);
+        const new_wanted = if (b.mode == a.mode) old_wanted else try w.scope.wants(w.io, path, b.mode);
         if (!old_wanted and !new_wanted) return;
         // `dir/` names a gitlink `dir` and no file of that name, so where
         // one became the other a side is there and the other is not.
@@ -700,7 +700,7 @@ const TreeFiles = struct {
                 try t.arena.dupe(u8, entry.name)
             else
                 try t.arena.print("{s}/{s}", .{ base, entry.name });
-            if (!t.scope.wants(path, entry.mode)) continue;
+            if (!try t.scope.wants(t.io, path, entry.mode)) continue;
             if (entry.mode == .tree) {
                 const sub = if (node) |n| n.child(entry.name) else null;
                 if (!try t.unchanged(entry.oid, path, sub)) try t.add(entry.oid, path, sub, depth + 1);

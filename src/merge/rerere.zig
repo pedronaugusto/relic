@@ -79,7 +79,7 @@ pub const Error = error{
     /// `diff` could not read a conflict's preimage or the file it is
     /// compared with, where git stops with "unable to generate diff".
     UnreadableForDiff,
-} || pathspec_mod.Error || diff_mod.TextError || head_mod.Error || odb_errors || worktree.Error || repo_mod.Error || index_mod.WriteError || index_mod.ReadError;
+} || pathspec_mod.Error || pathspec_mod.MatchError || diff_mod.TextError || head_mod.Error || odb_errors || worktree.Error || repo_mod.Error || index_mod.WriteError || index_mod.ReadError;
 
 const odb_errors = @import("../odb/odb.zig").Error;
 
@@ -951,8 +951,6 @@ pub fn forget(gpa: Allocator, io: Io, repo: *Repository, pathspec: []const []con
         out.arena = arena_instance.state;
         return out;
     }
-    var parsed_paths = try pathspec_mod.parse(arena, pathspec);
-    defer parsed_paths.deinit();
     var state = try repo.loadWorktree(io, .{ .filters = .none });
     defer state.deinit(io);
     var r = try startRun(gpa, arena, io, repo, &state);
@@ -962,6 +960,8 @@ pub fn forget(gpa: Allocator, io: Io, repo: *Repository, pathspec: []const []con
     var index = try repo.openIndex(io);
     defer index.deinit();
     r.rules.behind = rule_files.behind(&index, repo.objectDatabase());
+    var parsed_paths = try repo.parsePathspec(arena, io, pathspec, .{ .index = &index });
+    defer parsed_paths.deinit();
 
     // `unmerge_index`, then `find_conflict`.
     var conflicts: std.array_hash_map.String(Stages) = .empty;
@@ -974,7 +974,7 @@ pub fn forget(gpa: Allocator, io: Io, repo: *Repository, pathspec: []const []con
     if (index.resolve_undo) |undo| {
         for (undo.entries.items) |item| {
             if (conflicts.contains(item.path)) continue;
-            if (!parsed_paths.matches(item.path)) continue;
+            if (!try parsed_paths.matches(io, item.path)) continue;
             var stages: Stages = .{ null, null, null };
             for (0..3) |i| {
                 if (item.modes[i] != 0) stages[i] = .{ .mode = item.modes[i], .oid = item.oids[i].? };
@@ -991,7 +991,7 @@ pub fn forget(gpa: Allocator, io: Io, repo: *Repository, pathspec: []const []con
         const ours = stages[1] orelse continue;
         const theirs = stages[2] orelse continue;
         if (!isRegRaw(ours.mode) or !isRegRaw(theirs.mode)) continue;
-        if (!parsed_paths.matches(path)) continue;
+        if (!try parsed_paths.matches(io, path)) continue;
         const owned = try arena.dupe(u8, path);
         switch (try forgetOne(&r, &rr, owned, stages)) {
             .forgotten => try forgotten.append(arena, owned),

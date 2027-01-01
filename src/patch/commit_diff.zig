@@ -32,6 +32,7 @@ const Grants = @import("../repo/grants.zig").Grants;
 const three_way = @import("../merge/three_way.zig");
 const blob_merge = @import("../merge/blob_merge.zig");
 const ort = @import("../merge/ort.zig");
+const pathspec = @import("../patterns.zig").pathspec;
 const pretty = @import("../pretty/pretty.zig");
 const rev_walk = @import("../walk/walk.zig");
 
@@ -238,7 +239,7 @@ fn writeRemerge(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: 
     }, .grants = options.grants });
     defer merged.deinit();
 
-    const headers = try conflictHeaders(arena, merged.messages, options.tree);
+    const headers = try conflictHeaders(arena, io, merged.messages, options.tree);
     const tree = try repo.commitTree(io, inputs.commit);
     var changes = try diff.tree(gpa, io, &held.db, .{ .old = merged.tree, .new = tree }, treeOptions(inputs, options));
     defer changes.deinit();
@@ -257,12 +258,12 @@ fn writeRemerge(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: 
 /// first indented a space. Under a pathspec only the paths it takes, and
 /// none at all (`null`) where it takes none, as git's
 /// `setup_additional_headers` leaves them.
-fn conflictHeaders(arena: Allocator, messages: []const ort.Message, tree: diff.TreeOptions) Allocator.Error!?[]const diff.PathHeader {
+fn conflictHeaders(arena: Allocator, io: Io, messages: []const ort.Message, tree: diff.TreeOptions) pathspec.MatchError!?[]const diff.PathHeader {
     var out: std.ArrayList(diff.PathHeader) = .empty;
     for (messages) |msg| {
         if (omittable(msg.kind)) continue;
         const path = msg.paths[0];
-        if (tree.paths) |paths| if (!paths.matches(path)) continue;
+        if (tree.paths) |paths| if (!try paths.matches(io, path)) continue;
         var text: std.ArrayList(u8) = .empty;
         try text.appendSlice(arena, "remerge ");
         for (msg.text) |ch| {

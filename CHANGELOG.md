@@ -8,8 +8,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- `repo.pathspec.Pathspec.matches`, `repo.pathspec.Pathspec.matchesEntry`, `repo.pathspec.Pathspec.how` and `repo.pathspec.Pathspec.howSeen` take an `Io` first and can fail, with `repo.pathspec.MatchError`: an `attr:` item reads files. Migration: `try paths.matches(io, path)`. Without an `attr:` item none of them fails.
+- `repo.pathspec.Error` has `InvalidPathspecAttribute`, for an `attr:` git refuses, and no more `UnsupportedPathspecMagic`. Migration: rename it in a switch; the other is not returned.
+- `submodule.isActive` takes an `Io` after the arena. Migration: pass it.
+- `archive.Error`, `clean.Error`, `commit.stash.Error`, `diff.Error`, `grep.Error`, `merge.rerere.Error`, `rev_walk.Error`, `submodule.Error`, `worktree.remove.Error` and `worktree.engine.Error`, and the errors that hold them, gain `PathspecWithoutAttributes`, `PathspecFileMissing` and what reading an attributes file can end in. Migration: add the names to a switch without an `else`; they are returned only for a pathspec with an `attr:` item.
 - `archive.Error` gains `PrefixHoldsNul`, for an `archive.Options.prefix` that holds a NUL, which was written into the names. Migration: add the name to a switch without an `else`.
 - `relic_lfs.transfer.writeBatchRequest` and `relic_lfs.transfer.writeBatchRequestOffering`, and `relic_lfs.locks.writeLockAnswer`, `relic_lfs.locks.writeListPage`, `relic_lfs.locks.writeVerifyPage` and `relic_lfs.locks.writeLockList`, take an arena before the writer, and can fail with `OutOfMemory`; `relic_lfs.locks.WriteAnswerError` gains it. Migration: pass the arena the answer or the request is made in.
+
+### Added
+
+- `:(attr:…)` in a pathspec, as git reads it: a path is named where its attributes are as asked (`foo`, `-foo`, `!foo`, `foo=value`, several at once), alone or with a pattern and the other magic, and `builtin_objectmode` asks for a file's mode. Every command that takes paths as text has it. For a pathspec parsed by the caller there is `repo.Repository.parsePathspec`, which says with `repo.Repository.PathspecUse` what the paths are of; `repo.pathspec.parse` alone has no attributes to ask.
 
 ### Changed
 

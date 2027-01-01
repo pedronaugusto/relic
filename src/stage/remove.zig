@@ -86,7 +86,7 @@ pub const Outcome = struct {
 };
 
 /// Failures of `remove`.
-pub const Error = repo_mod.Error || Repository.LockIndexError || Repository.WriteIndexError || checkout.Error || pathspec_mod.Error ||
+pub const Error = repo_mod.Error || Repository.LockIndexError || Repository.WriteIndexError || checkout.Error || pathspec_mod.Error || pathspec_mod.MatchError ||
     submodule.Error || sparse_index.Error || sparse_checkout.UnmarkPresentError || Cone.LoadError || Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError || error{
     /// No pathspec: git's "No pathspec was given".
     NoPathspec,
@@ -115,9 +115,6 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     var outcome: Outcome = .{ .arena = .init(gpa) };
     errdefer outcome.deinit();
     const arena = outcome.arena.allocator();
-    var spec = try pathspec_mod.parse(gpa, options.pathspecs);
-    defer spec.deinit();
-
     var locked = try repo.lockIndex(io);
     defer locked.deinit(io);
     const index = &locked.index;
@@ -125,6 +122,8 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     defer cone.deinit();
     _ = try sparse_checkout.unmarkPresent(io, repo, index);
     try sparse_index.expand(gpa, io, index, repo.objectDatabase(), null);
+    var spec = try repo.parsePathspec(gpa, io, options.pathspecs, .{ .index = index });
+    defer spec.deinit();
     const wt: ?Io.Dir = repo.workDirectory();
 
     // Every entry the pathspec names, once a path.
@@ -139,10 +138,10 @@ pub fn remove(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.
     for (index.items(), 0..) |entry, i| {
         if (i > 0 and std.mem.eql(u8, index.items()[i - 1].path, entry.path)) continue;
         if (!options.sparse and (entry.skip_worktree or !cone.includes(entry.path, false))) {
-            _ = spec.howSeen(entry.path, .{}, sparse_seen);
+            _ = try spec.howSeen(io, entry.path, .{}, sparse_seen);
             continue;
         }
-        if (spec.howSeen(entry.path, .{}, seen) == .none) continue;
+        if (try spec.howSeen(io, entry.path, .{}, seen) == .none) continue;
         try picked.append(arena, .{ .path = entry.path, .gitlink = entry.mode == .gitlink });
     }
     var sparse_only: std.ArrayList([]const u8) = .empty;

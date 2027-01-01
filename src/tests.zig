@@ -212,6 +212,7 @@ test {
         _ = @import("testing/replay.zig");
         _ = @import("testing/history_command.zig");
         _ = @import("testing/last_modified.zig");
+        _ = @import("testing/path_attributes.zig");
         _ = @import("testing/backfill.zig");
         _ = @import("testing/rebase_merges.zig");
         _ = @import("testing/rebase_settings.zig");

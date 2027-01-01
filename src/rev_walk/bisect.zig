@@ -637,7 +637,7 @@ fn listCommits(c: *Ctx, revs: *const Revs, first_parent: bool) Error!Listed {
     defer walk.deinit();
     walk.first_parent = first_parent;
     const specs = try readPaths(c);
-    var paths = try pathspec.parse(c.gpa, specs);
+    var paths = try c.repo.parsePathspec(c.gpa, c.io, specs, .history);
     defer paths.deinit();
     if (specs.len != 0) walk.paths = &paths;
     try walk.push(revs.bad.?);

@@ -102,7 +102,7 @@ pub const Error = error{
     Io.Dir.ReadLinkError || Io.Writer.Error || fs.SyncError ||
     Io.File.SetPermissionsError || object.Tree.Builder.AddError ||
     object.TreeParseError || convert.Error || sparse_index.Error || gitlink.Error ||
-    ignore.FileError;
+    ignore.FileError || pathspec.MatchError;
 
 /// What the caller supplies so that a blob is hashed the way git would hash
 /// it, and so that ignore rules are the ones git would apply. A repository's
@@ -690,10 +690,19 @@ const AddScope = union(enum) {
 
     /// Whether the file at `path`, or the submodule where `is_gitlink`, is
     /// the pass's to stage.
-    fn names(s: AddScope, path: []const u8, is_gitlink: bool) bool {
+    fn names(s: AddScope, io: Io, path: []const u8, is_gitlink: bool) pathspec.MatchError!bool {
         return switch (s) {
-            .named => |named| if (named) |paths| paths.matchesEntry(path, is_gitlink) else true,
+            .named => |named| if (named) |paths| try paths.matchesEntry(io, path, is_gitlink) else true,
             .at => |top| isUnder(path, top),
+        };
+    }
+
+    /// Whether the pass looks for files in `dir`, which ends in a `/` and
+    /// of which the index has nothing.
+    fn entersUntracked(s: AddScope, io: Io, dir: []const u8) pathspec.MatchError!bool {
+        return switch (s) {
+            .named => |named| if (named) |paths| try paths.entersUntracked(io, dir) else true,
+            .at => true,
         };
     }
 
@@ -752,13 +761,13 @@ fn refuseUnmatched(arena: Allocator, io: Io, wt: Io.Dir, among: Nameable, paths:
         if (how.* == .none) all = false;
     }
     if (all) return;
-    for (among.index.entries.items) |entry| _ = paths.howSeen(entry.path, .{ .directory = entry.mode == .gitlink }, seen);
+    for (among.index.entries.items) |entry| _ = try paths.howSeen(io, entry.path, .{ .directory = entry.mode == .gitlink }, seen);
     if (among.met) |met| {
         var it = met.keyIterator();
-        while (it.next()) |path| _ = paths.howSeen(path.*, .{}, seen);
+        while (it.next()) |path| _ = try paths.howSeen(io, path.*, .{}, seen);
     }
     for (among.fresh) |entry| if (entry.mode == .gitlink) {
-        _ = paths.howSeen(try arena.print("{s}/", .{entry.path}), .{}, seen);
+        _ = try paths.howSeen(io, try arena.print("{s}/", .{entry.path}), .{}, seen);
     };
     for (paths.items, seen) |item, how| if (how == .none) {
         if (refusal) |r| r.set(null, item.given);
@@ -873,7 +882,7 @@ const Walker = struct {
         defer if (rules.attrs) |attrs| attrs.leave();
         for (w.index.items()) |entry| {
             if (unwatched(entry) or entry.isSparseDirectory() or w.seen.contains(entry.path)) continue;
-            if (!w.scope.names(entry.path, entry.mode == .gitlink)) continue;
+            if (!try w.scope.names(w.io, entry.path, entry.mode == .gitlink)) continue;
             try w.io.checkCancel();
             const found = (try fs.statAt(w.io, w.wt.get(), entry.path)) orelse continue;
             if (w.scope != .at and try notDirectoryAbove(w.io, w.wt.get(), entry.path) != null) continue;
@@ -954,7 +963,7 @@ const Walker = struct {
 
             switch (e.entry.kind) {
                 .directory => if (w.scope.reaches(path)) try w.enterDirectory(path, depth, e.entry),
-                .sym_link, .file => if (w.scope.names(path, false)) try w.stageFile(path, e.entry),
+                .sym_link, .file => if (try w.scope.names(w.io, path, false)) try w.stageFile(path, e.entry),
                 // A socket, a fifo or a device is not something a tree can
                 // hold, and git skips it silently.
                 else => {},
@@ -969,7 +978,7 @@ const Walker = struct {
         // populated, or whose `HEAD` names nothing, stays as recorded.
         if (w.index.find(path)) |entry| {
             if (entry.mode == .gitlink) {
-                if (!w.scope.names(path, true)) return;
+                if (!try w.scope.names(w.io, path, true)) return;
                 try w.markSeen(path);
                 if (unwatched(entry.*) or w.outside(path)) return;
                 const checked_out = (w.checkedOut(path) catch |err| switch (err) {
@@ -1006,14 +1015,15 @@ const Walker = struct {
             // with no commit checked out in it the conflict has no
             // resolution to stage, and its stages are not a deletion.
             const submodule = conflict != null and conflict.?.mode == .gitlink;
+            // git asks for one the index does not have as `sub/`, which
+            // `sub/*` names too (`treat_directory`).
+            const as_directory = try w.gpa.print("{s}/", .{path});
+            defer w.gpa.free(as_directory);
             if (submodule or try gitlink.isRepository(w.gpa, w.io, w.wt.get(), path)) {
-                // git asks for one the index does not have as `sub/`, which
-                // `sub/*` names too (`treat_directory`).
-                const as_directory = try w.gpa.print("{s}/", .{path});
-                defer w.gpa.free(as_directory);
-                if (w.scope.names(as_directory, false)) try w.stageRepository(path, found);
+                if (try w.scope.names(w.io, as_directory, false)) try w.stageRepository(path, found);
                 return;
             }
+            if (!try w.scope.entersUntracked(w.io, as_directory)) return;
         }
         try w.walk(path, depth + 1);
     }
@@ -1075,7 +1085,14 @@ const Walker = struct {
     fn takenOut(node: *const attributes.Behind.Changes, io: Io, path: []const u8) attributes.Error!?attributes.Behind.Change {
         const w: *const Walker = @alignCast(@fieldParentPtr("changes", node)); // takenOut is installed only on a Walker's node
         const entry: *const index_mod.Entry = w.index.find(path) orelse unmergedEntry(w.index, path) orelse return null;
-        if (unwatched(entry.*) or !w.scope.names(path, false) or w.outside(path)) return null;
+        if (unwatched(entry.*) or w.outside(path)) return null;
+        const named = w.scope.names(io, path, false) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.OutOfMemory => return error.OutOfMemory,
+            // The pass asks the same when it comes to the path, and tells it.
+            else => return null,
+        };
+        if (!named) return null;
         const found = fs.statAt(io, w.wt.get(), path) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             // There, and closed to this process: it stays as it is.
@@ -1087,10 +1104,11 @@ const Walker = struct {
 
     /// The paths of the entries, at any stage, whose file the walk was to
     /// meet and did not: their removal is to be staged.
-    fn gone(w: *const Walker, arena: Allocator) Allocator.Error![]const []const u8 {
+    fn gone(w: *const Walker, arena: Allocator) Error![]const []const u8 {
         var paths: std.ArrayList([]const u8) = .empty;
         for (w.index.items()) |entry| {
-            if (!w.scope.names(entry.path, entry.mode == .gitlink) or unwatched(entry) or entry.isSparseDirectory() or w.seen.contains(entry.path) or w.outside(entry.path)) continue;
+            if (unwatched(entry) or entry.isSparseDirectory() or w.seen.contains(entry.path) or w.outside(entry.path)) continue;
+            if (!try w.scope.names(w.io, entry.path, entry.mode == .gitlink)) continue;
             try paths.append(arena, try arena.dupe(u8, entry.path));
         }
         return paths.items;
@@ -3939,7 +3957,7 @@ pub fn addResolved(
     var unmerged: std.ArrayList([]const u8) = .empty;
     for (inputs.index.entries.items) |entry| {
         if (entry.stage == 0) continue;
-        if (options.paths) |paths| if (!paths.matchesEntry(entry.path, entry.mode == .gitlink)) continue;
+        if (options.paths) |paths| if (!try paths.matchesEntry(io, entry.path, entry.mode == .gitlink)) continue;
         if (unmerged.items.len != 0 and std.mem.eql(u8, unmerged.items[unmerged.items.len - 1], entry.path)) continue;
         try unmerged.append(arena, try arena.dupe(u8, entry.path));
     }

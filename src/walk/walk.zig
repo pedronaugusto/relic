@@ -44,7 +44,7 @@ pub const Error = error{
     /// A tree a path limit is checked in nests deeper than
     /// `core.maxTreeDepth`.
     TreeTooDeep,
-} || Allocator.Error || odb_mod.Error || object.ParseError || object.TreeParseError;
+} || Allocator.Error || odb_mod.Error || object.ParseError || object.TreeParseError || pathspec.MatchError;
 
 /// Where a walk, or a question about ancestry, takes its commits from.
 pub const GraphUse = commit_mod.GraphUse;

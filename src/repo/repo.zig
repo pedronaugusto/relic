@@ -18,6 +18,7 @@ const discover_directory = @import("../discover/directory.zig");
 const safe = @import("safe.zig");
 const rev_parse = @import("rev_parse.zig");
 const grants = @import("grants.zig");
+const path_attributes = @import("path_attributes.zig");
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -41,6 +42,7 @@ const commit_cache = @import("cache.zig");
 const shallow = @import("../walk/shallow.zig");
 const ignore = @import("../patterns.zig").ignore;
 const attributes = @import("../patterns.zig").attributes;
+const pathspec = @import("../patterns.zig").pathspec;
 const sparse = @import("../patterns.zig").sparse;
 const worktree = @import("../checkout/checkout.zig");
 const worktrees = @import("../checkout/worktrees.zig");
@@ -2389,6 +2391,49 @@ pub const Repository = struct {
         errdefer attrs.deinit();
         try repo.addAttrTree(io, &attrs, null);
         return attrs;
+    }
+
+    /// Where the `attr:` items of a pathspec find the attributes they ask
+    /// for, by what the paths it is asked of come from.
+    pub const PathspecUse = union(enum) {
+        /// The working tree or the index, read now: a `.gitattributes` the
+        /// working tree does not have is the index's.
+        working_tree,
+        /// The same with an index the caller has read, which outlives the
+        /// pathspec.
+        index: *const index_mod.Index,
+        /// Commits: a log, a comparison of two trees, a search of one. git
+        /// reads the working tree's files for these too, and no index.
+        history,
+    };
+
+    /// Errors from `parsePathspec`.
+    pub const ParsePathspecError = pathspec.Error || Self.Error || index_mod.ReadError;
+
+    /// Parse `specs` as `pathspec.parse` does, with this repository to
+    /// answer for an `attr:` item. It is for one operation, as a git command
+    /// reads each file of attributes once, and the repository outlives it.
+    /// Without an `attr:` item nothing is read.
+    pub fn parsePathspec(repo: *Repository, gpa: Allocator, io: Io, specs: []const []const u8, use: PathspecUse) ParsePathspecError!pathspec.Pathspec {
+        var parsed = try pathspec.parse(gpa, specs);
+        errdefer parsed.deinit();
+        if (!parsed.asksAttributes()) return parsed;
+        var attrs = try repo.loadAttrs(io);
+        const behind: path_attributes.Behind = behind: {
+            errdefer attrs.deinit();
+            break :behind switch (use) {
+                .working_tree => .{ .read = try repo.openIndex(io) },
+                .index => |index| .{ .lent = index },
+                .history => .none,
+            };
+        };
+        parsed.reader = try path_attributes.PathAttributes.reader(gpa, .{
+            .wt = repo.workDirectory(),
+            .db = repo.objectDatabase(),
+            .attrs = attrs,
+            .behind = behind,
+        });
+        return parsed;
     }
 
     /// Directories of a tree by path, `""` its top.

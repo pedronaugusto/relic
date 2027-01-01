@@ -344,7 +344,7 @@ pub const PathWalk = struct {
                 pw.drop(queued.path);
                 continue;
             }
-            if (list.kind == .blob) if (pw.paths) |paths| if (!paths.matches(queued.path)) continue;
+            if (list.kind == .blob) if (pw.paths) |paths| if (!try paths.matches(io, queued.path)) continue;
             pw.last = .{ .path = queued.path, .list = list };
             const wanted = switch (list.kind) {
                 .tree => pw.trees,

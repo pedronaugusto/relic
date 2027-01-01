@@ -126,6 +126,14 @@ and cache costs. Long includeIf patterns use checked sizing and an allocated
 fallback instead of truncating bounded scratch. Shared pathspec consumers and
 line-diff parsing use one grammar each.
 
+An `attr:` item of a pathspec is answered by a `Reader` the pathspec carries.
+The pattern is asked first, so attributes are read only for the paths it names,
+and a pathspec without such an item makes no call and takes no lock. Who parses
+for a command says where its paths come from (`Repository.PathspecUse`), as git
+reads the index's `.gitattributes` behind the working tree's for some commands
+and not for those over commits; an archive answers from the tree it archives.
+One reader serves one operation and keeps what it has read.
+
 Warp owns checksums and DEFLATE compression and decoding, including loose
 objects, packs, binary patches, archives, HTTP gzip and reftable log blocks. Whole-entry
 reads reuse its decoding tables; large received entries use its bounded reader. LFS zstd decoding also uses Warp: a frame that declares a window past 512 MiB is

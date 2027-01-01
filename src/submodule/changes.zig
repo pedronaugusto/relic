@@ -359,7 +359,7 @@ pub fn planFetch(arena: Allocator, gpa: Allocator, io: Io, repo: *Repository, ch
         var modules = try submodule.gitmodulesOfTree(gpa, io, repo, try repo.commitTree(io, c.commit));
         defer modules.deinit();
         const module = modules.byPath(c.path) orelse continue;
-        if (!try submodule.isActive(arena, repo, module.name, c.path)) continue;
+        if (!try submodule.isActive(arena, io, repo, module.name, c.path)) continue;
         const default = try taskDefault(arena, repo, module, module.name, chosen, true) orelse continue;
         if (!try hasRepository(gpa, io, repo, c.path, module.name)) {
             try missing.append(arena, c);

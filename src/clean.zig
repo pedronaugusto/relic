@@ -58,7 +58,7 @@ pub const Error = error{
     BareRepository,
     /// A directory nested deeper than a walk goes.
     TreeTooDeep,
-} || pathspec_mod.Error || index_mod.ReadError || repo_mod.Error || ignore.FileError || dir_scan.Error ||
+} || pathspec_mod.Error || pathspec_mod.MatchError || index_mod.ReadError || repo_mod.Error || ignore.FileError || dir_scan.Error ||
     gitlink.Error || Io.Writer.Error || config_core.ValueError || sparse_index.ExpandPresentError;
 
 /// What happens to ignored paths: kept (the default), removed with the
@@ -163,7 +163,7 @@ pub fn clean(gpa: Allocator, io: Io, repo: *Repository, options: Options) Self.E
     defer rules.deinit();
     try rules.addPatterns(options.excludes, .{ .group = .command_line, .source = "--exclude option" });
 
-    var spec = try pathspec_mod.parse(gpa, options.pathspecs);
+    var spec = try repo.parsePathspec(gpa, io, options.pathspecs, .{ .index = &index });
     defer spec.deinit();
 
     var folded: FoldedNames = .init(gpa, &index, case_fold);
@@ -368,7 +368,7 @@ const Walk = struct {
         switch (kind) {
             .directory => return .{ .state = try w.treatDirectory(path, excluded), .excluded = excluded },
             .file, .sym_link => {
-                if (w.spec) |spec| if (spec.how(path, .{}) == .none) return none;
+                if (w.spec) |spec| if (try spec.how(w.io, path, .{}) == .none) return none;
                 return .{ .state = if (excluded) .excluded else .untracked, .excluded = excluded };
             },
             else => return none,
@@ -385,7 +385,7 @@ const Walk = struct {
         var how: pathspec_mod.How = .none;
         if (w.spec) |spec| if (!excluded) {
             const slashed = try w.a.print("{s}/", .{path});
-            how = spec.how(slashed, .{ .leading = true });
+            how = try spec.how(w.io, slashed, .{ .leading = true });
             if (how == .none) return .none;
         };
         if (try gitlink.isRepository(w.gpa, w.io, w.wt.get(), path)) {

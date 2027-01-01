@@ -5,9 +5,13 @@
 //! matched against the whole path with git's wildmatch, a `*` crossing `/`
 //! unless `:(glob)` asks otherwise. Magic is git's, long and short:
 //! `:(top)`/`:/`, `:(exclude)`/`:!`/`:^`, `:(icase)`, `:(literal)`,
-//! `:(glob)`. Paths are from the top of the working tree: there is no
-//! current directory to be relative to, and an absolute path is refused, as
-//! git refuses one outside the repository. `:(attr:...)` is refused by name.
+//! `:(glob)`, `:(attr:...)`. Paths are from the top of the working tree:
+//! there is no current directory to be relative to, and an absolute path is
+//! refused, as git refuses one outside the repository.
+//!
+//! An `attr:` item names a path by its attributes, which a `Reader` answers
+//! for: `Repository.parsePathspec` gives a pathspec its repository's. A
+//! pathspec without such an item asks nobody and reads nothing.
 
 const ErrorNamespace = @This();
 const Self = @This();
@@ -15,7 +19,10 @@ const Self = @This();
 const std = @import("std");
 const shakedown = @import("shakedown");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
+const attributes = @import("attributes.zig");
+const fs = @import("../fs/fs.zig");
 const glob_mod = @import("../text.zig").glob;
 const decimal = @import("../text.zig").decimal;
 const byte_order = @import("../text.zig").order;
@@ -28,8 +35,10 @@ pub const Error = error{
     InvalidPathspecMagic,
     /// `""`, which git refuses ("empty string is not a valid pathspec").
     EmptyPathspec,
-    /// `:(attr:...)`, which needs attributes this does not consult.
-    UnsupportedPathspecMagic,
+    /// An `attr:` git refuses: an empty one, a second one in the same item,
+    /// a name no attribute may have, or a value with a character other than
+    /// letters, digits, `,`, `-` and `_`.
+    InvalidPathspecAttribute,
     /// `literal` and `glob` together, which git refuses.
     IncompatiblePathspecMagic,
     /// A `..` that climbs above the top of the working tree, or an absolute
@@ -38,6 +47,72 @@ pub const Error = error{
     /// git takes it.
     PathspecOutsideRepository,
 } || Allocator.Error;
+
+/// Errors from asking whether a pathspec names a path. Only one with an
+/// `attr:` item has any.
+pub const MatchError = error{
+    /// The pathspec has an `attr:` item and no `Reader`: it was parsed with
+    /// `parse` and not with `Repository.parsePathspec`.
+    PathspecWithoutAttributes,
+    /// `attr:builtin_objectmode` was asked of a file the working tree does
+    /// not have: git's "unable to stat".
+    PathspecFileMissing,
+} || attributes.Error || fs.StatError;
+
+/// What an `attr:` item asks of one attribute: `name`, `-name`, `!name` or
+/// `name=value`.
+pub const Want = struct {
+    name: []const u8,
+    state: attributes.State,
+
+    /// The attribute git answers itself with a path's mode, in octal, where
+    /// no file says anything of it.
+    const object_mode = "builtin_objectmode";
+
+    /// Whether `wants` ask for the mode of a path `applied` are the
+    /// attributes of.
+    pub fn askMode(wants: []const Want, applied: attributes.Attributes) bool {
+        for (wants) |want| {
+            if (std.mem.eql(u8, want.name, object_mode) and applied.get(object_mode) == null) return true;
+        }
+        return false;
+    }
+
+    /// Whether every one of `wants` holds of a path whose attributes are
+    /// `applied` and whose mode is `mode`, `null` where it has none or
+    /// `askMode` did not ask: git's `match_pathspec_attrs`.
+    pub fn allHold(wants: []const Want, applied: attributes.Attributes, mode: ?[]const u8) bool {
+        for (wants) |want| {
+            const found = applied.get(want.name) orelse found: {
+                if (mode) |m| if (std.mem.eql(u8, want.name, object_mode)) break :found attributes.State{ .value = m };
+                break :found .unspecified;
+            };
+            const holds = switch (want.state) {
+                .set => found == .set,
+                .unset => found == .unset,
+                .unspecified => found == .unspecified,
+                .value => |v| found == .value and std.mem.eql(u8, v, found.value),
+            };
+            if (!holds) return false;
+        }
+        return true;
+    }
+};
+
+/// Who knows the attributes of a path, for the `attr:` items of a pathspec.
+pub const Reader = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// Whether every one of `wants` holds of `path`, which ends in a `/`
+        /// where it is asked about as a directory. Threads that share the
+        /// pathspec call it at the same time.
+        holds: *const fn (context: *anyopaque, io: Io, path: []const u8, wants: []const Want) MatchError!bool,
+        /// Give back what `context` holds, where the pathspec owns it.
+        deinit: ?*const fn (context: *anyopaque) void = null,
+    };
+};
 
 const Item = struct {
     /// As it was given; empty for the one `parse` adds where each excludes.
@@ -54,6 +129,8 @@ const Item = struct {
     /// What follows the literal prefix, compiled, when it holds a wildcard
     /// a plain comparison cannot answer.
     matcher: ?glob_mod.Glob,
+    /// What its `attr:` asks for; `null` where it has none.
+    wants: ?[]const Want,
 };
 
 /// A parsed pathspec.
@@ -63,44 +140,56 @@ pub const Pathspec = struct {
     arena: std.heap.ArenaAllocator,
     items: []const Item,
     has_exclude: bool,
+    /// Who answers for the `attr:` items. It goes with the pathspec.
+    reader: ?Reader = null,
 
     pub fn deinit(p: *Pathspec) void {
+        if (p.reader) |reader| if (reader.vtable.deinit) |f| f(reader.context);
         p.arena.deinit();
         p.* = undefined;
     }
 
-    /// Whether `path` is one the pathspec names, a path under a named
-    /// directory included. An empty pathspec names every path.
-    pub fn matches(p: *const Pathspec, path: []const u8) bool {
-        return p.matchesAs(path, false);
+    /// Whether an item asks for attributes, so that the pathspec needs a
+    /// `Reader`.
+    pub fn asksAttributes(p: *const Pathspec) bool {
+        for (p.items) |item| if (item.wants) |wants| if (wants.len != 0) return true;
+        return false;
     }
 
-    /// `matches` for a directory, which `dir/` also names.
-    pub fn matchesDir(p: *const Pathspec, path: []const u8) bool {
-        return p.matchesAs(path, true);
+    /// Whether `path` is one the pathspec names, a path under a named
+    /// directory included. An empty pathspec names every path.
+    pub fn matches(p: *const Pathspec, io: Io, path: []const u8) MatchError!bool {
+        return p.matchesEntry(io, path, false);
     }
 
     /// `matches` for an entry of a tree or an index that is no subtree: a
     /// gitlink is named as a directory is, as git's `match_entry` and
     /// `ie_match` name it.
-    pub fn matchesEntry(p: *const Pathspec, path: []const u8, gitlink: bool) bool {
-        return p.matchesAs(path, gitlink);
+    pub fn matchesEntry(p: *const Pathspec, io: Io, path: []const u8, gitlink: bool) MatchError!bool {
+        if (p.items.len == 0) return true;
+        for (p.items) |item| {
+            if (!item.exclude and matchItem(item, path, gitlink) and try p.attributesHold(io, item, path)) break;
+        } else return false;
+        if (!p.has_exclude) return true;
+        for (p.items) |item| {
+            if (item.exclude and matchItem(item, path, gitlink) and try p.attributesHold(io, item, path)) return false;
+        }
+        return true;
     }
 
-    fn matchesAs(p: *const Pathspec, path: []const u8, is_dir: bool) bool {
+    /// Whether the pathspec names the directory of a tree at `path`, which
+    /// `dir/` also names, and so what is under it. No attribute is asked: an
+    /// `attr:` item speaks of the files, which are asked one by one, so a
+    /// walk of a tree enters a directory such an item names, and none of
+    /// them takes one away, as git's `do_match` has it.
+    pub fn matchesDir(p: *const Pathspec, path: []const u8) bool {
         if (p.items.len == 0) return true;
-        var positive = false;
         for (p.items) |item| {
-            if (item.exclude) continue;
-            if (matchItem(item, path, is_dir)) {
-                positive = true;
-                break;
-            }
-        }
-        if (!positive or !p.has_exclude) return positive;
+            if (!item.exclude and matchItem(item, path, true)) break;
+        } else return false;
+        if (!p.has_exclude) return true;
         for (p.items) |item| {
-            if (!item.exclude) continue;
-            if (matchItem(item, path, is_dir)) return false;
+            if (item.exclude and item.wants == null and matchItem(item, path, true)) return false;
         }
         return true;
     }
@@ -109,20 +198,8 @@ pub const Pathspec = struct {
     /// `none` when an exclusion takes it back: git's
     /// `match_pathspec_with_flags`. An empty pathspec names every path
     /// `recursively`.
-    pub fn how(p: *const Pathspec, path: []const u8, flags: Flags) How {
-        if (p.items.len == 0) return .recursively;
-        var best: How = .none;
-        for (p.items) |item| {
-            if (item.exclude) continue;
-            const h = howItem(item, path, flags, false);
-            if (@backingInt(h) > @backingInt(best)) best = h;
-        }
-        if (best == .none or !p.has_exclude) return best;
-        for (p.items) |item| {
-            if (!item.exclude) continue;
-            if (howItem(item, path, flags, true) != .none) return .none;
-        }
-        return best;
+    pub fn how(p: *const Pathspec, io: Io, path: []const u8, flags: Flags) MatchError!How {
+        return p.howEach(io, path, flags, null);
     }
 
     /// `how`, and in `seen`, one per item in `parse`'s order, the strongest
@@ -131,18 +208,49 @@ pub const Pathspec = struct {
     /// as git keeps it. An exclusion is `fnmatch` once another item names a
     /// path, whether or not it takes anything back: git reports none as
     /// matching no file.
-    pub fn howSeen(p: *const Pathspec, path: []const u8, flags: Flags, seen: []How) How {
-        var named = false;
-        for (p.items, seen) |item, *s| {
+    pub fn howSeen(p: *const Pathspec, io: Io, path: []const u8, flags: Flags, seen: []How) MatchError!How {
+        return p.howEach(io, path, flags, seen);
+    }
+
+    fn howEach(p: *const Pathspec, io: Io, path: []const u8, flags: Flags, seen: ?[]How) MatchError!How {
+        if (p.items.len == 0) return .recursively;
+        var best: How = .none;
+        for (p.items, 0..) |item, i| {
             if (item.exclude) continue;
             const h = howItem(item, path, flags, false);
-            if (h != .none) named = true;
-            if (@backingInt(h) > @backingInt(s.*)) s.* = h;
+            if (h == .none or !try p.attributesHold(io, item, path)) continue;
+            if (@backingInt(h) > @backingInt(best)) best = h;
+            if (seen) |s| if (@backingInt(h) > @backingInt(s[i])) {
+                s[i] = h;
+            };
         }
-        if (named and p.has_exclude) for (p.items, seen) |item, *s| {
-            if (item.exclude) s.* = .fnmatch;
+        if (best == .none or !p.has_exclude) return best;
+        if (seen) |s| for (p.items, s) |item, *of_item| {
+            if (item.exclude) of_item.* = .fnmatch;
         };
-        return p.how(path, flags);
+        for (p.items) |item| {
+            if (!item.exclude or howItem(item, path, flags, true) == .none) continue;
+            if (try p.attributesHold(io, item, path)) return .none;
+        }
+        return best;
+    }
+
+    /// Whether a walk that looks for untracked files goes into `dir`, which
+    /// ends in a `/` and holds none that is tracked. An `attr:` item is
+    /// asked of the directory itself, as git's `treat_directory` asks it, so
+    /// one without the attribute hides what is in it.
+    pub fn entersUntracked(p: *const Pathspec, io: Io, dir: []const u8) MatchError!bool {
+        if (!p.asksAttributes()) return true;
+        return try p.how(io, dir, .{ .leading = true }) != .none;
+    }
+
+    /// Whether `path`, which the item's pattern names, has the attributes
+    /// its `attr:` asks for.
+    fn attributesHold(p: *const Pathspec, io: Io, item: Item, path: []const u8) MatchError!bool {
+        const wants = item.wants orelse return true;
+        if (wants.len == 0) return true;
+        const reader = p.reader orelse return error.PathspecWithoutAttributes;
+        return reader.vtable.holds(reader.context, io, path, wants);
     }
 
     /// Whether no item's literal part agrees with `path` as far as both
@@ -169,7 +277,7 @@ pub const Pathspec = struct {
     /// git's `!has_wildcard && !magic`.
     pub fn isExact(p: *const Pathspec) bool {
         for (p.items) |item| {
-            if (item.nowildcard_len < item.match.len or item.exclude or item.icase or item.glob or item.literal or item.top) return false;
+            if (item.nowildcard_len < item.match.len or item.exclude or item.icase or item.glob or item.literal or item.top or item.wants != null) return false;
         }
         return true;
     }
@@ -330,13 +438,16 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
         var glob = false;
         var literal = false;
         var top = false;
+        var wants: ?[]const Want = null;
         if (spec.len == 0) return error.EmptyPathspec;
         var rest = spec;
         if (rest.len > 0 and rest[0] == ':') {
             if (rest.len > 1 and rest[1] == '(') {
-                const close = std.mem.findScalar(u8, rest, ')') orelse return error.InvalidPathspecMagic;
-                var words = std.mem.splitScalar(u8, rest[2..close], ',');
-                while (words.next()) |w| {
+                var at: usize = 2;
+                while (at < rest.len and rest[at] != ')') {
+                    const w = magicWord(rest[at..]);
+                    at += w.len;
+                    if (at < rest.len and rest[at] == ',') at += 1;
                     if (w.len == 0) continue;
                     if (std.mem.eql(u8, w, "top")) {
                         top = true;
@@ -349,13 +460,15 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
                     } else if (std.mem.eql(u8, w, "literal")) {
                         literal = true;
                     } else if (std.mem.startsWith(u8, w, "attr:")) {
-                        return error.UnsupportedPathspecMagic;
+                        if (wants != null) return error.InvalidPathspecAttribute;
+                        wants = try parseWants(a, w["attr:".len..]);
                     } else if (std.mem.startsWith(u8, w, "prefix:")) {
                         // A number `strtol` reads to the end of the word.
                         if (decimal.strtol(w["prefix:".len..], 10, 64).end != w.len - "prefix:".len) return error.InvalidPathspecMagic;
                     } else return error.InvalidPathspecMagic;
                 }
-                rest = rest[close + 1 ..];
+                if (at == rest.len) return error.InvalidPathspecMagic;
+                rest = rest[at + 1 ..];
             } else {
                 var i: usize = 1;
                 // git's `parse_short_magic`: `/` and `!` (or `^`) are the
@@ -392,45 +505,98 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
             try .compile(a, match[nowildcard_len..], .{ .pathname = glob, .case_fold = icase })
         else
             null;
-        try items.append(a, .{ .given = try a.dupe(u8, spec), .match = match, .nowildcard_len = nowildcard_len, .exclude = exclude, .icase = icase, .glob = glob, .literal = literal, .top = top, .onestar = onestar, .matcher = matcher });
+        try items.append(a, .{ .given = try a.dupe(u8, spec), .match = match, .nowildcard_len = nowildcard_len, .exclude = exclude, .icase = icase, .glob = glob, .literal = literal, .top = top, .onestar = onestar, .matcher = matcher, .wants = wants });
     }
     // only exclusions: everything else is named, as git adds `:/`
-    if (all_exclude) try items.append(a, .{ .given = "", .match = "", .nowildcard_len = 0, .exclude = false, .icase = false, .glob = false, .literal = false, .top = false, .onestar = false, .matcher = null });
+    if (all_exclude) try items.append(a, .{ .given = "", .match = "", .nowildcard_len = 0, .exclude = false, .icase = false, .glob = false, .literal = false, .top = false, .onestar = false, .matcher = null, .wants = null });
     return .{ .arena = arena, .items = items.items, .has_exclude = has_exclude };
+}
+
+/// The word of a long magic `text` starts with: up to a `,` or a `)` that no
+/// `\` escapes, git's `strcspn_escaped`.
+fn magicWord(text: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        '\\' => if (i + 1 < text.len) {
+            i += 1;
+        },
+        ',', ')' => break,
+        else => {},
+    };
+    return text[0..i];
+}
+
+/// What the body of an `attr:` asks for, its words parted by spaces: git's
+/// `parse_pathspec_attr_match`.
+fn parseWants(a: Allocator, body: []const u8) Self.Error![]const Want {
+    if (body.len == 0) return error.InvalidPathspecAttribute;
+    var wants: std.ArrayList(Want) = .empty;
+    var words = std.mem.tokenizeScalar(u8, body, ' ');
+    while (words.next()) |word| {
+        const want: Want = switch (word[0]) {
+            '!' => .{ .name = word[1..], .state = .unspecified },
+            '-' => .{ .name = word[1..], .state = .unset },
+            else => if (std.mem.cutScalar(u8, word, '=')) |parts|
+                .{ .name = parts[0], .state = .{ .value = try wantedValue(a, parts[1]) } }
+            else
+                .{ .name = word, .state = .set },
+        };
+        if (!attributes.nameValid(want.name)) return error.InvalidPathspecAttribute;
+        try wants.append(a, .{ .name = try a.dupe(u8, want.name), .state = want.state });
+    }
+    return wants.items;
+}
+
+/// The value of a `name=value`, its escapes undone: git's
+/// `attr_value_unescape`, which takes few characters.
+fn wantedValue(a: Allocator, text: []const u8) Self.Error![]const u8 {
+    var value: std.ArrayList(u8) = try .initCapacity(a, text.len);
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\') i += 1;
+        if (i == text.len) return error.InvalidPathspecAttribute;
+        switch (text[i]) {
+            'a'...'z', 'A'...'Z', '0'...'9', ',', '-', '_' => |c| value.appendAssumeCapacity(c),
+            else => return error.InvalidPathspecAttribute,
+        }
+    }
+    return value.items;
 }
 
 test "pathspecs name prefixes, globs and exclusions as git's do" {
     const gpa = std.testing.allocator;
+    const io = std.testing.io;
     var p = try parse(gpa, &.{ "src", "*.md", ":!src/gen", ":(icase)DOCS/" });
     defer p.deinit();
-    try std.testing.expect(p.matches("src/main.zig"));
-    try std.testing.expect(p.matches("src"));
-    try std.testing.expect(!p.matches("srcs/x"));
-    try std.testing.expect(p.matches("a/b/README.md"));
-    try std.testing.expect(!p.matches("src/gen/out.zig"));
-    try std.testing.expect(p.matches("docs/x"));
+    try std.testing.expect(try p.matches(io, "src/main.zig"));
+    try std.testing.expect(try p.matches(io, "src"));
+    try std.testing.expect(!try p.matches(io, "srcs/x"));
+    try std.testing.expect(try p.matches(io, "a/b/README.md"));
+    try std.testing.expect(!try p.matches(io, "src/gen/out.zig"));
+    try std.testing.expect(try p.matches(io, "docs/x"));
     var only = try parse(gpa, &.{":(exclude)*.o"});
     defer only.deinit();
-    try std.testing.expect(only.matches("a.c"));
-    try std.testing.expect(!only.matches("a.o"));
+    try std.testing.expect(try only.matches(io, "a.c"));
+    try std.testing.expect(!try only.matches(io, "a.o"));
     var g = try parse(gpa, &.{":(glob)*.c"});
     defer g.deinit();
-    try std.testing.expect(!g.matches("dir/a.c"));
-    try std.testing.expect(g.matches("a.c"));
+    try std.testing.expect(!try g.matches(io, "dir/a.c"));
+    try std.testing.expect(try g.matches(io, "a.c"));
 }
 
 test "shared pathspec magic and exclusions" {
     const gpa = std.testing.allocator;
+    const io = std.testing.io;
     var magic = try parse(gpa, &.{ ":(icase)SRC/**", ":(exclude)src/private/**" });
     defer magic.deinit();
-    try std.testing.expect(magic.matches("src/public/main.zig"));
-    try std.testing.expect(!magic.matches("src/private/main.zig"));
+    try std.testing.expect(try magic.matches(io, "src/public/main.zig"));
+    try std.testing.expect(!try magic.matches(io, "src/private/main.zig"));
     try std.testing.expect(magic.couldMatchUnder("src/public"));
     try std.testing.expect(!magic.couldMatchUnder("lib"));
     var literal = try parse(gpa, &.{":(literal)a*b"});
     defer literal.deinit();
-    try std.testing.expect(literal.matches("a*b"));
-    try std.testing.expect(!literal.matches("axb"));
+    try std.testing.expect(try literal.matches(io, "a*b"));
+    try std.testing.expect(!try literal.matches(io, "axb"));
 }
 
 test "fuzz: any pathspec parses or is refused by name, and any path is asked of it" {
@@ -447,12 +613,19 @@ test "fuzz: any pathspec parses or is refused by name, and any path is asked of 
                 else => return,
             };
             defer p.deinit();
-            _ = p.matches(path);
+            p.reader = .{ .context = &p, .vtable = &.{ .holds = everyOther } };
+            const io = std.testing.io;
+            _ = try p.matches(io, path);
             _ = p.matchesDir(path);
             _ = p.couldMatchUnder(path);
             _ = p.simplifyAway(path);
-            _ = p.how(path, .{ .leading = true });
-            _ = p.how(path, .{ .directory = true });
+            _ = try p.how(io, path, .{ .leading = true });
+            _ = try p.how(io, path, .{ .directory = true });
+        }
+
+        /// Attributes that hold of every other path.
+        fn everyOther(_: *anyopaque, _: Io, path: []const u8, wants: []const Want) MatchError!bool {
+            return (path.len + wants.len) % 2 == 0;
         }
     }.one, .{});
 }
@@ -494,7 +667,7 @@ test "a pathspec's magic is read as git's parse_short_magic and parse_long_magic
         // ls-files lists in index order, which is byte order here.
         var sorted = files;
         byte_order.bytes([]const u8, &sorted);
-        for (sorted) |f| if (p.matches(f)) try ours.print(gpa, "{s}\n", .{f});
+        for (sorted) |f| if (try p.matches(io, f)) try ours.print(gpa, "{s}\n", .{f});
         std.testing.expect(theirs != null) catch |e| {
             std.debug.print("git refused [{s}], relic listed:\n{s}", .{ spec, ours.items });
             return e;

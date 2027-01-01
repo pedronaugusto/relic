@@ -114,7 +114,7 @@ pub const Error = error{
     NestedRepository,
     /// `merge.conflictStyle` names no style git has, which git dies on.
     InvalidConflictStyle,
-} || pretty.Error || pathspec_mod.Error || repo_mod.WriteError || refs_mod.TransactionError || worktree.Error || merge.Error || diff.TextError ||
+} || pretty.Error || pathspec_mod.Error || pathspec_mod.MatchError || repo_mod.WriteError || refs_mod.TransactionError || worktree.Error || merge.Error || diff.TextError ||
     diff.Error || hooks.Error || refs_mod.LogReadError || fs.LockError || fs.CommitError ||
     ignore.FileError || attributes.Error || convert.Error || state_file.Error || aegis.own.ReadFileError ||
     reset.Error || refs_mod.ReadError || head_mod.Error || under_way.Error || error{NameTooLong};
@@ -632,7 +632,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     var ctx: Ctx = undefined;
     try ctx.init(arena, io, repo, options.grants);
     defer ctx.deinit();
-    var parsed_paths = try pathspec_mod.parse(arena, options.paths);
+    var parsed_paths = try repo.parsePathspec(arena, io, options.paths, .{ .index = &ctx.locked.index });
     defer parsed_paths.deinit();
     ctx.paths = &parsed_paths;
 
@@ -646,7 +646,7 @@ fn save(io: Io, repo: *Repository, options: PushOptions, saving: Saving) Self.Er
     const head_commit = try object.Commit.parse(arena, repo.objectFormat(), head_commit_bytes);
     var head_map = try worktree.flatten(arena, io, repo.objectDatabase(), head_commit.tree);
 
-    if (options.untracked == .none) try requireTracked(arena, &ctx.locked.index, options.paths, options.refusal);
+    if (options.untracked == .none) try requireTracked(&ctx, options.paths, options.refusal);
 
     const found = try findChanges(&ctx, &head_map, options.keep_index);
     var untracked_files: std.ArrayList([]const u8) = .empty;
@@ -743,10 +743,10 @@ fn findChanges(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), keep
     var candidates: std.array_hash_map.String(void) = .empty;
     var head_it = head_map.keyIterator();
     while (head_it.next()) |key| {
-        if (ctx.paths.?.matches(key.*)) try candidates.put(ctx.arena, key.*, {});
+        if (try ctx.paths.?.matches(ctx.io, key.*)) try candidates.put(ctx.arena, key.*, {});
     }
     for (ctx.locked.index.entries.items) |e| {
-        if (ctx.paths.?.matches(e.path)) try candidates.put(ctx.arena, e.path, {});
+        if (try ctx.paths.?.matches(ctx.io, e.path)) try candidates.put(ctx.arena, e.path, {});
     }
     var found: Found = .{};
     for (candidates.keys()) |path| {
@@ -899,12 +899,12 @@ fn unheld(ctx: *Ctx, held: *Held, path: []const u8) Error!?[]const u8 {
 }
 
 /// Refuse a pathspec that names nothing the index tracks.
-fn requireTracked(arena: Allocator, index: *const Index, paths: []const []const u8, refusal: ?*Refusal) Error!void {
+fn requireTracked(ctx: *Ctx, paths: []const []const u8, refusal: ?*Refusal) Error!void {
     for (paths) |spec| {
-        var parsed = try pathspec_mod.parse(arena, &.{spec});
+        var parsed = try ctx.repo.parsePathspec(ctx.arena, ctx.io, &.{spec}, .{ .index = &ctx.locked.index });
         defer parsed.deinit();
-        const hit = for (index.entries.items) |e| {
-            if (parsed.matches(e.path)) break true;
+        const hit = for (ctx.locked.index.entries.items) |e| {
+            if (try parsed.matches(ctx.io, e.path)) break true;
         } else false;
         if (!hit) {
             if (refusal) |r| r.set(spec);
@@ -992,9 +992,21 @@ fn collectUntracked(ctx: *Ctx, options: PushOptions, out: *std.ArrayList([]const
             try walkFiles(ctx, e.path, options.paths, out, 0);
             continue;
         }
-        if (ctx.paths.?.matches(e.path)) try out.append(ctx.arena, try ctx.arena.dupe(u8, e.path));
+        if (try takesUntracked(ctx, e.path)) try out.append(ctx.arena, try ctx.arena.dupe(u8, e.path));
     }
     order.bytes([]const u8, out.items);
+}
+
+/// Whether the pathspec names the untracked file at `path`, and lets a walk
+/// into every directory above it that holds nothing tracked.
+fn takesUntracked(ctx: *Ctx, path: []const u8) Error!bool {
+    const paths = ctx.paths.?;
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
+        if (ctx.locked.index.hasDirectory(path[0..slash])) continue;
+        if (!try paths.entersUntracked(ctx.io, path[0 .. slash + 1])) return false;
+    }
+    return paths.matches(ctx.io, path);
 }
 
 fn walkFiles(ctx: *Ctx, dir_path: []const u8, specs: []const []const u8, out: *std.ArrayList([]const u8), depth: u32) Error!void {
@@ -1006,7 +1018,7 @@ fn walkFiles(ctx: *Ctx, dir_path: []const u8, specs: []const []const u8, out: *s
         const path = try ctx.arena.print("{s}/{s}", .{ dir_path, item.name });
         if (item.kind == .directory) {
             try walkFiles(ctx, path, specs, out, depth + 1);
-        } else if (ctx.paths.?.matches(path)) {
+        } else if (try takesUntracked(ctx, path)) {
             try out.append(ctx.arena, path);
         }
     }
@@ -1043,7 +1055,7 @@ fn resetAfterPush(
     } else {
         try resetPaths(ctx, head_map, untracked);
     }
-    if (options.keep_index and !isEmptyTree(ctx.repo.objectFormat(), index_tree)) try restoreIndex(ctx, index_tree);
+    if (options.keep_index and !isEmptyTree(ctx.repo.objectFormat(), index_tree)) try restoreIndex(ctx, index_tree, options);
 }
 
 /// Only the named paths back to `HEAD`, in the index and the working tree,
@@ -1051,8 +1063,8 @@ fn resetAfterPush(
 fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untracked: []const []const u8) Error!void {
     var paths: std.array_hash_map.String(void) = .empty;
     var head_it = head_map.keyIterator();
-    while (head_it.next()) |key| if (ctx.paths.?.matches(key.*)) try paths.put(ctx.arena, key.*, {});
-    for (ctx.locked.index.entries.items) |e| if (ctx.paths.?.matches(e.path)) try paths.put(ctx.arena, try ctx.arena.dupe(u8, e.path), {});
+    while (head_it.next()) |key| if (try ctx.paths.?.matches(ctx.io, key.*)) try paths.put(ctx.arena, key.*, {});
+    for (ctx.locked.index.entries.items) |e| if (try ctx.paths.?.matches(ctx.io, e.path)) try paths.put(ctx.arena, try ctx.arena.dupe(u8, e.path), {});
     for (untracked) |path| try paths.put(ctx.arena, path, {});
     var left_out: three_way.LeftOut = try .read(ctx.gpa, ctx.io, ctx.repo);
     defer left_out.deinit();
@@ -1091,7 +1103,7 @@ fn resetPaths(ctx: *Ctx, head_map: *std.StringHashMapUnmanaged(TreeEntry), untra
 /// What was staged back over `HEAD`, in the index and the working tree, as
 /// `--keep-index` leaves it: git's `checkout --no-overlay` of the index's
 /// tree, which brings a path it changes into a sparse working tree.
-fn restoreIndex(ctx: *Ctx, index_tree: Oid) Error!void {
+fn restoreIndex(ctx: *Ctx, index_tree: Oid, options: PushOptions) Error!void {
     const io = ctx.io;
     const db = ctx.repo.objectDatabase();
     const index = &ctx.locked.index;
@@ -1102,10 +1114,14 @@ fn restoreIndex(ctx: *Ctx, index_tree: Oid) Error!void {
     var checkout_options = ctx.checkoutOptions();
     checkout_options.rules.attrs = &attrs;
 
+    // git checks these out in a command of its own, by the attributes as the
+    // files just put back have them.
+    var paths = try ctx.repo.parsePathspec(ctx.arena, io, options.paths, .{ .index = index });
+    defer paths.deinit();
     var keep: std.array_hash_map.String(void) = .empty;
     var it = index_map.keyIterator();
-    while (it.next()) |key| if (ctx.paths.?.matches(key.*)) try keep.put(ctx.arena, key.*, {});
-    for (index.entries.items) |e| if (ctx.paths.?.matches(e.path)) try keep.put(ctx.arena, try ctx.arena.dupe(u8, e.path), {});
+    while (it.next()) |key| if (try paths.matches(ctx.io, key.*)) try keep.put(ctx.arena, key.*, {});
+    for (index.entries.items) |e| if (try paths.matches(ctx.io, e.path)) try keep.put(ctx.arena, try ctx.arena.dupe(u8, e.path), {});
     var writes: std.ArrayList(worktree.PathWrite) = .empty;
     for (keep.keys()) |path| {
         const want = mapSide(&index_map, path);

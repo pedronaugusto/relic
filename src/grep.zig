@@ -86,7 +86,7 @@ pub const Error = error{
     NotATree,
     /// The tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
-} || pathspec_mod.Error || index_mod.ReadError || repo_mod.Error || attributes.Error || Io.Writer.Error ||
+} || pathspec_mod.Error || pathspec_mod.MatchError || index_mod.ReadError || repo_mod.Error || attributes.Error || Io.Writer.Error ||
     odb_mod.Error || object.TreeParseError || textconv_mod.Error || driver_mod.Error || submodule_mod.Error ||
     sparse_checkout.UnmarkPresentError;
 
@@ -1028,8 +1028,8 @@ const Collector = struct {
 
     /// Whether the pathspecs reach the submodule an index has at `full`,
     /// or into it: git's `submodule_path_match`.
-    fn reaches(c: *const Collector, full: []const u8) bool {
-        return c.spec.matches(full) or c.spec.couldMatchUnder(full);
+    fn reaches(c: *const Collector, full: []const u8) Error!bool {
+        return try c.spec.matches(c.io, full) or c.spec.couldMatchUnder(full);
     }
 
     fn index(c: *const Collector, at: At, cached: bool) Error!void {
@@ -1051,12 +1051,12 @@ const Collector = struct {
                 }
                 continue;
             }
-            if ((e.mode == .file or e.mode == .exec) and c.spec.matches(full)) {
+            if ((e.mode == .file or e.mode == .exec) and try c.spec.matches(c.io, full)) {
                 const path = try c.a.dupe(u8, e.path);
                 if (cached or e.assume_valid) {
                     if (e.stage == 0 and !e.intent_to_add) try c.items.append(c.a, .{ .name = full, .path = path, .source = .{ .blob = e.oid }, .owner = at.owner });
                 } else try c.items.append(c.a, .{ .name = full, .path = path, .source = .file, .owner = at.owner });
-            } else if (c.recurse and e.mode == .gitlink and c.reaches(full)) {
+            } else if (c.recurse and e.mode == .gitlink and try c.reaches(full)) {
                 if (modules == null) modules = try submodule_mod.loadGitmodules(c.gpa, c.io, c.repo(at), &idx);
                 try c.submodule(at, &modules.?, .{ .path = e.path, .full = full }, .{ .cached = cached });
             }
@@ -1079,7 +1079,7 @@ const Collector = struct {
             const path = if (t.base.len == 0) try c.a.dupe(u8, entry.name) else try c.a.print("{s}/{s}", .{ t.base, entry.name });
             const full = try std.mem.concat(c.a, u8, &.{ at.prefix, path });
             switch (entry.mode) {
-                .file, .exec => if (c.spec.matches(full)) {
+                .file, .exec => if (try c.spec.matches(c.io, full)) {
                     const name = try std.mem.concat(c.a, u8, &.{ t.name_prefix, full });
                     try c.items.append(c.a, .{ .name = name, .path = path, .source = .{ .blob = entry.oid }, .owner = at.owner });
                 },
@@ -1092,7 +1092,7 @@ const Collector = struct {
                 },
                 // git's `tree_entry_interesting` takes a gitlink only where
                 // a pathspec matches it, not one that names a path in it.
-                .gitlink => if (c.recurse and c.spec.matchesEntry(full, true)) {
+                .gitlink => if (c.recurse and try c.spec.matchesEntry(c.io, full, true)) {
                     var modules = try submodule_mod.gitmodulesOfTree(c.gpa, c.io, r, t.root);
                     defer modules.deinit();
                     try c.submodule(at, &modules, .{ .path = path, .full = full }, .{ .commit = entry.oid, .name_prefix = t.name_prefix });
@@ -1112,7 +1112,7 @@ const Collector = struct {
         if (at.depth >= submodule_mod.max_depth) return error.NestingTooDeep;
         const r = c.repo(at);
         const module = modules.byPath(link.path) orelse return;
-        if (!try submodule_mod.isActive(c.a, r, module.name, link.path)) return;
+        if (!try submodule_mod.isActive(c.a, c.io, r, module.name, link.path)) return;
         // The list closes what it holds: its room is there before the
         // repository is open.
         const sub = try c.a.create(Repository);
@@ -1381,7 +1381,7 @@ pub fn grep(gpa: Allocator, io: Io, w: *Io.Writer, repo: *Repository, options: O
     defer searcher.deinit();
     const fmt = formatOf(options, options.line_number orelse (try config.getBool("grep.linenumber", false)), column);
 
-    var spec = try pathspec_mod.parse(gpa, options.pathspecs);
+    var spec = try repo.parsePathspec(gpa, io, options.pathspecs, if (options.source == .tree) .history else .working_tree);
     defer spec.deinit();
     var items: std.ArrayList(Item) = .empty;
     var repos: Repos = .{};

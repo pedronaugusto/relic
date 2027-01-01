@@ -911,7 +911,7 @@ fn parseLine(a: Allocator, raw: []const u8, macro_ok: bool) Allocator.Error!?Lin
         if (!macro_ok) return null;
         const rest = std.mem.trimStart(u8, name[macro_prefix.len..], blank);
         name = rest[0 .. std.mem.findAny(u8, rest, blank) orelse rest.len];
-        if (!attrNameValid(name)) return null;
+        if (!nameValid(name)) return null;
     }
     states = std.mem.trimStart(u8, states, blank);
     const assignments = (try parseAssignments(a, states)) orelse return null;
@@ -953,7 +953,7 @@ fn parseAssignments(a: Allocator, text: []const u8) Allocator.Error!?[]Assignmen
         const len = equals orelse ep;
         const negated = word[0] == '-' or word[0] == '!';
         const attr_name = if (negated) word[1..len] else word[0..len];
-        if (!attrNameValid(attr_name) or std.mem.startsWith(u8, attr_name, "builtin_")) return null;
+        if (!nameValid(attr_name) or std.mem.startsWith(u8, attr_name, "builtin_")) return null;
         try out.append(a, if (word[0] == '-')
             .{ .name = attr_name, .state = .unset }
         else if (word[0] == '!')
@@ -969,7 +969,7 @@ fn parseAssignments(a: Allocator, text: []const u8) Allocator.Error!?[]Assignmen
 
 /// git's `attr_name_valid`: letters, digits, `-`, `.` and `_`, not empty
 /// and not beginning with `-`.
-fn attrNameValid(name: []const u8) bool {
+pub fn nameValid(name: []const u8) bool {
     if (name.len == 0 or name[0] == '-') return false;
     for (name) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.' and c != '_') return false;

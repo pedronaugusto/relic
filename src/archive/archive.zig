@@ -839,7 +839,7 @@ const Walk = struct {
             defer _ = wk.entry.reset(.{ .retain_with_limit = entry_kept });
             const a = wk.entry.allocator();
             const path = try std.mem.concat(a, u8, &.{ base, entry.name });
-            if (!wk.spec.matches(path)) continue;
+            if (!try wk.spec.matches(wk.io, path)) continue;
             // the directories above go out before the entry's own
             // attributes are asked, as git's queue writes them
             try wk.writeQueued();
@@ -926,6 +926,29 @@ fn formatSubst(wk: *Walk, commit: Oid, src: []const u8) Error![]const u8 {
     return out.items;
 }
 
+/// The attributes the archive's own pathspecs ask for: of the tree archived,
+/// as git has it in an index by then (`GIT_ATTR_INDEX`). A mode is the one
+/// the tree records, and a directory there has none.
+const TreeAttributes = struct {
+    attrs: *const attributes.Attrs,
+    files: *const std.StringHashMapUnmanaged(worktree.TreeEntry),
+    /// What one answer takes.
+    scratch: std.heap.ArenaAllocator,
+
+    fn reader(t: *TreeAttributes) pathspec_mod.Reader {
+        return .{ .context = t, .vtable = &.{ .holds = holds } };
+    }
+
+    fn holds(context: *anyopaque, _: Io, path: []const u8, wants: []const pathspec_mod.Want) pathspec_mod.MatchError!bool {
+        const t: *TreeAttributes = @ptrCast(@alignCast(context)); // only `reader` installs `holds`, over a TreeAttributes
+        _ = t.scratch.reset(.retain_capacity);
+        const a = t.scratch.allocator();
+        const applied = try t.attrs.lookup(a, path, .file);
+        const mode = if (t.files.get(path)) |entry| try a.print("{o:0>6}", .{entry.mode.raw()}) else null;
+        return pathspec_mod.Want.allHold(wants, applied, mode);
+    }
+};
+
 fn anyMatch(a: Allocator, io: Io, db: *odb_mod.Odb, tree_oid: Oid, base: []const u8, spec: *const pathspec_mod.Pathspec, depth: u32, max_depth: u32) Error!bool {
     if (depth > max_depth) return error.TreeTooDeep;
     const found = try db.read(io, tree_oid);
@@ -935,9 +958,9 @@ fn anyMatch(a: Allocator, io: Io, db: *odb_mod.Odb, tree_oid: Oid, base: []const
     while (try it.next()) |entry| {
         const path = try std.mem.concat(a, u8, &.{ base, entry.name });
         if (entry.mode == .tree) {
-            if (spec.matchesDir(path)) return true;
+            if (try spec.how(io, path, .{ .directory = true }) != .none) return true;
             if (spec.couldMatchUnder(path) and try anyMatch(a, io, db, entry.oid, try std.mem.concat(a, u8, &.{ path, "/" }), spec, depth + 1, max_depth)) return true;
-        } else if (spec.matches(path)) return true;
+        } else if (try spec.matches(io, path)) return true;
     }
     return false;
 }
@@ -989,6 +1012,15 @@ fn peel(gpa: Allocator, io: Io, db: *odb_mod.Odb, treeish: Oid, now: i64) Error!
     return error.NotATree;
 }
 
+/// The pathspecs, an `attr:` item answered by `of_tree`, or where the
+/// working tree's attributes are asked for by those, as no index is read.
+fn parsePaths(gpa: Allocator, io: Io, repo: *Repository, specs: []const []const u8, of_tree: ?*TreeAttributes) Error!pathspec_mod.Pathspec {
+    const tree = of_tree orelse return repo.parsePathspec(gpa, io, specs, .history);
+    var parsed = try pathspec_mod.parse(gpa, specs);
+    if (parsed.asksAttributes()) parsed.reader = tree.reader();
+    return parsed;
+}
+
 /// `git archive <tree-ish> [<path>...]`: write the archive to `w`.
 pub const Inputs = struct { repo: *Repository, treeish: Oid };
 
@@ -1006,16 +1038,6 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
     const tree = peeled.tree;
     const time = if (options.mtime) |m| date.seconds(m) else peeled.time;
 
-    // each pathspec must name something, as git checks
-    for (options.pathspecs) |p| {
-        if (p.len == 0) continue;
-        var one = try pathspec_mod.parse(gpa, &.{p});
-        defer one.deinit();
-        if (!try anyMatch(a, io, db, tree, "", &one, 0, db.maxTreeDepth())) return error.PathspecNoMatch;
-    }
-    var spec = try pathspec_mod.parse(gpa, options.pathspecs);
-    defer spec.deinit();
-
     // the attributes: the tree's own files, or the working tree's
     // git reads the archived tree's in its index direction, where
     // `attr.tree` has no say, and the working tree's as a checkin does.
@@ -1029,10 +1051,24 @@ pub fn archive(gpa: Allocator, io: Io, w: *Io.Writer, inputs: Inputs, options: O
     defer if (worktree_attrs) |*own| own.deinit();
     const attrs = if (worktree_attrs) |*own| own else &state.attributes;
     defer attrs.leave();
+    var of_tree: ?TreeAttributes = null;
+    defer if (of_tree) |*t| t.scratch.deinit();
     if (!options.worktree_attributes) {
-        const flat = try worktree.flatten(a, io, db, tree);
-        try worktree.addTreeAttributes(a, io, db, attrs, &flat);
+        const flat = try a.create(std.StringHashMapUnmanaged(worktree.TreeEntry));
+        flat.* = try worktree.flatten(a, io, db, tree);
+        try worktree.addTreeAttributes(a, io, db, attrs, flat);
+        of_tree = .{ .attrs = attrs, .files = flat, .scratch = .init(gpa) };
     }
+
+    // each pathspec must name something, as git checks
+    for (options.pathspecs) |p| {
+        if (p.len == 0) continue;
+        var one = try parsePaths(gpa, io, repo, &.{p}, if (of_tree) |*t| t else null);
+        defer one.deinit();
+        if (!try anyMatch(a, io, db, tree, "", &one, 0, db.maxTreeDepth())) return error.PathspecNoMatch;
+    }
+    var spec = try parsePaths(gpa, io, repo, options.pathspecs, if (of_tree) |*t| t else null);
+    defer spec.deinit();
     const rules = state.rules();
     var conv: convert.Session = .open(gpa, io, .{
         .wt = .of(repo.topDirectory()),

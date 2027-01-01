@@ -3519,7 +3519,7 @@ test "pathspecs choose the files git ls-files lists" {
         defer ours.deinit(gpa);
         var sorted = files;
         order.bytes([]const u8, &sorted);
-        for (sorted) |path| if (p.matches(path)) try ours.print(gpa, "{s}\n", .{path});
+        for (sorted) |path| if (try p.matches(io, path)) try ours.print(gpa, "{s}\n", .{path});
         std.testing.expectEqualStrings(said, ours.items) catch |err| {
             std.debug.print("pathspec {s}\n", .{spec});
             return err;

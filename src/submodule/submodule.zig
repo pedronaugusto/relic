@@ -434,7 +434,7 @@ fn configString(arena: Allocator, config: *const config_mod.Config, key: []const
 /// Whether git counts the submodule as active: `submodule.<name>.active`
 /// when it is set, else whether `submodule.active`'s pathspecs match its
 /// path when those are set, else whether `submodule.<name>.url` is.
-pub fn isActive(arena: Allocator, repo: *Repository, name: []const u8, path: []const u8) Self.Error!bool {
+pub fn isActive(arena: Allocator, io: Io, repo: *Repository, name: []const u8, path: []const u8) Self.Error!bool {
     const active_key = try configKey(arena, name, "active");
     if (repo.configuration().find(active_key) != null) return repo.configuration().getBool(active_key, false);
     const specs = try repo.configuration().all("submodule.active");
@@ -442,9 +442,9 @@ pub fn isActive(arena: Allocator, repo: *Repository, name: []const u8, path: []c
     if (specs.len > 0) {
         // git reads `submodule.active` as pathspecs: a path, a directory above it or a glob,
         // with `:(exclude)`, `:!` and `:^` taking matches away.
-        var parsed = try pathspec_mod.parse(arena, specs);
+        var parsed = try repo.parsePathspec(arena, io, specs, .working_tree);
         defer parsed.deinit();
-        return parsed.matches(path);
+        return parsed.matches(io, path);
     }
     return repo.configuration().get(try configKey(arena, name, "url")) != null;
 }
@@ -785,7 +785,7 @@ fn statusInto(
             try out.append(arena, .{ .state = .conflict, .oid = .zero(repo.objectFormat()), .path = display, .name = name, .depth = depth });
             continue;
         };
-        var found: ?gitlink.GitDir = if (try isActive(arena, repo, module.name, entry.path))
+        var found: ?gitlink.GitDir = if (try isActive(arena, io, repo, module.name, entry.path))
             try gitlink.open(gpa, io, wt, entry.path)
         else
             null;
@@ -1097,11 +1097,11 @@ pub fn init(gpa: Allocator, io: Io, repo: *Repository, options: InitOptions) Sel
     for (listing.entries) |entry| {
         if (only_active) {
             const m = entry.module orelse continue;
-            if (!try isActive(arena, repo, m.name, entry.path)) continue;
+            if (!try isActive(arena, io, repo, m.name, entry.path)) continue;
         }
         const module = entry.module orelse return refuse(options.refusal, entry.path, "", error.NoSubmoduleMapping);
 
-        if (!try isActive(arena, repo, module.name, entry.path)) {
+        if (!try isActive(arena, io, repo, module.name, entry.path)) {
             try edits.set(try configKey(arena, module.name, "active"), "true");
             outcome.activated += 1;
         }
@@ -1203,7 +1203,7 @@ fn syncOne(
 ) Error!void {
     const module = syncing.module;
     const display = syncing.display;
-    if (!try isActive(arena, repo, module.name, syncing.path)) return;
+    if (!try isActive(arena, io, repo, module.name, syncing.path)) return;
     try validatePath(io, wt, syncing.path, display, options.refusal, repo.settings().protect);
 
     var for_super: []const u8 = "";
@@ -1878,7 +1878,7 @@ fn connectAt(gpa: Allocator, io: Io, repo: *Repository, wt: Io.Dir, path: []cons
         if (entry.mode != .gitlink) continue;
         if (i > 0 and std.mem.eql(u8, index.items()[i - 1].path, entry.path)) continue;
         const module = modules.byPath(entry.path) orelse continue;
-        if (!try isActive(arena, &sub, module.name, entry.path)) continue;
+        if (!try isActive(arena, io, &sub, module.name, entry.path)) continue;
         const nested = try (try moduleDir(arena, io, &sub, module.name, entry.path, null)).absolute(arena, io);
         try connectAt(gpa, io, &sub, sub_wt, entry.path, nested, depth + 1);
     }
@@ -2305,7 +2305,7 @@ fn updateIn(
         else
             module.update;
         const skip_none = if (options.strategy) |s| s == .none else (configured != null and configured.? == .none);
-        if (skip_none or !try isActive(arena, repo, module.name, entry.path)) {
+        if (skip_none or !try isActive(arena, io, repo, module.name, entry.path)) {
             outcome.skipped += 1;
             continue;
         }
@@ -3275,7 +3275,7 @@ pub const Mover = struct {
         var modules = try loadGitmodules(m.gpa, io, repo, m.index);
         defer modules.deinit();
         const module = modules.byPath(request.path) orelse return;
-        if (!try isActive(arena, repo, module.name, request.path)) return;
+        if (!try isActive(arena, io, repo, module.name, request.path)) return;
         try validatePath(io, wt, request.path, display, m.options.refusal, repo.settings().protect);
         if (request.from != .none and !try gitlink.isRepository(m.gpa, io, wt, request.path)) return;
         const where = try moduleDir(arena, io, repo, module.name, display, m.options.refusal);
@@ -3653,7 +3653,7 @@ fn submodulesOfTree(
         switch (entry.mode) {
             .gitlink => {
                 const module = modules.byPath(path) orelse continue;
-                if (!try isActive(arena, repo, module.name, path)) continue;
+                if (!try isActive(arena, io, repo, module.name, path)) continue;
                 const name = try arena.dupe(u8, module.name);
                 try out.append(arena, .{ .path = path, .name = name, .oid = entry.oid, .repo = null });
                 out.items[out.items.len - 1].repo = try openRepository(repo.allocator(), io, repo, .{ .path = path, .name = name }, open);

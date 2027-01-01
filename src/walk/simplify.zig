@@ -17,7 +17,7 @@ const pathspec = @import("../patterns.zig").pathspec;
 
 const Oid = hash.Oid;
 
-pub const Error = odb_mod.Error || object.TreeParseError || Allocator.Error || error{
+pub const Error = odb_mod.Error || object.TreeParseError || pathspec.MatchError || Allocator.Error || error{
     /// A tree nests deeper than `core.maxTreeDepth`.
     TreeTooDeep,
 };
@@ -100,7 +100,7 @@ fn sameUnder(
                         try prefix.append(gpa, '/');
                         if (!try sameUnder(gpa, io, db, entry.oid, other.oid, within, prefix, depth + 1)) return false;
                     }
-                } else if (paths.matchesEntry(path, entry.mode == .gitlink) or paths.matchesEntry(path, other.mode == .gitlink)) return false;
+                } else if (try paths.matchesEntry(io, path, entry.mode == .gitlink) or try paths.matchesEntry(io, path, other.mode == .gitlink)) return false;
             }
             a_next = try ai.next();
             b_next = try bi.next();
@@ -114,7 +114,7 @@ fn sameUnder(
                 const only_b: ?Oid = if (which == .gt) entry.oid else null;
                 if (!try sameUnder(gpa, io, db, only_a, only_b, within, prefix, depth + 1)) return false;
             }
-        } else if (paths.matchesEntry(path, entry.mode == .gitlink)) return false;
+        } else if (try paths.matchesEntry(io, path, entry.mode == .gitlink)) return false;
         if (which == .lt) a_next = try ai.next() else b_next = try bi.next();
     }
     return true;
