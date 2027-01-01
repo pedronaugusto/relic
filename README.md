@@ -1039,7 +1039,7 @@ running it, and CI does that for `x86_64-linux-gnu`, `aarch64-linux-gnu`,
 ## Built with
 
 Three modules, `relic`, `relic_lfs` and `relic_net`, over one core, with [conduit](https://github.com/pedronaugusto/conduit) for
-running programs, [reactor](https://github.com/pedronaugusto/reactor) for Unix sockets, [sweep](https://github.com/pedronaugusto/sweep) for git's globs,
+running programs, [reactor](https://github.com/pedronaugusto/reactor) for Unix sockets and for syncs that hold up no other task, [sweep](https://github.com/pedronaugusto/sweep) for git's globs,
 [parallax](https://github.com/pedronaugusto/parallax) for line diffs and merges,
 [warp](https://github.com/pedronaugusto/warp) for checksums and DEFLATE,
 [hold](https://github.com/pedronaugusto/hold) for tar archives,

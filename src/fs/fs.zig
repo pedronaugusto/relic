@@ -40,6 +40,7 @@ const conduit = @import("conduit");
 pub const Durability = enum { none, durable };
 const airlock = @import("airlock");
 const aegis = @import("aegis");
+const reactor = @import("reactor");
 const order = @import("../text.zig").order;
 
 /// A directory handle with its one owner, which closes it once: what an
@@ -57,8 +58,13 @@ pub const OwnedServer = aegis.own.Server;
 /// A requested durability level was refused by the filesystem.
 pub const SyncError = airlock.DirSyncError || airlock.SyncPathError || error{LevelUnavailable};
 
+/// Where airlock makes each raw sync: on a reactor runtime's `sync` lane for a
+/// task of one, which a flush of the disk would otherwise keep from its other
+/// tasks, and on the calling thread anywhere else. It holds no state.
+var sync_lane = reactor.syncLaneFor(airlock.Blocking);
+
 fn syncFileLevel(io: Io, file: Io.File, level: airlock.Level) SyncError!void {
-    const reached = try airlock.syncFile(io, file, .{ .level = level });
+    const reached = try airlock.syncFile(io, file, .{ .level = level, .blocking = &sync_lane });
     if (!reached.atLeast(level)) return error.LevelUnavailable;
 }
 
@@ -103,7 +109,7 @@ pub fn syncAll(gpa: Allocator, io: Io, files: []const Named, directories: []cons
     // A slot for each file and each directory: every add has its room.
     for (files) |file| batch.addPath(file.dir.get(), file.sub_path);
     for (directories) |directory| batch.addDirPath(directory.dir.get(), directory.sub_path);
-    _ = try batch.commitOrRefuse(io, .{ .level = .data });
+    _ = try batch.commitOrRefuse(io, .{ .level = .data, .blocking = &sync_lane });
 }
 
 /// How hard one file is pushed towards the disk. airlock does the syncing
@@ -804,7 +810,7 @@ pub fn permissionsFor(executable: bool) Io.File.Permissions {
 /// A handle that cannot be synced, Linux's `O_PATH` one, is reopened by
 /// airlock.
 pub fn syncDir(io: Io, dir: Io.Dir) SyncError!void {
-    const reached = try airlock.syncDir(io, dir, .{ .level = .data });
+    const reached = try airlock.syncDir(io, dir, .{ .level = .data, .blocking = &sync_lane });
     if (!reached.atLeast(.data)) return error.LevelUnavailable;
 }
 
@@ -2739,6 +2745,46 @@ test "files and directories are made durable together, and a missing one is the 
     try syncAll(std.testing.allocator, io, &.{}, &.{});
     try expect.equal(@as(u32, 0), h.syncs());
     try expect.failure(error.FileNotFound, syncAll(std.testing.allocator, io, &.{.{ .dir = .of(tmp.dir), .sub_path = "missing" }}, &.{}));
+}
+
+/// One of relic's ways to make a file or a directory durable.
+const LaneCase = enum {
+    file,
+    directory,
+    together,
+
+    fn sync(case: LaneCase, io: Io, dir: Io.Dir, file: Io.File) !void {
+        switch (case) {
+            .file => try syncFile(io, file, .{}),
+            .directory => try syncDir(io, dir),
+            .together => try syncAll(std.testing.allocator, io, &.{.{ .dir = .of(dir), .sub_path = "file" }}, &.{.{ .dir = .of(dir), .sub_path = "." }}),
+        }
+    }
+};
+
+test "a task of reactor's runtime makes each sync on the runtime's sync lane" {
+    const gpa = std.testing.allocator;
+    for (std.enums.values(LaneCase)) |case| {
+        const runtime = try gpa.create(reactor.Runtime);
+        defer gpa.destroy(runtime);
+        runtime.init(gpa, .{ .workers = 1, .max_tasks = 64, .stack_size = .fromRaw(1 << 20), .report_after = null }) catch |err| switch (err) {
+            error.BackendUnavailable => return error.SkipZigTest,
+            else => |e| return e,
+        };
+        defer runtime.deinit();
+        const io = runtime.io();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file = try tmp.dir.createFile(io, "file", .{});
+        defer file.close(io);
+        try file.writePositionalAll(io, "contents", 0);
+        // The lane makes its threads for the first call it is given.
+        const lane = @backingInt(reactor.Runtime.Lane.sync);
+        try expect.equal(@as(u32, 0), runtime.stats().lanes[lane].threads);
+        var task = try io.concurrent(LaneCase.sync, .{ case, io, tmp.dir, file });
+        try task.await(io);
+        try std.testing.expect(runtime.stats().lanes[lane].threads > 0);
+    }
 }
 
 test "a read-only file is replaced and removed, as a lockable one nobody holds must be" {

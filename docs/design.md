@@ -77,7 +77,9 @@ may have left either unsynced; a written pack, or one received that is there
 already, flushes its directory); or the bytes
 durable before the name appears, as git's `core.fsync` makes them, with the
 directory too when a lock is asked to. A filesystem that cannot keep the level is a
-named error, never a weaker promise. `Odb.makeDurable` and a durable checkout sync
+named error, never a weaker promise. Each raw sync is made through reactor's
+`syncLaneFor`: on the runtime's `sync` lane for a task of a `reactor.Runtime`,
+on the calling thread anywhere else. `Odb.makeDurable` and a durable checkout sync
 the files they cover and the directories that received them as one airlock batch,
 one flush of each volume. Object publication is ordered before refs, and a
 file's bytes before its name. Tests inject faults through airlock's seam, which
