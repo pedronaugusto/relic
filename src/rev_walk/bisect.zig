@@ -1596,7 +1596,9 @@ const Twin = struct {
         var cap = try t.git.capture(io, argv.items);
         defer gpa.free(cap.stderr);
         errdefer gpa.free(cap.stdout);
-        try cap.expectEnd(&.{0});
+        // Where only skipped commits are left git ends in 2.
+        const only_skipped = std.mem.find(u8, cap.stdout, "There are only 'skip'ped commits left to test.\n") != null;
+        try cap.expectEnd(if (only_skipped) &.{2} else &.{0});
         // The `git show` after a first bad commit's line is left out, and
         // what `bisect run` prints after it kept.
         if (std.mem.find(u8, cap.stdout, " commit\ncommit ")) |at| {

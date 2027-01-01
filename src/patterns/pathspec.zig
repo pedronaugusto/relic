@@ -55,7 +55,9 @@ pub const MatchError = error{
     /// `parse` and not with `Repository.parsePathspec`.
     PathspecWithoutAttributes,
     /// `attr:builtin_objectmode` was asked of a file the working tree does
-    /// not have: git's "unable to stat".
+    /// not have: git's "unable to stat". Only a path the item's pattern
+    /// names is asked, where git may ask first and then fail on a missing
+    /// file the pattern does not name.
     PathspecFileMissing,
 } || attributes.Error || fs.StatError;
 
@@ -439,6 +441,7 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
         var literal = false;
         var top = false;
         var wants: ?[]const Want = null;
+        var bare_attr = false;
         if (spec.len == 0) return error.EmptyPathspec;
         var rest = spec;
         if (rest.len > 0 and rest[0] == ':') {
@@ -459,6 +462,10 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
                         glob = true;
                     } else if (std.mem.eql(u8, w, "literal")) {
                         literal = true;
+                    } else if (std.mem.eql(u8, w, "attr")) {
+                        // A word of git's own table, which asks for nothing
+                        // and is not counted with an `attr:`.
+                        bare_attr = true;
                     } else if (std.mem.startsWith(u8, w, "attr:")) {
                         if (wants != null) return error.InvalidPathspecAttribute;
                         wants = try parseWants(a, w["attr:".len..]);
@@ -505,7 +512,7 @@ pub fn parse(gpa: Allocator, specs: []const []const u8) Self.Error!Pathspec {
             try .compile(a, match[nowildcard_len..], .{ .pathname = glob, .case_fold = icase })
         else
             null;
-        try items.append(a, .{ .given = try a.dupe(u8, spec), .match = match, .nowildcard_len = nowildcard_len, .exclude = exclude, .icase = icase, .glob = glob, .literal = literal, .top = top, .onestar = onestar, .matcher = matcher, .wants = wants });
+        try items.append(a, .{ .given = try a.dupe(u8, spec), .match = match, .nowildcard_len = nowildcard_len, .exclude = exclude, .icase = icase, .glob = glob, .literal = literal, .top = top, .onestar = onestar, .matcher = matcher, .wants = wants orelse if (bare_attr) &.{} else null });
     }
     // only exclusions: everything else is named, as git adds `:/`
     if (all_exclude) try items.append(a, .{ .given = "", .match = "", .nowildcard_len = 0, .exclude = false, .icase = false, .glob = false, .literal = false, .top = false, .onestar = false, .matcher = null, .wants = null });

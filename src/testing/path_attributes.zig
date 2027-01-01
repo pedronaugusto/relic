@@ -64,7 +64,8 @@ const spellings = [_][]const u8{
     ":(attr:bar=)",                      ":(attr:bar= )",                     ":(attr:baz)",                 ":(attr:-baz)",
     ":(attr:!baz foo)",                  ":(attr:foo  bar=x)",                ":(attr: foo -baz )",          ":(attr:bar=y-1)",
     ":(attr:bar=y\\-1)",                 ":(attr:bar=a\\,b)",                 ":(attr: )",                   ":(attr: )low",
-    ":(attr)low",                        ":(attr:nowhere)",                   ":(attr:!nowhere)a.c",
+    ":(attr)low",                        ":(attr,attr:foo)low",               ":(attr:foo,attr)low",         ":(exclude,attr)low",
+    ":(attr,attr)",                      ":(attr:nowhere)",                   ":(attr:!nowhere)a.c",
     // With a pattern, and with the other words.
             ":(attr:foo)low",
     ":(attr:foo)low/",                   ":(attr:foo)*.h",                    ":(attr:foo,icase)LOW",        ":(icase,attr:foo)*.H",
@@ -155,6 +156,15 @@ test "the mode an attr: item asks for is the working tree's: a file's, a program
     var parsed = try repo.parsePathspec(gpa, io, &.{":(attr:builtin_objectmode=100644)"}, .{ .index = &index });
     defer parsed.deinit();
     try expect.failure(error.PathspecFileMissing, parsed.matches(io, "file"));
+    // It dies for a file the pattern does not name too, which is not asked
+    // here.
+    var died_of_another = try git.capture(io, &.{ "ls-files", "--", ":(attr:builtin_objectmode=100755)program" });
+    defer died_of_another.deinit(gpa);
+    try died_of_another.expectEnd(&.{128});
+    var program = try repo.parsePathspec(gpa, io, &.{":(attr:builtin_objectmode=100755)program"}, .{ .index = &index });
+    defer program.deinit();
+    try testing.expect(!try program.matches(io, "file"));
+    try testing.expect(try program.matches(io, "program"));
 }
 
 const asked = [_][]const []const u8{
@@ -165,8 +175,19 @@ const asked = [_][]const []const u8{
     &.{":(exclude,attr:foo)"},
     &.{ "low", ":(exclude,attr:foo)low" },
     &.{ ":(attr:bar=x)", "b.txt" },
-    &.{":(attr:builtin_objectmode=100644)a.c"},
+    &.{mode_of_one},
 };
+
+/// `a.c` has the mode it asks for, so it names what `a.c` names.
+const mode_of_one = ":(attr:builtin_objectmode=100644)a.c";
+
+/// What git is asked where relic is asked `specs`. With a file gone from the
+/// working tree git dies of `mode_of_one`, for it asks the mode of the files
+/// the pattern does not name as well; relic answers, and as git answers for
+/// `a.c`.
+fn askedOfGit(specs: []const []const u8, files: Files) []const []const u8 {
+    return if (files == .gone and std.mem.eql(u8, specs[0], mode_of_one)) &.{"a.c"} else specs;
+}
 
 /// The commands that read and change nothing.
 const Reading = enum {
@@ -258,7 +279,7 @@ test "grep, diff, log and archive take by an attr: pathspec what git's take" {
             var arena_state: std.heap.ArenaAllocator = .init(gpa);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            var told = try git.capture(io, try std.mem.concat(arena, []const u8, &.{ command.typed(), specs }));
+            var told = try git.capture(io, try std.mem.concat(arena, []const u8, &.{ command.typed(), askedOfGit(specs, files) }));
             defer told.deinit(gpa);
             // 1 is a grep that found nothing, 128 an archive of nothing.
             try told.expectEnd(&.{ 0, 1, 128 });
@@ -352,7 +373,7 @@ test "add, clean, rm and stash take by an attr: pathspec what git's take" {
             for ([_][]const u8{ "loose.c", "loose.txt", "low/new.c", "low/new.h", "new/u.c", "new/u.h", "new/u.txt", "kept/u.c", "kept/u.txt", "a.log", "built/u.c" }) |path| try git.writeFile(io, path, "new\n");
             try arrange(io, git, files);
         }
-        var told = try theirs.capture(io, try std.mem.concat(arena, []const u8, &.{ command.typed(), specs }));
+        var told = try theirs.capture(io, try std.mem.concat(arena, []const u8, &.{ command.typed(), askedOfGit(specs, files) }));
         defer told.deinit(gpa);
         const answered = command.run(io, &ours, specs);
         if ((told.code != 0) != std.meta.isError(answered)) {

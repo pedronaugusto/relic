@@ -311,7 +311,7 @@ const Tar = struct {
     }
 
     fn bounded(buffer: []u8, comptime format: []const u8, oid_hex: []const u8) []const u8 {
-        return std.fmt.bufPrint(buffer, format, .{oid_hex}) catch aegis.assert.never("the buffer holds the longest object name");
+        return std.mem.print(buffer, format, .{oid_hex}) catch aegis.assert.never("the buffer holds the longest object name");
     }
 
     fn begun(err: hold.tar.Writer.BeginError) Error {

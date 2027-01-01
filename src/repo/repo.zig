@@ -2428,7 +2428,7 @@ pub const Repository = struct {
             };
         };
         parsed.reader = try path_attributes.PathAttributes.reader(gpa, .{
-            .wt = repo.workDirectory(),
+            .wt = if (repo.workDirectory()) |dir| .of(dir) else null,
             .db = repo.objectDatabase(),
             .attrs = attrs,
             .behind = behind,

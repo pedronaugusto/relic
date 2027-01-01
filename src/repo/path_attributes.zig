@@ -67,7 +67,7 @@ pub const PathAttributes = struct {
     /// What `reader` reads through.
     pub const Source = struct {
         /// The working tree, `null` in a bare repository.
-        wt: ?Io.Dir,
+        wt: ?aegis.own.Unowned(Io.Dir),
         db: *Odb,
         /// The attributes above the working tree's own, and `behind`: the
         /// reader's from here on, or given back where it is not made.
@@ -85,7 +85,7 @@ pub const PathAttributes = struct {
         const own = try gpa.create(PathAttributes);
         own.* = .{
             .gpa = gpa,
-            .wt = if (given.wt) |dir| .of(dir) else null,
+            .wt = given.wt,
             .db = given.db,
             .behind = given.behind,
             .shared = .init(.{ .attrs = given.attrs, .scratch = .init(gpa) }),

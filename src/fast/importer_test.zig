@@ -48,9 +48,6 @@ const Pair = struct {
         defer argv.deinit(gpa);
         try argv.appendSlice(gpa, &.{ "fast-import", "--quiet" });
         try argv.appendSlice(gpa, args);
-        const git_out = try p.theirs.runInput(io, argv.items, stream);
-        defer gpa.free(git_out);
-
         var repo = try Repository.open(gpa, io, p.mine.dir, .{});
         defer repo.deinit(io);
         var printed: Io.Writer.Allocating = .init(gpa);
@@ -67,6 +64,9 @@ const Pair = struct {
             var r = report;
             r.deinit();
         }
+        // git ends in 1 where a ref was not updated, and only there.
+        const git_out = try p.theirs.answer(io, argv.items, stream, if (report.rejected.len == 0) &.{0} else &.{1});
+        defer gpa.free(git_out);
         try std.testing.expectEqualStrings(git_out, printed.written());
 
         const a = try refs(io, &p.theirs);

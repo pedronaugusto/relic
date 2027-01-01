@@ -128,7 +128,9 @@ line-diff parsing use one grammar each.
 
 An `attr:` item of a pathspec is answered by a `Reader` the pathspec carries.
 The pattern is asked first, so attributes are read only for the paths it names,
-and a pathspec without such an item makes no call and takes no lock. Who parses
+and a pathspec without such an item makes no call and takes no lock. For the
+index git asks the attributes first, which shows in one place: `attr:` of a
+file's mode makes git end for any missing file, and here only for a named one. Who parses
 for a command says where its paths come from (`Repository.PathspecUse`), as git
 reads the index's `.gitattributes` behind the working tree's for some commands
 and not for those over commits; an archive answers from the tree it archives.

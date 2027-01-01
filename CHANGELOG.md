@@ -18,7 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `:(attr:…)` in a pathspec, as git reads it: a path is named where its attributes are as asked (`foo`, `-foo`, `!foo`, `foo=value`, several at once), alone or with a pattern and the other magic, and `builtin_objectmode` asks for a file's mode. Every command that takes paths as text has it. For a pathspec parsed by the caller there is `repo.Repository.parsePathspec`, which says with `repo.Repository.PathspecUse` what the paths are of; `repo.pathspec.parse` alone has no attributes to ask.
+- `:(attr:…)` in a pathspec, as git reads it: a path is named where its attributes are as asked (`foo`, `-foo`, `!foo`, `foo=value`, several at once), alone or with a pattern and the other magic, and `builtin_objectmode` asks for a file's mode (of the files the pattern names, and of no other, where git may end for a missing file the pattern does not name). Every command that takes paths as text has it. For a pathspec parsed by the caller there is `repo.Repository.parsePathspec`, which says with `repo.Repository.PathspecUse` what the paths are of; `repo.pathspec.parse` alone has no attributes to ask.
 
 ### Removed
 
