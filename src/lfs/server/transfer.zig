@@ -402,7 +402,7 @@ pub const Session = struct {
             .owner = user.name,
             .locked_at = .{ .unix = s.options.caller.now() },
         };
-        table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
+        table.save(arena, try std.mem.concat(arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
             error.TooManyLocks => return s.status(507, &.{}, &.{"the repository holds no more locks"}),
             else => |e| return e,
         };
@@ -443,7 +443,7 @@ pub const Session = struct {
             if (!force) return s.status(403, &.{}, &.{"the lock is someone else's"});
             if (try s.allowed(.force_unlock) == null) return;
         }
-        table.save(try std.mem.concat(arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
+        table.save(arena, try std.mem.concat(arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
             // One fewer than was read.
             error.TooManyLocks => return error.LfsStoreFailed,
             else => |e| return e,

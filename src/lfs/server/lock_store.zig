@@ -77,10 +77,11 @@ pub const Table = struct {
         TooManyLocks,
     };
 
-    /// Replace the locks with `list`.
-    pub fn save(t: *Table, list: []const locks.Lock) SaveError!void {
-        locks.writeLockList(t.file.writer(), list) catch |err| switch (err) {
+    /// Replace the locks with `list`. What writing it holds is `arena`'s.
+    pub fn save(t: *Table, arena: Allocator, list: []const locks.Lock) SaveError!void {
+        locks.writeLockList(arena, t.file.writer(), list) catch |err| switch (err) {
             error.WriteFailed => return t.file.file_writer.err orelse error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
             error.UnwritableTime => return error.UnwritableTime,
         };
         if (t.file.file_writer.logicalPos() >= max_list) return error.TooManyLocks;

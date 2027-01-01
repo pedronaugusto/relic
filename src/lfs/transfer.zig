@@ -73,6 +73,7 @@ const lfs_settings = @import("settings.zig");
 const object_walk = core.walk.object.walk;
 const progress_mod = core.report.progress;
 const time_text = @import("time_text.zig");
+const go_text = @import("go_text.zig");
 const strand = @import("strand");
 const lfsssh = @import("ssh.zig");
 const custom = @import("custom.zig");
@@ -439,47 +440,46 @@ pub fn writeBatch(w: *Io.Writer, answer: BatchResponse) WriteBatchError!void {
 
 /// The body of a batch request, as git-lfs writes it: the operation, the
 /// objects, the ref, and the hash algorithm; the transfer adapters are left
-/// out, which means `basic`.
-pub fn writeBatchRequest(w: *Io.Writer, operation: lfsapi.Operation, objects: []const Object, ref: ?[]const u8) Io.Writer.Error!void {
-    return writeBatchRequestOffering(w, operation, objects, ref, &.{});
+/// out, which means `basic`. What writing it holds is `arena`'s.
+pub fn writeBatchRequest(arena: Allocator, w: *Io.Writer, operation: lfsapi.Operation, objects: []const Object, ref: ?[]const u8) WriteBatchRequestError!void {
+    return writeBatchRequestOffering(arena, w, operation, objects, ref, &.{});
 }
+
+/// Errors from writing a batch request.
+pub const WriteBatchRequestError = Io.Writer.Error || Allocator.Error;
 
 /// A batch request offering the custom adapters `transfers` beside
 /// `basic`, as git-lfs offers the adapters it has; with none, as
 /// `writeBatchRequest` writes it.
-pub fn writeBatchRequestOffering(w: *Io.Writer, operation: lfsapi.Operation, objects: []const Object, ref: ?[]const u8, transfers: []const []const u8) Io.Writer.Error!void {
-    var s: std.json.Stringify = .{ .writer = w };
-    try s.beginObject();
-    try s.objectField("operation");
-    try s.write(@tagName(operation));
-    try s.objectField("objects");
-    try s.beginArray();
-    for (objects) |o| {
-        try s.beginObject();
-        try s.objectField("oid");
-        try s.write(&o.oid);
-        try s.objectField("size");
-        try s.write(o.size);
-        try s.endObject();
-    }
-    try s.endArray();
+pub fn writeBatchRequestOffering(arena: Allocator, w: *Io.Writer, operation: lfsapi.Operation, objects: []const Object, ref: ?[]const u8, transfers: []const []const u8) WriteBatchRequestError!void {
+    const Named = struct { oid: []const u8, size: u64 };
+    const Json = struct {
+        operation: []const u8,
+        objects: []const Named,
+        transfers: ?[]const go_text.Json,
+        ref: struct { name: ?go_text.Json },
+        hash_algo: []const u8,
+    };
+    const named = try arena.alloc(Named, objects.len);
+    for (objects, named) |*o, *to| to.* = .{ .oid = &o.oid, .size = o.size };
+    var offered: ?[]const go_text.Json = null;
     if (transfers.len != 0) {
-        try s.objectField("transfers");
-        try s.beginArray();
-        try s.write("basic");
-        for (transfers) |t| try s.write(t);
-        try s.endArray();
+        const all = try arena.alloc(go_text.Json, transfers.len + 1);
+        all[0] = .{ .bytes = "\"basic\"" };
+        for (transfers, all[1..]) |t, *to| to.* = try go_text.json(arena, t);
+        offered = all;
     }
-    try s.objectField("ref");
-    try s.beginObject();
-    if (ref) |name| {
-        try s.objectField("name");
-        try s.write(name);
-    }
-    try s.endObject();
-    try s.objectField("hash_algo");
-    try s.write("sha256");
-    try s.endObject();
+    const request: Json = .{
+        .operation = @tagName(operation),
+        .objects = named,
+        .transfers = offered,
+        .ref = .{ .name = if (ref) |name| try go_text.json(arena, name) else null },
+        .hash_algo = "sha256",
+    };
+    go_text.write(arena, w, request) catch |err| return switch (err) {
+        error.UnwritableTime => aegis.assert.never("a batch request holds no time"),
+        else => |e| e,
+    };
 }
 
 //=====================================================================
@@ -2006,7 +2006,7 @@ fn batchRequest(
 
     var body: Io.Writer.Allocating = .init(server.gpa);
     defer body.deinit();
-    writeBatchRequestOffering(&body.writer, operation, objects, ref, limits.transfers) catch return error.OutOfMemory;
+    writeBatchRequestOffering(a, &body.writer, operation, objects, ref, limits.transfers) catch return error.OutOfMemory;
 
     var retries: u32 = 0;
     while (true) {
@@ -2893,8 +2893,19 @@ test "a batch request is written as git-lfs writes one" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const oid = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
-    try writeBatchRequest(&out.writer, .download, &.{.{ .oid = oid.*, .size = 6 }}, "refs/heads/main");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try writeBatchRequest(a, &out.writer, .download, &.{.{ .oid = oid.*, .size = 6 }}, "refs/heads/main");
     try testing.expectEqualStrings("{\"operation\":\"download\",\"objects\":[{\"oid\":\"" ++ oid ++ "\",\"size\":6}],\"ref\":{\"name\":\"refs/heads/main\"},\"hash_algo\":\"sha256\"}", out.written());
+    // A branch's name is bytes, and is a string as Go writes one; with no
+    // branch the ref is there and has no name.
+    out.clearRetainingCapacity();
+    try writeBatchRequestOffering(a, &out.writer, .upload, &.{}, "refs/heads/a&\xff", &.{"own"});
+    try testing.expectEqualStrings("{\"operation\":\"upload\",\"objects\":[],\"transfers\":[\"basic\",\"own\"],\"ref\":{\"name\":\"refs/heads/a\\u0026\\ufffd\"},\"hash_algo\":\"sha256\"}", out.written());
+    out.clearRetainingCapacity();
+    try writeBatchRequest(a, &out.writer, .upload, &.{}, null);
+    try testing.expectEqualStrings("{\"operation\":\"upload\",\"objects\":[],\"ref\":{},\"hash_algo\":\"sha256\"}", out.written());
 }
 
 test "a Retry-After longer than lfs.transfer.maxRetryTime fails the retry, however long it is" {

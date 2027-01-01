@@ -520,7 +520,7 @@ const Call = struct {
             .owner = c.user,
             .locked_at = .{ .unix = c.b.options.caller.now() },
         };
-        table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
+        table.save(c.arena, try std.mem.concat(c.arena, locks.Lock, &.{ table.list, &.{taken} })) catch |err| switch (err) {
             error.TooManyLocks => return message(c.io, c.response, .insufficient_storage, "The repository holds no more locks"),
             else => |e| return e,
         };
@@ -542,7 +542,7 @@ const Call = struct {
         const limit = try c.pageLimit(try queryValue(c.arena, query, "limit"));
         const page = try lock_store.paged(c.arena, matching.items, try queryValue(c.arena, query, "cursor"), limit);
         var out: Io.Writer.Allocating = .init(c.arena);
-        try c.written(locks.writeListPage(&out.writer, page.locks, page.next));
+        try c.written(locks.writeListPage(c.arena, &out.writer, page.locks, page.next));
         return json(c.io, c.response, .ok, out.written());
     }
 
@@ -561,7 +561,7 @@ const Call = struct {
             try (if (lock_store.isOwn(l, c.user)) &ours else &theirs).append(c.arena, l);
         }
         var out: Io.Writer.Allocating = .init(c.arena);
-        try c.written(locks.writeVerifyPage(&out.writer, ours.items, theirs.items, page.next));
+        try c.written(locks.writeVerifyPage(c.arena, &out.writer, ours.items, theirs.items, page.next));
         return json(c.io, c.response, .ok, out.written());
     }
 
@@ -581,7 +581,7 @@ const Call = struct {
             if (!asked.force) return c.lockAnswer(.forbidden, held, "lock is owned by someone else");
             if (!try c.allowed(.force_unlock)) return;
         }
-        table.save(try std.mem.concat(c.arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
+        table.save(c.arena, try std.mem.concat(c.arena, locks.Lock, &.{ table.list[0..at], table.list[at + 1 ..] })) catch |err| switch (err) {
             // One fewer than was read.
             error.TooManyLocks => return error.LfsStoreFailed,
             else => |e| return e,
@@ -597,7 +597,7 @@ const Call = struct {
 
     fn lockAnswer(c: *Call, status: std.http.Status, l: ?locks.Lock, text: ?[]const u8) ErrorNamespace.Error!void {
         var out: Io.Writer.Allocating = .init(c.arena);
-        try c.written(locks.writeLockAnswer(&out.writer, l, text));
+        try c.written(locks.writeLockAnswer(c.arena, &out.writer, l, text));
         return json(c.io, c.response, status, out.written());
     }
 
@@ -605,7 +605,7 @@ const Call = struct {
     /// the caller's clock, which is the caller's to keep in range.
     fn written(_: *Call, wrote: locks.WriteAnswerError!void) ErrorNamespace.Error!void {
         wrote catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
+            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
             error.UnwritableTime => return error.UnwritableTime,
         };
     }
@@ -672,7 +672,8 @@ fn json(io: Io, response: *Response, status: std.http.Status, bytes: []const u8)
 fn message(io: Io, response: *Response, status: std.http.Status, text: []const u8) Response.Error!void {
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    std.json.Stringify.value(.{ .message = text }, .{}, &w) catch aegis.assert.never("every message is a constant far shorter than the buffer");
+    const answer: struct { message: []const u8 } = .{ .message = text };
+    strand.json.write(&w, answer, .{}) catch aegis.assert.never("every message is a constant far shorter than the buffer");
     return json(io, response, status, w.buffered());
 }
 

@@ -214,67 +214,57 @@ fn nonEmpty(text: []const u8) ?[]const u8 {
     return if (text.len != 0) text else null;
 }
 
-/// Errors from writing a lock as git-lfs's `json.Encoder` writes one.
-const WriteLockError = Io.Writer.Error || error{UnwritableTime};
+/// A lock as git-lfs's Go writes one. A path or an owner need not be UTF-8,
+/// and is a string all the same.
+const LockText = struct {
+    id: go_text.Json,
+    path: go_text.Json,
+    owner: ?struct { name: go_text.Json },
+    locked_at: time_text.GoTime,
 
-/// A string value as git-lfs's Go writes it. A path or an owner need not be
-/// UTF-8, and is a string all the same.
-fn writeText(s: *std.json.Stringify, text: []const u8) Io.Writer.Error!void {
-    try s.beginWriteRaw();
-    try go_text.writeString(s.writer, text);
-    s.endWriteRaw();
-}
-
-fn writeLock(s: *std.json.Stringify, l: Lock) WriteLockError!void {
-    try s.beginObject();
-    try s.objectField("id");
-    try writeText(s, l.id);
-    try s.objectField("path");
-    try writeText(s, l.path);
-    if (l.owner) |o| {
-        try s.objectField("owner");
-        try s.beginObject();
-        try s.objectField("name");
-        try writeText(s, o);
-        try s.endObject();
+    fn of(arena: Allocator, l: Lock) Allocator.Error!LockText {
+        return .{
+            .id = try go_text.json(arena, l.id),
+            .path = try go_text.json(arena, l.path),
+            .owner = if (l.owner) |name| .{ .name = try go_text.json(arena, name) } else null,
+            .locked_at = l.locked_at,
+        };
     }
-    try s.objectField("locked_at");
-    var buf: [48]u8 = undefined;
-    var at: Io.Writer = .fixed(&buf);
-    l.locked_at.format(&at) catch |err| return switch (err) {
-        error.UnwritableTime => error.UnwritableTime,
-        error.WriteFailed => aegis.assert.never("the longest time Go writes is 35 bytes"),
-    };
-    try s.write(at.buffered());
-    try s.endObject();
+
+    fn all(arena: Allocator, held: []const Lock) Allocator.Error![]const LockText {
+        const out = try arena.alloc(LockText, held.len);
+        for (held, out) |l, *to| to.* = try of(arena, l);
+        return out;
+    }
+};
+
+/// A page of a verify as it is written, and with no cursor the `verifiable`
+/// cache.
+const SplitText = struct {
+    ours: []const LockText,
+    theirs: []const LockText,
+    next_cursor: ?go_text.Json = null,
+
+    fn of(arena: Allocator, ours: []const Lock, theirs: []const Lock) Allocator.Error!SplitText {
+        return .{ .ours = try LockText.all(arena, ours), .theirs = try LockText.all(arena, theirs) };
+    }
+};
+
+fn optionalText(arena: Allocator, text: ?[]const u8) Allocator.Error!?go_text.Json {
+    return if (text) |t| try go_text.json(arena, t) else null;
 }
 
-fn writeVerifiable(s: *std.json.Stringify, ours: []const Lock, theirs: []const Lock) WriteLockError!void {
-    try s.beginObject();
-    try s.objectField("ours");
-    try writeLockArray(s, ours);
-    try s.objectField("theirs");
-    try writeLockArray(s, theirs);
-    try s.endObject();
-}
-
-/// What a cache file holds once `wrote` has written its value: the value and
-/// a line break, as `json.Encoder.Encode` ends one; or nothing, as git-lfs's
-/// file is left when Go refuses to write a time in it, which then reads as
-/// no cache.
-fn encoded(out: *Io.Writer.Allocating, wrote: WriteLockError!void) Io.Writer.Error![]const u8 {
-    wrote catch |err| switch (err) {
+/// What a cache file holds: `value` and a line break, as
+/// `json.Encoder.Encode` ends one; or nothing, as git-lfs's file is left when
+/// Go refuses to write a time in it, which then reads as no cache.
+fn encoded(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    go_text.write(arena, &out.writer, value) catch |err| switch (err) {
         error.UnwritableTime => return "",
-        error.WriteFailed => return error.WriteFailed,
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
-    try out.writer.writeByte('\n');
+    out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.written();
-}
-
-fn writeLockArray(s: *std.json.Stringify, locks: []const Lock) WriteLockError!void {
-    try s.beginArray();
-    for (locks) |l| try writeLock(s, l);
-    try s.endArray();
 }
 
 /// A request's `ref`, which names the branch a lock is for.
@@ -312,57 +302,38 @@ pub fn parseRequest(comptime T: type, arena: Allocator, body: lfsapi.Unparsed) P
 }
 
 /// Errors from writing an answer.
-pub const WriteAnswerError = WriteLockError;
+pub const WriteAnswerError = go_text.WriteError;
 
 /// An answer to taking or giving back a lock, as git-lfs's Go writes one
-/// (`lockResponse`): the lock, and a message when there is one.
-pub fn writeLockAnswer(w: *Io.Writer, l: ?Lock, message: ?[]const u8) WriteAnswerError!void {
-    var s: std.json.Stringify = .{ .writer = w };
-    try s.beginObject();
-    if (l) |held| {
-        try s.objectField("lock");
-        try writeLock(&s, held);
-    }
-    if (message) |text| {
-        try s.objectField("message");
-        try writeText(&s, text);
-    }
-    try s.endObject();
+/// (`lockResponse`): the lock, and a message when there is one. What writing
+/// it holds is `arena`'s, here and in the three below.
+pub fn writeLockAnswer(arena: Allocator, w: *Io.Writer, l: ?Lock, message: ?[]const u8) WriteAnswerError!void {
+    const Json = struct { lock: ?LockText, message: ?go_text.Json };
+    const answer: Json = .{
+        .lock = if (l) |held| try LockText.of(arena, held) else null,
+        .message = try optionalText(arena, message),
+    };
+    return go_text.write(arena, w, answer);
 }
 
 /// A page of `GET /locks` (`lockList`).
-pub fn writeListPage(w: *Io.Writer, page: []const Lock, next_cursor: ?[]const u8) WriteAnswerError!void {
-    var s: std.json.Stringify = .{ .writer = w };
-    try s.beginObject();
-    try s.objectField("locks");
-    try writeLockArray(&s, page);
-    if (next_cursor) |c| {
-        try s.objectField("next_cursor");
-        try writeText(&s, c);
-    }
-    try s.endObject();
+pub fn writeListPage(arena: Allocator, w: *Io.Writer, page: []const Lock, next_cursor: ?[]const u8) WriteAnswerError!void {
+    const Json = struct { locks: []const LockText, next_cursor: ?go_text.Json };
+    const listing: Json = .{ .locks = try LockText.all(arena, page), .next_cursor = try optionalText(arena, next_cursor) };
+    return go_text.write(arena, w, listing);
 }
 
 /// A page of `POST /locks/verify` (`lockVerifiableList`).
-pub fn writeVerifyPage(w: *Io.Writer, ours: []const Lock, theirs: []const Lock, next_cursor: ?[]const u8) WriteAnswerError!void {
-    var s: std.json.Stringify = .{ .writer = w };
-    try s.beginObject();
-    try s.objectField("ours");
-    try writeLockArray(&s, ours);
-    try s.objectField("theirs");
-    try writeLockArray(&s, theirs);
-    if (next_cursor) |c| {
-        try s.objectField("next_cursor");
-        try writeText(&s, c);
-    }
-    try s.endObject();
+pub fn writeVerifyPage(arena: Allocator, w: *Io.Writer, ours: []const Lock, theirs: []const Lock, next_cursor: ?[]const u8) WriteAnswerError!void {
+    var split: SplitText = try .of(arena, ours, theirs);
+    split.next_cursor = try optionalText(arena, next_cursor);
+    return go_text.write(arena, w, split);
 }
 
 /// Locks as a bare array, as git-lfs writes its `remote` cache, a line
 /// break after it; `parseListPage` reads it back.
-pub fn writeLockList(w: *Io.Writer, held: []const Lock) WriteAnswerError!void {
-    var s: std.json.Stringify = .{ .writer = w };
-    try writeLockArray(&s, held);
+pub fn writeLockList(arena: Allocator, w: *Io.Writer, held: []const Lock) WriteAnswerError!void {
+    try go_text.write(arena, w, try LockText.all(arena, held));
     try w.writeByte('\n');
 }
 
@@ -426,13 +397,23 @@ fn refFor(arena: Allocator, io: Io, server: *const lfsapi.Server, repo: *Reposit
     return options.ref orelse lfsapi.lockRef(arena, io, repo, &server.settings, server.remote);
 }
 
-fn writeRef(s: *std.json.Stringify, ref: ?[]const u8) Io.Writer.Error!void {
-    const name = ref orelse return;
-    try s.objectField("ref");
-    try s.beginObject();
-    try s.objectField("name");
-    try writeText(s, name);
-    try s.endObject();
+/// A request's `ref` as it is written.
+const RefText = struct {
+    name: go_text.Json,
+
+    fn of(arena: Allocator, ref: ?[]const u8) Allocator.Error!?RefText {
+        return if (ref) |name| .{ .name = try go_text.json(arena, name) } else null;
+    }
+};
+
+/// A request's body: `value`, which holds no time.
+fn requestBody(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    go_text.write(arena, &out.writer, value) catch |err| switch (err) {
+        error.UnwritableTime => aegis.assert.never("a request about locks holds no time"),
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    return out.written();
 }
 
 pub const LockOptions = struct { path: []const u8, request: Options = .{} };
@@ -453,16 +434,10 @@ pub fn lock(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Repository,
         }
         return acquired;
     }
-    var body: Io.Writer.Allocating = .init(arena);
-    {
-        var s: std.json.Stringify = .{ .writer = &body.writer };
-        s.beginObject() catch return error.OutOfMemory;
-        s.objectField("path") catch return error.OutOfMemory;
-        writeText(&s, path) catch return error.OutOfMemory;
-        writeRef(&s, ref) catch return error.OutOfMemory;
-        s.endObject() catch return error.OutOfMemory;
-    }
-    const ex = try server.client.api(io, .{ .operation = .upload, .method = .POST, .suffix = "locks", .body = body.written(), .network_retries = 0 });
+    const Asked = struct { path: go_text.Json, ref: ?RefText };
+    const asked: Asked = .{ .path = try go_text.json(arena, path), .ref = try RefText.of(arena, ref) };
+    const body = try requestBody(arena, asked);
+    const ex = try server.client.api(io, .{ .operation = .upload, .method = .POST, .suffix = "locks", .body = body, .network_retries = 0 });
     defer ex.deinit(io);
     const status = ex.status();
     if (status == .not_found or status == .not_implemented) {
@@ -517,17 +492,11 @@ fn unlockAsked(arena: Allocator, io: Io, server: *lfsapi.Server, repo: *Reposito
         try gaveBack(arena, io, server, repo, released, asked, id);
         return released;
     }
-    var body: Io.Writer.Allocating = .init(arena);
-    {
-        var s: std.json.Stringify = .{ .writer = &body.writer };
-        s.beginObject() catch return error.OutOfMemory;
-        s.objectField("force") catch return error.OutOfMemory;
-        s.write(force) catch return error.OutOfMemory;
-        writeRef(&s, ref) catch return error.OutOfMemory;
-        s.endObject() catch return error.OutOfMemory;
-    }
+    const Request = struct { force: bool, ref: ?RefText };
+    const request: Request = .{ .force = force, .ref = try RefText.of(arena, ref) };
+    const body = try requestBody(arena, request);
     const suffix = try arena.print("locks/{s}/unlock", .{id});
-    const ex = try server.client.api(io, .{ .operation = .upload, .method = .POST, .suffix = suffix, .body = body.written(), .network_retries = 0 });
+    const ex = try server.client.api(io, .{ .operation = .upload, .method = .POST, .suffix = suffix, .body = body, .network_retries = 0 });
     defer ex.deinit(io);
     const status = ex.status();
     switch (status) {
@@ -764,18 +733,10 @@ pub fn verify(io: Io, server: *lfsapi.Server, repo: *Repository, options: Option
             cursor = try pages.next(arena, page.next_cursor) orelse break;
             continue;
         }
-        var body: Io.Writer.Allocating = .init(arena);
-        {
-            var s: std.json.Stringify = .{ .writer = &body.writer };
-            s.beginObject() catch return error.OutOfMemory;
-            writeRef(&s, ref) catch return error.OutOfMemory;
-            if (cursor) |c| {
-                s.objectField("cursor") catch return error.OutOfMemory;
-                writeText(&s, c) catch return error.OutOfMemory;
-            }
-            s.endObject() catch return error.OutOfMemory;
-        }
-        const ex = try server.client.api(io, .{ .operation = .upload, .method = .POST, .suffix = "locks/verify", .body = body.written(), .network_retries = 0 });
+        const Asked = struct { ref: ?RefText, cursor: ?go_text.Json };
+        const asked: Asked = .{ .ref = try RefText.of(arena, ref), .cursor = try optionalText(arena, cursor) };
+        const body = try requestBody(arena, asked);
+        const ex = try server.client.api(io, .{ .operation = .upload, .method = .POST, .suffix = "locks/verify", .body = body, .network_retries = 0 });
         defer ex.deinit(io);
         const status = ex.status();
         if (status == .not_found or status == .not_implemented) {
@@ -1192,10 +1153,8 @@ pub const Cache = struct {
         defer dir.close(io);
         if (c.have_remote) try saveList(a, io, dir, "remote", c.remote, store.shared);
         if (c.have_verifiable) {
-            var out: Io.Writer.Allocating = .init(a);
-            var s: std.json.Stringify = .{ .writer = &out.writer };
-            const written = encoded(&out, writeVerifiable(&s, c.ours, c.theirs)) catch return error.OutOfMemory;
-            try saveFile(io, dir, "verifiable", written, store.shared);
+            const split: SplitText = try .of(a, c.ours, c.theirs);
+            try saveFile(io, dir, "verifiable", try encoded(a, split), store.shared);
         }
         if (c.taken.len != 0) return saveList(a, io, dir, "taken", c.taken, store.shared);
         dir.deleteFile(io, "taken") catch |err| switch (err) {
@@ -1205,10 +1164,7 @@ pub const Cache = struct {
     }
 
     fn saveList(a: Allocator, io: Io, dir: Io.Dir, name: []const u8, held: []const Lock, shared: fs.Shared) Error!void {
-        var out: Io.Writer.Allocating = .init(a);
-        var s: std.json.Stringify = .{ .writer = &out.writer };
-        const written = encoded(&out, writeLockArray(&s, held)) catch return error.OutOfMemory;
-        try saveFile(io, dir, name, written, shared);
+        try saveFile(io, dir, name, try encoded(a, try LockText.all(a, held)), shared);
     }
 
     fn saveFile(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, shared: fs.Shared) Error!void {
@@ -1502,17 +1458,41 @@ test "the locking API's answers and git-lfs's cache files are read" {
 }
 
 test "a lock is written to the cache as git-lfs writes it" {
-    var out: Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    var s: std.json.Stringify = .{ .writer = &out.writer };
-    try writeLockArray(&s, &.{.{ .id = "1", .path = "x.bin", .owner = "ada", .locked_at = time_text.GoTime.parse("2026-09-24T10:01:00Z").? }});
-    try testing.expectEqualStrings("[{\"id\":\"1\",\"path\":\"x.bin\",\"owner\":{\"name\":\"ada\"},\"locked_at\":\"2026-09-24T10:01:00Z\"}]", out.written());
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const held: Lock = .{ .id = "1", .path = "x.bin", .owner = "ada", .locked_at = time_text.GoTime.parse("2026-09-24T10:01:00Z").? };
+    const lock_text = "{\"id\":\"1\",\"path\":\"x.bin\",\"owner\":{\"name\":\"ada\"},\"locked_at\":\"2026-09-24T10:01:00Z\"}";
+    try testing.expectEqualStrings("[" ++ lock_text ++ "]\n", try encoded(a, try LockText.all(a, &.{held})));
+    try testing.expectEqualStrings("{\"ours\":[" ++ lock_text ++ "],\"theirs\":[]}\n", try encoded(a, try SplitText.of(a, &.{held}, &.{})));
     // A time Go refuses to write leaves the file empty, as git-lfs's is.
-    var refused: Io.Writer.Allocating = .init(testing.allocator);
-    defer refused.deinit();
-    var r: std.json.Stringify = .{ .writer = &refused.writer };
     const late = time_text.GoTime.parse("2006-01-02T15:04:05+24:00").?;
-    try testing.expectEqualStrings("", try encoded(&refused, writeLockArray(&r, &.{.{ .id = "1", .path = "x", .locked_at = late }})));
+    try testing.expectEqualStrings("", try encoded(a, try LockText.all(a, &.{.{ .id = "1", .path = "x", .locked_at = late }})));
+}
+
+test "an answer about locks, and a request, leave out what they do not say" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const held: Lock = .{ .id = "1", .path = "a<b>\xff", .locked_at = time_text.GoTime.parse("2026-09-24T10:01:00Z").? };
+    const lock_text = "{\"id\":\"1\",\"path\":\"a\\u003cb\\u003e\\ufffd\",\"locked_at\":\"2026-09-24T10:01:00Z\"}";
+    var out: Io.Writer.Allocating = .init(a);
+    try writeLockAnswer(a, &out.writer, held, null);
+    try testing.expectEqualStrings("{\"lock\":" ++ lock_text ++ "}", out.written());
+    out.clearRetainingCapacity();
+    try writeLockAnswer(a, &out.writer, null, "Lock not found");
+    try testing.expectEqualStrings("{\"message\":\"Lock not found\"}", out.written());
+    out.clearRetainingCapacity();
+    try writeListPage(a, &out.writer, &.{held}, "2");
+    try testing.expectEqualStrings("{\"locks\":[" ++ lock_text ++ "],\"next_cursor\":\"2\"}", out.written());
+    out.clearRetainingCapacity();
+    try writeVerifyPage(a, &out.writer, &.{}, &.{held}, null);
+    try testing.expectEqualStrings("{\"ours\":[],\"theirs\":[" ++ lock_text ++ "]}", out.written());
+    const Request = struct { force: bool, ref: ?RefText };
+    const named: Request = .{ .force = true, .ref = try RefText.of(a, "refs/heads/main") };
+    try testing.expectEqualStrings("{\"force\":true,\"ref\":{\"name\":\"refs/heads/main\"}}", try requestBody(a, named));
+    const unnamed: Request = .{ .force = false, .ref = try RefText.of(a, null) };
+    try testing.expectEqualStrings("{\"force\":false}", try requestBody(a, unnamed));
 }
 
 test "what changed here while the server was asked is in what is kept of its answer" {
@@ -1558,13 +1538,13 @@ test "a lock whose path and owner are not UTF-8 is read back, and its path finds
     const held: Lock = .{ .id = "1", .path = "a\xff.bin", .owner = "ad\xe9", .locked_at = time_text.GoTime.parse("2026-09-24T10:01:00Z").? };
     const other: Lock = .{ .id = "2", .path = "b.bin", .locked_at = held.locked_at };
     var list_text: Io.Writer.Allocating = .init(a);
-    try writeLockList(&list_text.writer, &.{ held, other });
+    try writeLockList(a, &list_text.writer, &.{ held, other });
     const page = try parseListPage(a, .init(list_text.written()));
     try testing.expectEqual(@as(usize, 2), page.locks.len);
     try testing.expectEqualStrings("a\u{fffd}.bin", page.locks[0].path);
     try testing.expectEqualStrings("ad\u{fffd}", page.locks[0].owner.?);
     var split_text: Io.Writer.Allocating = .init(a);
-    try writeVerifyPage(&split_text.writer, &.{held}, &.{other}, "\xff");
+    try writeVerifyPage(a, &split_text.writer, &.{held}, &.{other}, "\xff");
     const split = try parseVerifyPage(a, .init(split_text.written()));
     var table = try Table.fromVerified(testing.allocator, split.ours, split.theirs);
     defer table.deinit();

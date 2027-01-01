@@ -1,14 +1,18 @@
 //! Text as git-lfs's Go keeps it in JSON. A path or a name is bytes to git
 //! and to a file system, and JSON holds none that are not UTF-8: Go writes
 //! each such byte as U+FFFD, so what is read back is the text with those
-//! bytes replaced. What is written (`writeString`), and what a text of this
-//! machine's is compared with once it has been through a file or a server
-//! (`replaced`, `same`), are decided here.
+//! bytes replaced. What is written (`writeString`, and `write` for a value
+//! that holds such texts), and what a text of this machine's is compared with
+//! once it has been through a file or a server (`replaced`, `same`), are
+//! decided here.
 //! This is package plumbing, reached by no public name.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+const aegis = @import("aegis");
+const strand = @import("strand");
 
 const replacement = "\u{fffd}";
 
@@ -53,6 +57,42 @@ pub fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
         }
     }
     try w.writeByte('"');
+}
+
+/// A text spelled as Go writes it, to stand in a value `write` writes.
+pub const Json = strand.json.Raw;
+
+/// `s` as `writeString` writes it, in `arena`.
+pub fn json(arena: Allocator, s: []const u8) Allocator.Error!Json {
+    var out: Io.Writer.Allocating = .init(arena);
+    writeString(&out.writer, s) catch return error.OutOfMemory;
+    return .{ .bytes = out.written() };
+}
+
+/// Errors from `write`.
+pub const WriteError = Io.Writer.Error || Allocator.Error || error{
+    /// A `time_text.GoTime` in the value has no text, as Go refuses it.
+    UnwritableTime,
+};
+
+/// A value made here as Go's `encoding/json` writes the one it matches: its
+/// fields in order, those that are `null` left out. Its texts are `json`'s,
+/// since none of them need be UTF-8. What `w` is given before a failure is a
+/// part of the value.
+pub fn write(arena: Allocator, w: *Io.Writer, value: anytype) WriteError!void {
+    strand.json.write(w, value, .{
+        .gpa = arena,
+        .nulls = .omit,
+        .limits = .sized(std.math.maxInt(usize)),
+    }) catch |err| {
+        const failed: (strand.json.WriteError(@TypeOf(value)) || WriteError) = err;
+        return switch (failed) {
+            error.WriteFailed => error.WriteFailed,
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnwritableTime => error.UnwritableTime,
+            else => aegis.assert.never("the value is made here, of JSON texts, and nothing bounds its size"),
+        };
+    };
 }
 
 /// `s` as it is read back once `writeString` has written it: `s` itself when

@@ -9,6 +9,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - `archive.Error` gains `PrefixHoldsNul`, for an `archive.Options.prefix` that holds a NUL, which was written into the names. Migration: add the name to a switch without an `else`.
+- `relic_lfs.transfer.writeBatchRequest` and `relic_lfs.transfer.writeBatchRequestOffering`, and `relic_lfs.locks.writeLockAnswer`, `relic_lfs.locks.writeListPage`, `relic_lfs.locks.writeVerifyPage` and `relic_lfs.locks.writeLockList`, take an arena before the writer, and can fail with `OutOfMemory`; `relic_lfs.locks.WriteAnswerError` gains it. Migration: pass the arena the answer or the request is made in.
+
+### Fixed
+
+- A batch request for a branch whose name is not UTF-8 names it with a string, U+FFFD for each byte that is none, as git-lfs writes it. It was an array of numbers, which a server refuses. `<`, `>` and `&` in it are written as git-lfs's Go writes them.
 
 ## [0.34.0] - 2027-01-01
 
