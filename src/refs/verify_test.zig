@@ -176,6 +176,8 @@ test "a linked worktree's refs are named under worktrees/<id>/, as git names the
     // linked one's, together
     var c = try git.capture(io, &.{ "refs", "verify" });
     defer c.deinit(gpa);
+    // 255: it found something.
+    try c.expectEnd(&.{ 0, 255 });
     var ours: std.ArrayList(u8) = .empty;
     defer ours.deinit(gpa);
     for ([_]struct { repo: *Repository, id: ?[]const u8 }{ .{ .repo = &main_repo, .id = null }, .{ .repo = &linked, .id = "wt" } }) |side| {

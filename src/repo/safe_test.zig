@@ -53,10 +53,8 @@ fn gitUses(gpa: Allocator, io: Io, home: *const Home, dir: Io.Dir, assume_differ
     const result = try testgit.run(gpa, io, .{ .argv = argv.items, .cwd = .{ .dir = dir }, .environ_map = &env });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
-    return switch (result.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
+    try testgit.expectEnd(result.term, result.stderr, &.{ 0, 128 });
+    return result.term.exited == 0;
 }
 
 /// Whether relic opens a repository at `dir` with the same settings.

@@ -311,6 +311,8 @@ test "add.ignoreErrors and add.ignore-errors decide git add's default as git rea
         repo.report_failures = false;
         var ran = try repo.capture(io, &.{ "add", "-A" });
         defer ran.deinit(gpa);
+        // 1 where it went on past the file, 128 where it stopped there.
+        try ran.expectEnd(&.{ 1, 128 });
         const listed = try repo.run(io, &.{ "ls-files", "z-good" });
         defer gpa.free(listed);
 
@@ -3444,7 +3446,7 @@ test "ignore rules decide every path as git check-ignore decides it" {
     for (paths) |p| try input.print(gpa, "{s}\x00", .{p[0]});
     // `-z`: source, line, pattern and path, each ended by a NUL, the first
     // three empty when nothing matched; nothing is quoted.
-    const said = try h.repo.runInput(io, &.{ "check-ignore", "--no-index", "--stdin", "-z", "-v", "-n" }, input.items);
+    const said = try h.repo.answer(io, &.{ "check-ignore", "--no-index", "--stdin", "-z", "-v", "-n" }, input.items, &.{ 0, 1 });
     defer gpa.free(said);
     var fields = std.mem.splitScalar(u8, said, 0);
     for (paths) |p| {

@@ -377,8 +377,8 @@ test "an includeIf's gitdir: names a repository by the link it was reached throu
 
 /// `git` run in `cwd` with `home` as its `HOME` and no system file, so the
 /// `~/.gitconfig` it reads is the test's own. Its output, trimmed, or
-/// `null` when it exits non-zero, which is what `git config --get` does
-/// for a name that is not set.
+/// `null` when it exits 1, which is what `git config --get` does for a name
+/// that is not set.
 fn gitWithHome(gpa: std.mem.Allocator, io: Io, cwd: Io.Dir, home: []const u8, args: []const []const u8) !?[]u8 {
     var environ: std.process.Environ.Map = .init(gpa);
     defer environ.deinit();
@@ -393,10 +393,8 @@ fn gitWithHome(gpa: std.mem.Allocator, io: Io, cwd: Io.Dir, home: []const u8, ar
     const result = try testgit.run(gpa, io, .{ .argv = argv.items, .cwd = .{ .dir = cwd }, .environ_map = &environ });
     defer gpa.free(result.stderr);
     defer gpa.free(result.stdout);
-    switch (result.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return error.GitFailed,
-    }
+    try testgit.expectEnd(result.term, result.stderr, &.{ 0, 1 });
+    if (result.term.exited != 0) return null;
     const value = try gpa.dupe(u8, std.mem.trimEnd(u8, result.stdout, "\n"));
     return value;
 }

@@ -586,7 +586,8 @@ test "a helper's push answers are read as git reads them: the states its reasons
         // The private refs each side's push moves, from none.
         for ([_][]const u8{ "main", "new", "moved", "twice" }) |name| {
             var gone = try s.scratch.capture(io, &.{ "update-ref", "-d", try arena.print("refs/testscript/heads/{s}", .{name}) });
-            gone.deinit(gpa);
+            defer gone.deinit(gpa);
+            try gone.expectEnd(&.{0});
         }
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{ "push", "--porcelain", "testscript::x" });
@@ -597,7 +598,8 @@ test "a helper's push answers are read as git reads them: the states its reasons
         defer gpa.free(their_private);
         for ([_][]const u8{ "main", "new", "moved", "twice" }) |name| {
             var gone = try s.scratch.capture(io, &.{ "update-ref", "-d", try arena.print("refs/testscript/heads/{s}", .{name}) });
-            gone.deinit(gpa);
+            defer gone.deinit(gpa);
+            try gone.expectEnd(&.{0});
         }
 
         var repo = try Repository.open(gpa, io, s.scratch.dir, .{});

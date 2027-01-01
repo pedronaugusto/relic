@@ -1137,6 +1137,8 @@ test "git 2.56, object-info answers each object's size and type as git's upload-
             const argv: []const []const u8 = if (i == 0) &.{ program_name, "upload-pack", "--stateless-rpc", bare } else &.{ program_name, "--stateless-rpc", bare };
             const outcome = try program.run(gpa, io, .{ .environ = &env }, .{ .argv = argv }, .{ .input = request.written() });
             defer gpa.free(outcome.stderr);
+            errdefer gpa.free(outcome.stdout);
+            if (i == 0) try testgit.expectEnd(outcome.term, outcome.stderr, &.{0});
             answers[i] = outcome.stdout;
         }
         defer for (answers) |a| gpa.free(a);
@@ -1148,6 +1150,7 @@ test "git 2.56, object-info answers each object's size and type as git's upload-
         const argv: []const []const u8 = if (i == 0) &.{ program_name, "upload-pack", "--advertise-refs", bare } else &.{ program_name, "--advertise-refs", bare };
         var outcome = try program.run(gpa, io, .{ .environ = &env }, .{ .argv = argv }, .{});
         defer outcome.deinit(gpa);
+        if (i == 0) try testgit.expectEnd(outcome.term, outcome.stderr, &.{0});
         try testing.expect(std.mem.find(u8, outcome.stdout, "session-id=") != null);
         try testing.expect(std.mem.find(u8, outcome.stdout, "object-info=size type\n") != null);
     }

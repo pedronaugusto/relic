@@ -355,15 +355,22 @@ fn everything(arena: Allocator, io: Io, git: *testgit.Repo) ![]const u8 {
     for (files.items) |line| try out.print(arena, "{s}\n", .{line});
     try out.appendSlice(arena, try asked(arena, io, git, &.{ "ls-files", "--stage", "-t" }));
     for ([_][]const u8{ "stash@{0}", "stash@{0}^2", "stash@{0}^3" }) |of| {
-        try out.print(arena, "{s}\n{s}", .{ of, try asked(arena, io, git, &.{ "ls-tree", "-r", of }) });
+        try out.print(arena, "{s}\n{s}", .{ of, try ended(arena, io, git, &.{ "ls-tree", "-r", of }, &.{ 0, 128 }) });
     }
     return out.items;
 }
 
-/// What git says, and nothing where it fails: there is no stash then.
+/// What git says.
 fn asked(arena: Allocator, io: Io, git: *testgit.Repo, args: []const []const u8) ![]const u8 {
+    return ended(arena, io, git, args, &.{0});
+}
+
+/// What git says where it may end in any of `codes`: 128, and nothing said,
+/// where there is no stash.
+fn ended(arena: Allocator, io: Io, git: *testgit.Repo, args: []const []const u8, codes: []const u8) ![]const u8 {
     var told = try git.capture(io, args);
     defer told.deinit(testing.allocator);
+    try told.expectEnd(codes);
     return arena.dupe(u8, told.stdout);
 }
 

@@ -176,6 +176,7 @@ test "askpass is the first of GIT_ASKPASS, core.askPass and SSH_ASKPASS that is 
             .cwd = .{ .dir = .of(fx.tmp.dir) },
         }, .{ .input = "url=https://example.com/r\n", .output = .limited(1 << 20) });
         defer git.deinit(gpa);
+        try testgit.expectEnd(git.term, git.stderr, &.{ 0, 128 });
         const git_logs = try fx.takeLogs(arena, io);
         try expect.equal(runs, git_logs[2].len != 0);
 
@@ -318,6 +319,7 @@ const Fixture = struct {
             .cwd = .{ .dir = .of(fx.tmp.dir) },
         }, .{ .input = input.items, .output = .limited(1 << 20) });
         defer git.deinit(fx.gpa);
+        try testgit.expectEnd(git.term, git.stderr, &.{ 0, 128 });
         const git_logs = try fx.takeLogs(arena, io);
 
         var config = try config_mod.Config.parseText(fx.gpa, case.config, .global);

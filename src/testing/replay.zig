@@ -229,7 +229,9 @@ test "replay logs the refs it moves where core.logAllRefUpdates and a bare repos
                     // `git init` writes one where there is a working tree.
                     if (case.setting) |value| try r.setConfig(io, "core.logAllRefUpdates", value) else {
                         var unset = try r.capture(io, &.{ "config", "--unset-all", "core.logAllRefUpdates" });
-                        unset.deinit(gpa);
+                        defer unset.deinit(gpa);
+                        // 5: there was none.
+                        try unset.expectEnd(&.{ 0, 5 });
                     }
                 }
                 // Opened as a bare repository is: the git directory itself.

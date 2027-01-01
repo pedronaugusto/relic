@@ -310,6 +310,7 @@ test "what a change should not bring in is found and written as git diff --check
         });
         defer gpa.free(said.stdout);
         defer gpa.free(said.stderr);
+        try testgit.expectEnd(said.term, said.stderr, &.{2});
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         try report.write(gpa, &out.writer, .{ .colors = colors });

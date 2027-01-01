@@ -347,6 +347,8 @@ pub const Repo = struct {
                 return error.GitFailed;
             },
             else => {
+                // No test means git to end so, whatever it reports.
+                std.debug.print("git {s} failed ({any}):\n{s}\n", .{ args[0], result.term, result.stderr });
                 r.gpa.free(result.stdout);
                 return error.GitFailed;
             },
@@ -362,9 +364,17 @@ pub const Repo = struct {
     }
 
     /// Run `git` with `input` on its standard input and return its standard
-    /// output, which is the caller's, whatever it exits with. Like `run`,
-    /// on the runner's Io (`fixture_io`), not the test's.
-    pub fn runInput(r: *Repo, _: Io, args: []const []const u8, input: []const u8) ![]u8 {
+    /// output, which is the caller's. A non-zero exit is `error.GitFailed`,
+    /// with git's words printed. Like `run`, on the runner's Io
+    /// (`fixture_io`), not the test's.
+    pub fn runInput(r: *Repo, io: Io, args: []const []const u8, input: []const u8) ![]u8 {
+        return r.answer(io, args, input, &.{0});
+    }
+
+    /// `runInput` for a command whose exit says something too, as a merge's
+    /// 1 says it conflicts: an exit with none of `codes` is
+    /// `error.GitFailed`, with git's words printed.
+    pub fn answer(r: *Repo, _: Io, args: []const []const u8, input: []const u8, codes: []const u8) ![]u8 {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(r.gpa);
         try argv.append(r.gpa, program());
@@ -382,15 +392,23 @@ pub const Repo = struct {
             .environ_map = environ_map,
             .stdin = .pipe,
             .stdout = .pipe,
-            .stderr = .ignore,
+            .stderr = .pipe,
         });
         defer child.deinit(fixture_io);
         var said = try child.exchange(r.gpa, fixture_io, input, .{ .max_bytes = .literal("256MiB") });
         defer said.deinit();
-        return said.takeStdout();
+        const stderr = said.takeStderr();
+        defer r.gpa.free(stderr);
+        const stdout = said.takeStdout();
+        errdefer r.gpa.free(stdout);
+        try expectEnd(said.term(), stderr, codes);
+        return stdout;
     }
 
-    /// Run `git` and keep what it said, whatever it exits with.
+    /// Run `git` and keep what it said, whatever it exits with. A test that
+    /// compares what git printed says first how git is to have ended
+    /// (`Captured.expectEnd`). A git that a signal ended has answered
+    /// nothing, and is `error.GitFailed`.
     pub fn capture(r: *Repo, io: Io, args: []const []const u8) !Captured {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(r.gpa);
@@ -410,7 +428,11 @@ pub const Repo = struct {
         });
         const code: u8 = switch (result.term) {
             .exited => |c| @truncate(c),
-            else => 255,
+            else => {
+                defer r.gpa.free(result.stdout);
+                defer r.gpa.free(result.stderr);
+                return gitFailed(result.term, result.stderr);
+            },
         };
         return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr };
     }
@@ -551,6 +573,11 @@ pub const Captured = struct {
     code: u8,
     stdout: []u8,
     stderr: []u8,
+
+    /// `expectEnd`, of this run.
+    pub fn expectEnd(c: Captured, codes: []const u8) error{GitFailed}!void {
+        return harness.expectEnd(.{ .exited = c.code }, c.stderr, codes);
+    }
 
     /// Release both streams.
     pub fn deinit(c: *Captured, gpa: Allocator) void {
@@ -1075,6 +1102,31 @@ pub const RunOptions = struct {
 
 /// How a program `run` started ended, and what it wrote, both the caller's
 /// to free with the allocator `run` was given.
+/// That git ended as the test expects it to: by an exit of its own, with one
+/// of `codes`. Any other end is git's failure and not a difference of relic's:
+/// the test says so, with git's words, before it compares what git printed.
+pub fn expectEnd(term: conduit.Child.Term, stderr: []const u8, codes: []const u8) error{GitFailed}!void {
+    switch (term) {
+        .exited => |ended| for (codes) |code| if (ended == code) return,
+        else => {},
+    }
+    return gitFailed(term, stderr);
+}
+
+/// `expectEnd` for a git that is to refuse: any exit of its own but zero.
+pub fn expectRefusal(term: conduit.Child.Term, stderr: []const u8) error{GitFailed}!void {
+    switch (term) {
+        .exited => |ended| if (ended != 0) return,
+        else => {},
+    }
+    return gitFailed(term, stderr);
+}
+
+fn gitFailed(term: conduit.Child.Term, stderr: []const u8) error{GitFailed} {
+    std.debug.print("git failed ({any}), where the test expects another end of it. It said:\n{s}\n", .{ term, stderr });
+    return error.GitFailed;
+}
+
 pub const RunResult = struct {
     term: conduit.Child.Term,
     stdout: []u8,

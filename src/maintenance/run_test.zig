@@ -277,7 +277,9 @@ test "the tasks a run takes, as git's initialize_task_config chooses them" {
     };
     for (cases) |case| {
         var unset = try git.capture(io, &.{ "config", "--unset-all", "maintenance.strategy" });
-        unset.deinit(gpa);
+        defer unset.deinit(gpa);
+        // 5: there was none.
+        try unset.expectEnd(&.{ 0, 5 });
         if (case.config) |kv| try git.setConfig(io, kv[0], kv[1]);
         _ = try native.refreshConfig(io, .{});
         const selection = try run_mod.selectTasks(&native, &.{}, case.schedule);

@@ -4303,6 +4303,7 @@ test "rerere's status, remaining, diff, forget and gc answer as git's do" {
             for (0..2) |_| {
                 var git = try pair.git.capture(io, &.{ "rerere", "forget", "f" });
                 defer git.deinit(gpa);
+                try git.expectEnd(&.{0});
                 var repo = try pair.open(io);
                 defer repo.deinit(io);
                 var forgotten = try rerere.forget(gpa, io, &repo, &.{"f"});

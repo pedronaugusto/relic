@@ -406,5 +406,6 @@ test "a .gitignore that is skip-worktree and not there is read from the index" {
     try git.writeFile(io, "sub/a.log", "log\n");
     var theirs = try git.capture(io, Question.status.typed());
     defer theirs.deinit(gpa);
+    try theirs.expectEnd(&.{0});
     try testing.expectEqualStrings(try said(.status, arena, theirs.stdout), try answer(.status, arena, io, git.dir));
 }

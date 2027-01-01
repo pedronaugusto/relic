@@ -1021,7 +1021,7 @@ fn expectCorpusLikeGit(
         try repo.writeFile(io, "new", new.items);
         // `diff --no-index` exits 1 when the files differ; the output is
         // what is compared.
-        const output = try repo.runInput(io, &.{ "diff", "--no-index", flag, "-U0", "old", "new" }, "");
+        const output = try repo.answer(io, &.{ "diff", "--no-index", flag, "-U0", "old", "new" }, "", &.{ 0, 1 });
         defer gpa.free(output);
         const expected = try parseZeroContextHunks(gpa, output);
         defer gpa.free(expected);
@@ -1196,7 +1196,7 @@ test "under a whitespace option a context line is the new side's, \\v and \\f ar
     }) |case| {
         // `diff --no-index` exits 1 when the files differ; the output is
         // what is compared.
-        const said = try repo.runInput(io, &.{ "diff", "--no-index", "--no-color", case.flag, "old", "new" }, "");
+        const said = try repo.answer(io, &.{ "diff", "--no-index", "--no-color", case.flag, "old", "new" }, "", &.{ 0, 1 });
         defer gpa.free(said);
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();

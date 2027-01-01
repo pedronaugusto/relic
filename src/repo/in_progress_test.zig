@@ -26,6 +26,7 @@ fn conflicting(gpa: std.mem.Allocator, io: std.Io) !testgit.Repo {
 fn agrees(gpa: std.mem.Allocator, io: std.Io, r: *testgit.Repo, read: in_progress.InProgress) !void {
     var status = try r.capture(io, &.{"status"});
     defer status.deinit(gpa);
+    try status.expectEnd(&.{0});
     const said = status.stdout;
     const has = struct {
         fn f(text: []const u8, needle: []const u8) bool {
@@ -66,10 +67,12 @@ test "what is in progress is what git status says: merge, rebase, interactive re
             try r.writeFile(io, "f", "later\n");
             try r.exec(io, &.{ "commit", "-q", "-am", "later" });
             var stopped = try r.capture(io, &.{ "revert", "--no-edit", "HEAD~1" });
-            stopped.deinit(gpa);
+            defer stopped.deinit(gpa);
+            try stopped.expectEnd(&.{1});
         } else {
             var stopped = try r.capture(io, case.args);
-            stopped.deinit(gpa);
+            defer stopped.deinit(gpa);
+            try stopped.expectEnd(&.{1});
         }
         const read = try readOf(gpa, io, &r);
         inline for (@typeInfo(in_progress.InProgress).@"struct".field_names) |name| {
@@ -92,9 +95,9 @@ test "what is in progress is what git status says: merge, rebase, interactive re
         defer r.deinit();
         const patch = try r.run(io, &.{ "format-patch", "-1", "--stdout", "side" });
         defer gpa.free(patch);
-        // `am` stops on the conflict and exits with an error, which runInput
-        // does not read: the state it leaves is what the test reads.
-        gpa.free(try r.runInput(io, &.{ "am", "--quiet" }, patch));
+        // `am` stops on the conflict: the state it leaves is what the test
+        // reads.
+        gpa.free(try r.answer(io, &.{ "am", "--quiet" }, patch, &.{128}));
         const read = try readOf(gpa, io, &r);
         try std.testing.expect(read.am and !read.rebase);
         try agrees(gpa, io, &r, read);
@@ -105,7 +108,8 @@ test "what is in progress is what git status says: merge, rebase, interactive re
         defer r.deinit();
         try r.exec(io, &.{ "branch", "onto" });
         var merged = try r.capture(io, &.{ "merge", "-q", "side" });
-        merged.deinit(gpa);
+        defer merged.deinit(gpa);
+        try merged.expectEnd(&.{1});
         try r.writeFile(io, "f", "both\n");
         try r.exec(io, &.{ "commit", "-q", "-am", "merge" });
         try r.exec(io, &.{ "checkout", "-q", "onto" });
@@ -114,10 +118,12 @@ test "what is in progress is what git status says: merge, rebase, interactive re
         try r.exec(io, &.{ "commit", "-q", "-m", "g" });
         try r.exec(io, &.{ "checkout", "-q", "main" });
         var stopped = try r.capture(io, &.{ "rebase", "-r", "onto" });
-        stopped.deinit(gpa);
+        defer stopped.deinit(gpa);
+        try stopped.expectEnd(&.{1});
         const read = try readOf(gpa, io, &r);
         var status = try r.capture(io, &.{"status"});
         defer status.deinit(gpa);
+        try status.expectEnd(&.{0});
         try std.testing.expect(std.mem.find(u8, status.stdout, "You have unmerged paths") != null);
         try std.testing.expect(std.mem.find(u8, status.stdout, "interactive rebase in progress") != null);
         try std.testing.expect(read.merge and read.rebase_merge and read.interactive);

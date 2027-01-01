@@ -746,7 +746,7 @@ fn runScenario(gpa: Allocator, io: Io, seed: u64, crowded: bool) !void {
     expectSameMergeOf(gpa, io, &repo, "main", "topic", tips, .{}) catch |err| {
         std.debug.print("seed {d}\n", .{seed});
         {
-            const human = try repo.runInput(io, &.{ "merge-tree", "--write-tree", "--messages", "main", "topic" }, "");
+            const human = try repo.answer(io, &.{ "merge-tree", "--write-tree", "--messages", "main", "topic" }, "", &.{ 0, 1 });
             defer gpa.free(human);
             std.debug.print("human:\n{s}\n", .{human});
             const ver = try repo.run(io, &.{"version"});

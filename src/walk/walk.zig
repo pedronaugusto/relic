@@ -1986,7 +1986,7 @@ fn walkLikeRevList(gpa: Allocator, io: Io, seed: u64) !void {
             // A history the seed made without either branch has no pair.
             const xo = branches.names.get(x) orelse continue;
             const yo = branches.names.get(y) orelse continue;
-            const expected = try repo.runInput(io, &.{ "merge-base", "--all", x, y }, "");
+            const expected = try repo.answer(io, &.{ "merge-base", "--all", x, y }, "", &.{ 0, 1 });
             defer gpa.free(expected);
             // git's answer, the same whichever way this package reads the
             // history.

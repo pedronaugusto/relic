@@ -1037,7 +1037,10 @@ pub const Server = struct {
         });
         defer outcome.deinit(s.gpa);
         const output = outcome.stdout;
-        const split = std.mem.find(u8, output, "\r\n\r\n") orelse return error.MalformedCgiResponse;
+        const split = std.mem.find(u8, output, "\r\n\r\n") orelse {
+            std.debug.print("git http-backend answered nothing ({any}):\n{s}\n", .{ outcome.term, outcome.stderr });
+            return error.MalformedCgiResponse;
+        };
         var status: u16 = 200;
         var response_headers: std.ArrayList(http.Header) = .empty;
         var lines = std.mem.splitSequence(u8, output[0..split], "\r\n");

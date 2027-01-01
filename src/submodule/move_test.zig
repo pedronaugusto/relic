@@ -145,7 +145,7 @@ fn state(repo: *testgit.Repo) ![]u8 {
             try argv.appendSlice(gpa, args);
             var ran = try repo.capture(io, argv.items);
             defer ran.deinit(gpa);
-            try out.print(gpa, "{s} {s}: {d}\n{s}", .{ path, args[0], ran.code, ran.stdout });
+            try out.print(gpa, "{s} {s}: {d}\n{s}{s}", .{ path, args[0], ran.code, ran.stdout, ran.stderr });
         }
     }
     return out.toOwnedSlice(gpa);

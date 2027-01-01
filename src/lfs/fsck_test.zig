@@ -137,7 +137,7 @@ fn theirReport(gpa: std.mem.Allocator, io: Io, r: *testgit.Repo) ![]u8 {
     const root = root_buf[0..try r.dir.realPath(io, &root_buf)];
     var outcome = try program.run(gpa, io, .{ .environ = &r.isolated.? }, .{ .argv = &.{ "git", "lfs", "fsck", "--dry-run" }, .cwd = .{ .path = root } }, .{});
     defer outcome.deinit(gpa);
-    try testing.expect(!outcome.succeeded());
+    try testgit.expectRefusal(outcome.term, outcome.stderr);
     return std.mem.concat(gpa, u8, &.{ outcome.stdout, outcome.stderr });
 }
 

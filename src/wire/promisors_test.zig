@@ -80,6 +80,7 @@ test "a served repository advertises its promisor remotes as git's upload-pack d
     });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
+    try testgit.expectEnd(result.term, result.stderr, &.{0});
     const theirs = (try promisorLine(gpa, result.stdout)).?;
     defer gpa.free(theirs);
 
@@ -238,7 +239,7 @@ test "git 2.56, a request naming promisor-remote with no value ends the conversa
         .cwd = .{ .dir = .of(server.dir) },
     }, .{ .input = request.written() });
     defer theirs.deinit(gpa);
-    try testing.expect(!theirs.succeeded());
+    try testgit.expectRefusal(theirs.term, theirs.stderr);
     try testing.expectEqualStrings("", theirs.stdout);
     const complaint = theirs.stderr;
     try testing.expect(std.mem.find(u8, complaint, "promisor-remote capability requires an argument") != null);

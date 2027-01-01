@@ -206,11 +206,34 @@ const Pair = struct {
         p.gpa.free(out);
     }
 
-    const Pushed = struct { ok: bool, report: []u8, remote_lines: []u8 };
+    /// What a push said, and how the git that made it ended.
+    const Pushed = struct {
+        term: program.Term,
+        report: []u8,
+        remote_lines: []u8,
+        /// Everything on its standard error.
+        stderr: []u8,
+
+        fn deinit(pushed: *Pushed, allocator: Allocator) void {
+            allocator.free(pushed.report);
+            allocator.free(pushed.remote_lines);
+            allocator.free(pushed.stderr);
+            pushed.* = undefined;
+        }
+
+        fn same(a: *const Pushed, b: *const Pushed) bool {
+            return std.meta.eql(a.term, b.term) and std.mem.eql(u8, a.report, b.report) and std.mem.eql(u8, a.remote_lines, b.remote_lines);
+        }
+
+        fn print(pushed: *const Pushed, who: []const u8) void {
+            std.debug.print("{s} ({any}) reported:\n{s}and wrote on its standard error:\n{s}\n", .{ who, pushed.term, pushed.report, pushed.stderr });
+        }
+    };
 
     /// `git push --porcelain` from the source to `target`, through
-    /// relic's receive-pack when `ours`: whether it succeeded, the status
-    /// lines, and what the server said on `remote:` lines from the hooks.
+    /// relic's receive-pack when `ours`: how it ended, the status lines, what
+    /// the server said on `remote:` lines from the hooks, and all it wrote on
+    /// its standard error.
     fn push(p: *Pair, target: []const u8, ours: bool, args: []const []const u8) !Pushed {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(p.gpa);
@@ -222,8 +245,9 @@ const Pair = struct {
         defer p.gpa.free(url);
         try argv.append(p.gpa, url);
         try argv.appendSlice(p.gpa, args);
-        var outcome = try program.run(p.gpa, p.io, .{ .environ = &p.env }, .{ .argv = argv.items, .cwd = .{ .dir = .of(p.source.dir) } }, .{});
-        defer outcome.deinit(p.gpa);
+        const outcome = try program.run(p.gpa, p.io, .{ .environ = &p.env }, .{ .argv = argv.items, .cwd = .{ .dir = .of(p.source.dir) } }, .{});
+        defer p.gpa.free(outcome.stdout);
+        errdefer p.gpa.free(outcome.stderr);
         var report: std.ArrayList(u8) = .empty;
         errdefer report.deinit(p.gpa);
         var lines = std.mem.tokenizeScalar(u8, outcome.stdout, '\n');
@@ -237,7 +261,9 @@ const Pair = struct {
         while (err_lines.next()) |line| {
             if (std.mem.startsWith(u8, line, "remote: hook says") or std.mem.startsWith(u8, line, "remote: error:")) try remote.print(p.gpa, "{s}\n", .{std.mem.trimEnd(u8, line, " \r")});
         }
-        return .{ .ok = outcome.succeeded(), .report = try report.toOwnedSlice(p.gpa), .remote_lines = try remote.toOwnedSlice(p.gpa) };
+        const lines_kept = try report.toOwnedSlice(p.gpa);
+        errdefer p.gpa.free(lines_kept);
+        return .{ .term = outcome.term, .report = lines_kept, .remote_lines = try remote.toOwnedSlice(p.gpa), .stderr = outcome.stderr };
     }
 
     /// The same push to both, held to the same outcome.
@@ -251,19 +277,27 @@ const Pair = struct {
         defer p.gpa.free(their_path);
         const our_path = try std.mem.concat(p.gpa, u8, &.{ p.ours, suffix });
         defer p.gpa.free(our_path);
-        const theirs = try p.push(their_path, false, args);
-        defer p.gpa.free(theirs.report);
-        defer p.gpa.free(theirs.remote_lines);
-        const ours = try p.push(our_path, true, args);
-        defer p.gpa.free(ours.report);
-        defer p.gpa.free(ours.remote_lines);
-        testing.expectEqualStrings(theirs.report, ours.report) catch |err| {
-            std.debug.print("push {s}\n", .{args[args.len - 1]});
-            return err;
-        };
-        try expect.equal(theirs.ok, ours.ok);
-        try testing.expectEqualStrings(theirs.remote_lines, ours.remote_lines);
+        var theirs = try p.push(their_path, false, args);
+        defer theirs.deinit(p.gpa);
+        var ours = try p.push(our_path, true, args);
+        defer ours.deinit(p.gpa);
+        try expectSamePush(&theirs, &ours, args);
         try p.expectSame();
+    }
+
+    /// Both pushes said the same and ended the same. Where they did not, what
+    /// each said is printed whole; and a git whose own push ended in an error
+    /// with no ref reported, or by a signal, failed, and is no reference.
+    fn expectSamePush(theirs: *const Pushed, ours: *const Pushed, args: []const []const u8) !void {
+        if (theirs.same(ours)) return;
+        std.debug.print("push {s}\n", .{args[args.len - 1]});
+        theirs.print("git's side");
+        ours.print("relic's side");
+        if (theirs.report.len == 0) try testgit.expectEnd(theirs.term, theirs.stderr, &.{0});
+        if (theirs.term != .exited) try testgit.expectEnd(theirs.term, theirs.stderr, &.{});
+        try testing.expectEqualStrings(theirs.report, ours.report);
+        try expect.equal(theirs.term, ours.term);
+        try testing.expectEqualStrings(theirs.remote_lines, ours.remote_lines);
     }
 
     /// Both ended with the same refs, the same hook log and no quarantine
@@ -339,7 +373,7 @@ const Pair = struct {
         try argv.appendSlice(p.gpa, args);
         var outcome = try program.run(p.gpa, p.io, .{ .environ = &env }, .{ .argv = argv.items, .cwd = .{ .dir = .of(p.source.dir) } }, .{});
         defer outcome.deinit(p.gpa);
-        try testing.expect(outcome.succeeded());
+        try testgit.expectEnd(outcome.term, outcome.stderr, &.{0});
         var count: usize = 0;
         var lines = std.mem.tokenizeScalar(u8, outcome.stderr, '\n');
         while (lines.next()) |line| {
@@ -650,9 +684,9 @@ test "relic pushes to a repository on this machine through its receive-pack, hoo
     const who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1_700_000_000, .offset_minutes = 0 };
     // Without permission to run programs, a repository with hooks refuses.
     try expect.failure(error.RemoteHooksNotRun, push_mod.push(gpa, io, &repo, p.ours, .{ .means = testnet.means(null), .hooks = null, .who = who, .refspecs = &.{"main:refs/heads/main"} }));
-    const theirs = try p.push(p.theirs, false, &.{ "main:refs/heads/main", "main:refs/heads/declined" });
-    defer gpa.free(theirs.report);
-    defer gpa.free(theirs.remote_lines);
+    var theirs = try p.push(p.theirs, false, &.{ "main:refs/heads/main", "main:refs/heads/declined" });
+    defer theirs.deinit(gpa);
+    try testgit.expectEnd(theirs.term, theirs.stderr, &.{1});
     var outcome = try push_mod.push(gpa, io, &repo, p.ours, .{ .hooks = null, .who = who, .refspecs = &.{ "main:refs/heads/main", "main:refs/heads/declined" }, .means = .{ .programs = .{ .environ = &p.env }, .network = &testnet.network } });
     defer outcome.deinit();
     try expect.equal(@as(usize, 2), outcome.refs.len);
@@ -1077,10 +1111,9 @@ test "receive.autogc runs git's auto maintenance after a push, as git's receive-
     // Detached in git, so only ours is looked at once it is done.
     try p.gitBoth(&.{ "config", "maintenance.autoDetach", "true" });
     try testremote.addCommits(gpa, io, &p.source, 3, 1);
-    const pushed = try p.push(p.ours, true, &.{"main:refs/heads/main"});
-    defer gpa.free(pushed.report);
-    defer gpa.free(pushed.remote_lines);
-    try testing.expect(pushed.ok);
+    var pushed = try p.push(p.ours, true, &.{"main:refs/heads/main"});
+    defer pushed.deinit(gpa);
+    try testgit.expectEnd(pushed.term, pushed.stderr, &.{0});
     const again = try testremote.gitInputEnv(gpa, io, dir, &p.env, &.{ "count-objects", "-v" }, "", true);
     defer gpa.free(again);
     try testing.expect(std.mem.find(u8, again, "packs: 2\n") != null);
@@ -1104,14 +1137,11 @@ test "a push updating a symbolic ref and its target is taken once, or refused wh
     try p.gitBoth(&.{ "symbolic-ref", "refs/heads/loop-a", "refs/heads/loop-b" });
     try p.gitBoth(&.{ "symbolic-ref", "refs/heads/loop-b", "refs/heads/loop-a" });
     const args = [_][]const u8{ "main:refs/heads/loop-a", "main~1:refs/heads/side" };
-    const theirs = try p.push(p.theirs, false, &args);
-    defer gpa.free(theirs.report);
-    defer gpa.free(theirs.remote_lines);
-    const ours = try p.push(p.ours, true, &args);
-    defer gpa.free(ours.report);
-    defer gpa.free(ours.remote_lines);
-    try testing.expectEqualStrings(theirs.report, ours.report);
-    try testing.expectEqualStrings(theirs.remote_lines, ours.remote_lines);
+    var theirs = try p.push(p.theirs, false, &args);
+    defer theirs.deinit(gpa);
+    var ours = try p.push(p.ours, true, &args);
+    defer ours.deinit(gpa);
+    try Pair.expectSamePush(&theirs, &ours, &args);
     try p.gitBoth(&.{ "update-ref", "--no-deref", "-d", "refs/heads/loop-a" });
     try p.gitBoth(&.{ "update-ref", "--no-deref", "-d", "refs/heads/loop-b" });
     try p.expectSame();
@@ -1206,6 +1236,7 @@ test "the alternates' refs are shown as .have and fetched against as git's are, 
             const argv: []const []const u8 = if (ours) &.{ pair.helper, "--advertise-refs", pair.ours } else &.{ "git", "receive-pack", "--advertise-refs", pair.theirs };
             var outcome = try program.run(pair.gpa, pair.io, .{ .environ = &env }, .{ .argv = argv }, .{});
             defer outcome.deinit(pair.gpa);
+            try testgit.expectEnd(outcome.term, outcome.stderr, &.{0});
             var out: std.ArrayList(u8) = .empty;
             var it = std.mem.splitSequence(u8, outcome.stdout, " .have");
             _ = it.next();
@@ -1307,10 +1338,9 @@ test "a boundary is not taken where a ref written since the push came reaches it
     const hook = try gpa.print("#!/bin/sh\ngit update-ref refs/heads/beside {s}\n", .{edge});
     defer gpa.free(hook);
     try p.fileBoth("hooks/update", hook, 0o755);
-    const pushed = try p.push(p.ours, true, &.{"main:refs/heads/again"});
-    defer gpa.free(pushed.report);
-    defer gpa.free(pushed.remote_lines);
-    try testing.expect(pushed.ok);
+    var pushed = try p.push(p.ours, true, &.{"main:refs/heads/again"});
+    defer pushed.deinit(gpa);
+    try testgit.expectEnd(pushed.term, pushed.stderr, &.{0});
     var ours = try Io.Dir.cwd().openDir(io, p.ours, .{});
     defer ours.close(io);
     try expect.failure(error.FileNotFound, ours.access(io, "shallow", .{}));

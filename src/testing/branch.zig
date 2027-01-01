@@ -341,6 +341,7 @@ test "a branch a bisection started from is named with its worktree, as git 2.56'
         var ran = try repo.capture(io, &.{ "branch", "-d", name });
         repo.report_failures = true;
         defer ran.deinit(gpa);
+        try ran.expectEnd(&.{ 0, 1 });
         // git: "cannot delete branch '<name>' used by worktree at '<path>' for bisect"
         const marker = "' for bisect";
         const theirs: ?[]const u8 = if (std.mem.find(u8, ran.stderr, marker)) |end| blk: {

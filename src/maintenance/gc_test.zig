@@ -135,7 +135,8 @@ fn packInFormat(format: testgit.RefFormat) !void {
         try args.appendSlice(gpa, case.args);
         // git reports the dangling ref and packs the rest.
         var said = try theirs.capture(io, args.items);
-        said.deinit(gpa);
+        defer said.deinit(gpa);
+        try said.expectEnd(&.{0});
         var native = try repo_mod.Repository.open(gpa, io, ours.dir, .{});
         defer native.deinit(io);
         try gc.packRefs(io, &native, case.options);

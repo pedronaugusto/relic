@@ -788,12 +788,10 @@ fn gitFailure(gpa: Allocator, io: Io, dir: Io.Dir, env: *const std.process.Envir
     try argv.append(gpa, "git");
     try argv.appendSlice(gpa, &testgit.default_settings);
     try argv.appendSlice(gpa, args);
-    var outcome = try program.run(gpa, io, .{ .environ = env }, .{ .argv = argv.items, .cwd = .{ .dir = .of(dir) } }, .{});
+    const outcome = try program.run(gpa, io, .{ .environ = env }, .{ .argv = argv.items, .cwd = .{ .dir = .of(dir) } }, .{});
     gpa.free(outcome.stdout);
-    if (outcome.succeeded()) {
-        gpa.free(outcome.stderr);
-        return error.TestUnexpectedResult;
-    }
+    errdefer gpa.free(outcome.stderr);
+    try testgit.expectRefusal(outcome.term, outcome.stderr);
     return outcome.stderr;
 }
 
@@ -1927,7 +1925,7 @@ test "a push carried out whose answer was lost goes once more, and is told what 
                     .stderr = .capture,
                 }, .{});
                 defer ran.deinit(gpa);
-                try testing.expect(!ran.succeeded());
+                try testgit.expectRefusal(ran.term, ran.stderr);
                 theirs = try gpa.dupe(u8, ran.stdout);
             } else {
                 var repo = try repo_mod.Repository.open(gpa, io, source.dir, .{});
@@ -2420,6 +2418,7 @@ test "a remote's keywords come in colour as git push shows them, under color.rem
         try args.appendSlice(gpa, &.{ "push", "origin", git_ref });
         var pushed_git = try client.capture(io, args.items);
         defer pushed_git.deinit(gpa);
+        try pushed_git.expectEnd(&.{0});
         // `remote: ` and the eight spaces git clears a line with where the
         // output is not a terminal
         var theirs: std.ArrayList(u8) = .empty;

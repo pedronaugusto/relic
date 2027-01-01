@@ -178,6 +178,7 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
     try git.setConfig(io, "uploadarchive.allowUnreachable", "true");
     var theirs = try gitArchive(gpa, io, &git, path, null, &.{head});
     defer theirs.deinit(gpa);
+    try theirs.expectEnd(&.{0});
     var ours = try gitArchive(gpa, io, &git, path, helper, &.{head});
     defer ours.deinit(gpa);
     try expect.equal(@as(u8, 0), ours.code);
@@ -189,6 +190,7 @@ test "relic's upload-archive gives git's client what git's gives: archives, list
     defer elsewhere.deinit();
     var theirs_away = try gitArchive(gpa, io, &elsewhere, path, null, &.{"HEAD"});
     defer theirs_away.deinit(gpa);
+    try theirs_away.expectEnd(&.{0});
     var ours_away = try gitArchive(gpa, io, &elsewhere, path, helper, &.{"HEAD"});
     defer ours_away.deinit(gpa);
     try expect.equal(@as(u8, 0), ours_away.code);
@@ -231,6 +233,7 @@ test "relic's client takes git's archive, here and from git's upload-archive ove
         for (cases) |args| {
             var theirs = try gitArchive(gpa, io, &git, path, null, args);
             defer theirs.deinit(gpa);
+            try theirs.expectEnd(&.{0});
             var out: Io.Writer.Allocating = .init(gpa);
             defer out.deinit();
             try remote.fetch(gpa, io, &out.writer, .{ .url = url, .args = args }, .{

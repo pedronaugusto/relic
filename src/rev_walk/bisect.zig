@@ -1595,6 +1595,8 @@ const Twin = struct {
         try argv.appendSlice(gpa, args);
         var cap = try t.git.capture(io, argv.items);
         defer gpa.free(cap.stderr);
+        errdefer gpa.free(cap.stdout);
+        try cap.expectEnd(&.{0});
         // The `git show` after a first bad commit's line is left out, and
         // what `bisect run` prints after it kept.
         if (std.mem.find(u8, cap.stdout, " commit\ncommit ")) |at| {

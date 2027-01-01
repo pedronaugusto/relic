@@ -18,6 +18,7 @@ fn theirs(arena: std.mem.Allocator, git: *testgit.Repo, options: []const []const
     const args = try std.mem.concat(arena, []const u8, &.{ &.{ "fsck", "--no-progress" }, options });
     var ran = try git.capture(io, args);
     defer ran.deinit(gpa);
+    try ran.expectEnd(&.{0});
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, ran.stdout, '\n');
     while (it.next()) |line| {

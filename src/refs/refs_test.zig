@@ -211,6 +211,7 @@ test "a ref with a bad name is deleted by that name, as git deletes it, and an u
     // git finds nothing wrong left behind.
     var captured = try r.capture(io, &.{"for-each-ref"});
     defer captured.deinit(gpa);
+    try captured.expectEnd(&.{0});
     try std.testing.expectEqualStrings("", captured.stderr);
 }
 
@@ -513,6 +514,7 @@ test "a listing keeps what is no ref apart, as git's marks it broken, and shadow
     for (listing.entries) |entry| try ours.print(gpa, "{s}\n", .{entry.name});
     var captured = try r.capture(io, &.{ "for-each-ref", "--format=%(refname)" });
     defer captured.deinit(gpa);
+    try captured.expectEnd(&.{0});
     try std.testing.expectEqualStrings(captured.stdout, ours.items);
 
     const expected = [_]struct { name: []const u8, why: refs.Broken.Why }{
@@ -535,6 +537,7 @@ test "a listing keeps what is no ref apart, as git's marks it broken, and shadow
     try repo.refStore().deleteRefs(gpa, io, &.{ "refs/heads/a..b", "refs/heads/p..q", "refs/heads/zero" }, .{ .hooks = null });
     var after = try r.capture(io, &.{ "for-each-ref", "--format=%(refname)" });
     defer after.deinit(gpa);
+    try after.expectEnd(&.{0});
     try std.testing.expectEqualStrings("refs/heads/main\nrefs/heads/packed\nrefs/heads/side\n", after.stdout);
     for ([_][]const u8{ "a..b", "p..q", "zero" }) |gone| try std.testing.expect(std.mem.find(u8, after.stderr, gone) == null);
     try std.testing.expect(std.mem.find(u8, after.stderr, "refs/heads/garbage") != null);

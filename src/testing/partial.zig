@@ -399,6 +399,7 @@ test "paths that are not one file's change are refused by name" {
     try git.exec(io, &.{ "commit", "-q", "-am", "main" });
     var merge = try git.capture(io, &.{ "merge", "-q", "side" });
     defer merge.deinit(gpa);
+    try merge.expectEnd(&.{1});
     const head = try git.line(io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head);
     const link = try gpa.print("160000,{s},sub", .{head});

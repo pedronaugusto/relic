@@ -574,8 +574,14 @@ fn gitMergeFile(
         "-L",   options.labels.ours, "-L",     options.labels.base, "-L", options.labels.theirs,
         "ours", "ancestor",          "theirs",
     });
-    // A conflict is a non-zero exit, and the merged text is still printed.
-    return repo.runInput(io, argv.items, "");
+    // It exits with the number of conflicts, 127 for any more, and the
+    // merged text is still printed.
+    const conflicts: [128]u8 = comptime codes: {
+        var codes: [128]u8 = undefined;
+        for (&codes, 0..) |*code, n| code.* = n;
+        break :codes codes;
+    };
+    return repo.answer(io, argv.items, "", &conflicts);
 }
 
 test "blob conflicts match git merge-file in merge and diff3 styles" {
@@ -843,7 +849,7 @@ test "the content-merging tree merge writes the tree and the stages git merge-tr
 
     // `merge-tree` exits 1 on a conflicted merge; its output is what is
     // compared.
-    const git_stdout = try repo.runInput(io, &.{ "merge-tree", "--write-tree", "main", "theirs" }, "");
+    const git_stdout = try repo.answer(io, &.{ "merge-tree", "--write-tree", "main", "theirs" }, "", &.{ 0, 1 });
     defer gpa.free(git_stdout);
 
     const git_dir = try repo.gitDir(io);

@@ -718,6 +718,7 @@ fn heldIconvAsRecorded(part: u8) !void {
     // What the part is measured from, for a record made again: the git's
     // release as it names it (`2.56.1.windows.1`); it has no archive hash.
     const said = try testgit.run(a, io, .{ .argv = &.{ testgit.program(), "--version" }, .environ_map = &env });
+    try testgit.expectEnd(said.term, said.stderr, &.{0});
     const version_line = std.mem.trimEnd(u8, said.stdout, "\r\n");
     const release = if (std.mem.startsWith(u8, version_line, "git version ")) version_line["git version ".len..] else version_line;
     const source: [2][]const u8 = .{ try a.print("git-{s}", .{release}), "-" };

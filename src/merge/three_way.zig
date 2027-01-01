@@ -1507,6 +1507,8 @@ test "a merge asks a file marked skip-worktree for changes, and moves an unchang
         git.report_failures = false;
         var ran = try git.capture(io, &.{ "merge", "-q", "--no-commit", "side" });
         defer ran.deinit(gpa);
+        // 1 for the conflict, 2 for the private file in the way.
+        try ran.expectEnd(&.{if (private == null) 1 else 2});
 
         var blocked: Blocked = .{};
         if (mergeSide(gpa, io, &ours, false, &blocked)) |merged| {

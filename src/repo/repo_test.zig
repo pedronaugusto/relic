@@ -740,6 +740,7 @@ test "an includeIf gitdir:./ starts from the including file's directory, and -c 
     });
     defer gpa.free(said.stdout);
     defer gpa.free(said.stderr);
+    try testgit.expectEnd(said.term, said.stderr, &.{0});
     try std.testing.expectEqualStrings("probe.v yes\nprobe.w fromcmd\n", said.stdout);
 
     var repo = try repo_mod.Repository.open(gpa, io, work, .{
@@ -800,6 +801,7 @@ test "includeIf gitdir: and onbranch: globs hold where git's wildmatch says they
     });
     defer gpa.free(said.stdout);
     defer gpa.free(said.stderr);
+    try testgit.expectEnd(said.term, said.stderr, &.{0});
 
     var repo = try repo_mod.Repository.open(gpa, io, work, .{
         .user_config = .{ .global = .{ .dir = .of(home.dir), .sub_path = ".gitconfig" }, .home = home_path },
@@ -1531,11 +1533,13 @@ test "the person's own ignore and attributes files are read while no setting nam
             const ignored = try testgit.run(gpa, io, .{ .argv = &.{ testgit.program(), "check-ignore", "-q", path }, .cwd = .{ .dir = git.dir }, .environ_map = &env });
             defer gpa.free(ignored.stdout);
             defer gpa.free(ignored.stderr);
-            try expect.equal(ignored.term == .exited and ignored.term.exited == 0, rules.matchPath(path, .file).excluded);
+            try testgit.expectEnd(ignored.term, ignored.stderr, &.{ 0, 1 });
+            try expect.equal(ignored.term.exited == 0, rules.matchPath(path, .file).excluded);
         }
         const said = try testgit.run(gpa, io, .{ .argv = &.{ testgit.program(), "check-attr", "from", "a.secret" }, .cwd = .{ .dir = git.dir }, .environ_map = &env });
         defer gpa.free(said.stdout);
         defer gpa.free(said.stderr);
+        try testgit.expectEnd(said.term, said.stderr, &.{0});
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const ours = try attrs.lookup(arena.allocator(), "a.secret", .file);
@@ -2066,7 +2070,9 @@ test "config --unset-all, --add and --fixed-value leave each file as git's do, a
         try args.appendSlice(gpa, &.{ "config", "--file", "theirs" });
         try args.appendSlice(gpa, op.args);
         var ran = try git.capture(io, args.items);
-        ran.deinit(gpa);
+        defer ran.deinit(gpa);
+        // 5: nothing there to unset.
+        try ran.expectEnd(&.{ 0, 5 });
         _ = try config_write.editFile(gpa, io, git.dir, "ours", .global, .{}, &.{op.edit});
         const expected = try git.readFile(io, "theirs");
         defer gpa.free(expected);
@@ -2120,6 +2126,7 @@ fn migrationState(git: *testgit.Repo) ![]u8 {
     for ([_][]const u8{ "extensions.refstorage", "core.repositoryformatversion" }) |key| {
         var got = try git.capture(io, &.{ "config", "--get", key });
         defer got.deinit(gpa);
+        try got.expectEnd(&.{ 0, 1 });
         try out.print(gpa, "{s} = {s}", .{ key, got.stdout });
     }
     const packed_refs = git.readFile(io, ".git/packed-refs") catch |err| switch (err) {
