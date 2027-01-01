@@ -13,11 +13,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `submodule.isActive` takes an `Io` after the arena. Migration: pass it.
 - `archive.Error`, `clean.Error`, `commit.stash.Error`, `diff.Error`, `grep.Error`, `merge.rerere.Error`, `rev_walk.Error`, `submodule.Error`, `worktree.remove.Error` and `worktree.engine.Error`, and the errors that hold them, gain `PathspecWithoutAttributes`, `PathspecFileMissing` and what reading an attributes file can end in. Migration: add the names to a switch without an `else`; they are returned only for a pathspec with an `attr:` item.
 - `archive.Error` gains `PrefixHoldsNul`, for an `archive.Options.prefix` that holds a NUL, which was written into the names. Migration: add the name to a switch without an `else`.
-- `relic_lfs.transfer.writeBatchRequest` and `relic_lfs.transfer.writeBatchRequestOffering`, and `relic_lfs.locks.writeLockAnswer`, `relic_lfs.locks.writeListPage`, `relic_lfs.locks.writeVerifyPage` and `relic_lfs.locks.writeLockList`, take an arena before the writer, and can fail with `OutOfMemory`; `relic_lfs.locks.WriteAnswerError` gains it. Migration: pass the arena the answer or the request is made in.
+- `relic_lfs.transfer.writeBatchRequest` takes an arena before the writer and a `relic_lfs.transfer.BatchRequestOptions` last, and can fail with `OutOfMemory`. Migration: pass the arena the request is made in, and `.{ .ref = ref }` for the ref.
+- `relic_lfs.locks.writeLockAnswer`, `relic_lfs.locks.writeListPage`, `relic_lfs.locks.writeVerifyPage` and `relic_lfs.locks.writeLockList`, take an arena before the writer, and can fail with `OutOfMemory`; `relic_lfs.locks.WriteAnswerError` gains it. Migration: pass the arena the answer is made in.
 
 ### Added
 
 - `:(attr:…)` in a pathspec, as git reads it: a path is named where its attributes are as asked (`foo`, `-foo`, `!foo`, `foo=value`, several at once), alone or with a pattern and the other magic, and `builtin_objectmode` asks for a file's mode. Every command that takes paths as text has it. For a pathspec parsed by the caller there is `repo.Repository.parsePathspec`, which says with `repo.Repository.PathspecUse` what the paths are of; `repo.pathspec.parse` alone has no attributes to ask.
+
+### Removed
+
+- `relic_lfs.transfer.writeBatchRequestOffering`. Migration: `relic_lfs.transfer.writeBatchRequest` with `.{ .ref = ref, .transfers = transfers }`.
 
 ### Changed
 

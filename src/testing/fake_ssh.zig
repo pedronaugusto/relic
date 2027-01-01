@@ -290,7 +290,7 @@ fn teeStdin(io: Io, owned_pipe: conduit.OwnedFile, path: []const u8) void {
     var input_buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &input_buf);
     var pipe_buf: [8192]u8 = undefined;
-    var output = pipe.get().writerStreaming(io, &pipe_buf);
+    var output = pipe.borrow().writerStreaming(io, &pipe_buf);
     while (true) {
         input.interface.fillMore() catch break;
         const chunk = input.interface.buffered();

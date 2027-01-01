@@ -142,7 +142,7 @@ test "the patterns listed are the ones git-lfs lists" {
     const said = try t.lfs(&.{ "track", "--json" });
     defer gpa.free(said);
     const Said = struct { patterns: []const lfstrack.Entry };
-    const theirs = try strand.json.parse(Said, gpa, said, .{});
+    var theirs = try strand.json.parse(Said, gpa, said, .{});
     defer theirs.deinit();
 
     var ours = try lfstrack.list(gpa, io, &repo);

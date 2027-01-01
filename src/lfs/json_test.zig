@@ -248,7 +248,7 @@ test "a batch request is read as a server's Go reads tq.batchRequest" {
     const objects = [_]transfer.Object{.{ .oid = oid_e, .size = 7, .name = "x.bin" }};
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try transfer.writeBatchRequestOffering(arena.allocator(), &out.writer, .upload, &objects, "refs/heads/main", &.{"lfs-standalone-file"});
+    try transfer.writeBatchRequest(arena.allocator(), &out.writer, .upload, &objects, .{ .ref = "refs/heads/main", .transfers = &.{"lfs-standalone-file"} });
     const read = try transfer.parseBatchRequest(arena.allocator(), .init(out.written()));
     try testing.expectEqualStrings("upload", read.operation);
     try testing.expectEqualStrings("refs/heads/main", read.ref.?.name);

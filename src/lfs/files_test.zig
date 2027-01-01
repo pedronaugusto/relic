@@ -68,7 +68,7 @@ const Fixture = struct {
         defer gpa.free(whole);
         const said = try testlfs.git(gpa, f.io, f.r.dir, &f.r.isolated.?, whole, true);
         defer gpa.free(said);
-        const theirs = try strand.json.parse(struct { files: ?[]const Theirs = null }, gpa, said, .{});
+        var theirs = try strand.json.parse(struct { files: ?[]const Theirs = null }, gpa, said, .{});
         defer theirs.deinit();
         const want = theirs.value.files orelse &.{};
 
