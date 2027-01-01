@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const testing_io = @import("io.zig");
+const http = @import("http.zig");
 const expect = @import("shakedown").expect;
 const warp = @import("warp");
 const shakedown = @import("shakedown");
@@ -474,36 +475,24 @@ pub const HttpServer = struct {
     }
 
     fn serveConnection(s: *HttpServer, stream: Io.net.Stream) void {
-        defer stream.close(s.io);
-        s.handle(stream) catch {};
-    }
-
-    fn handle(s: *HttpServer, stream: Io.net.Stream) !void {
-        const io = s.io;
-        var read_buffer: [64 * 1024]u8 = undefined;
-        var write_buffer: [64 * 1024]u8 = undefined;
-        var reader = stream.reader(io, &read_buffer);
-        var writer = stream.writer(io, &write_buffer);
-        var server = std.http.Server.init(&reader.interface, &writer.interface);
         {
-            s.log_mutex.lockUncancelable(io);
-            defer s.log_mutex.unlock(io);
+            s.log_mutex.lockUncancelable(s.io);
+            defer s.log_mutex.unlock(s.io);
             s.connections += 1;
         }
-        var kept = false;
-        while (true) : (kept = true) {
-            var request = server.receiveHead() catch return;
-            if (kept and s.hangsUp()) {
-                if (s.options.hang_up == .at_once) return;
-                var nowhere: Io.Writer.Discarding = .init(&write_buffer);
-                server.out = &nowhere.writer;
-                return s.answer(&request);
-            }
-            s.answering(.one_more);
-            defer s.answering(.one_fewer);
-            try s.answer(&request);
-            if (!s.options.keep_alive) return;
+        http.serve(s.gpa, s.io, stream, s);
+    }
+
+    /// What `http.serve` asks for each request.
+    pub fn answer(s: *HttpServer, exchange: *http.Exchange) !void {
+        if (exchange.earlier != 0 and s.hangsUp()) {
+            if (s.options.hang_up == .at_once) return exchange.hangUp();
+            exchange.lost = true;
+            return s.carryOut(exchange);
         }
+        s.answering(.one_more);
+        defer s.answering(.one_fewer);
+        return s.carryOut(exchange);
     }
 
     /// What git's HTTP backend does for upload-pack, with `program` as the
@@ -513,7 +502,7 @@ pub const HttpServer = struct {
     fn serveUploadPack(
         s: *HttpServer,
         arena: Allocator,
-        request: *std.http.Server.Request,
+        exchange: *http.Exchange,
         program_path: []const u8,
         path: []const u8,
         body: []const u8,
@@ -545,9 +534,9 @@ pub const HttpServer = struct {
         if (info_refs and !v2) try answer_bytes.appendSlice(arena, "001e# service=git-upload-pack\n0000");
         try answer_bytes.appendSlice(arena, outcome.stdout);
         const content_type = if (info_refs) "application/x-git-upload-pack-advertisement" else "application/x-git-upload-pack-result";
-        try request.respond(answer_bytes.items, .{
+        try exchange.respond(answer_bytes.items, .{
             .keep_alive = s.options.keep_alive,
-            .extra_headers = &.{.{ .name = "Content-Type", .value = content_type }},
+            .headers = &.{.{ .name = "Content-Type", .value = content_type }},
         });
     }
 
@@ -569,13 +558,13 @@ pub const HttpServer = struct {
         return true;
     }
 
-    fn serveFile(s: *HttpServer, arena: Allocator, request: *std.http.Server.Request, sub_path: []const u8) !void {
+    fn serveFile(s: *HttpServer, arena: Allocator, exchange: *http.Exchange, sub_path: []const u8) !void {
         const full = try std.Io.Dir.path.join(arena, &.{ s.root, sub_path });
         const kept_back = s.options.absent != null and std.mem.endsWith(u8, sub_path, "/HEAD");
         const read: ?[]u8 = if (kept_back) null else Io.Dir.cwd().readFileAlloc(s.io, full, arena, .limited(1 << 30)) catch null;
         const data = read orelse
-            return request.respond("", .{ .status = s.options.absent orelse .not_found, .keep_alive = s.options.keep_alive });
-        return request.respond(data, .{ .keep_alive = s.options.keep_alive });
+            return exchange.respond("", .{ .status = s.options.absent orelse .not_found, .keep_alive = s.options.keep_alive });
+        return exchange.respond(data, .{ .keep_alive = s.options.keep_alive });
     }
 
     fn logCookie(s: *HttpServer, value: []const u8) !void {
@@ -596,10 +585,10 @@ pub const HttpServer = struct {
     const Refused = enum { no, rate_limited, failed };
 
     /// Log a request, and say whether it is answered 429 or 500.
-    fn logRequest(s: *HttpServer, method: std.http.Method, target: []const u8, auth: bool, gzip: bool) !Refused {
+    fn logRequest(s: *HttpServer, method: []const u8, target: []const u8, auth: bool, gzip: bool) !Refused {
         s.log_mutex.lockUncancelable(s.io);
         defer s.log_mutex.unlock(s.io);
-        try s.log.print(s.gpa, "{s} {s} {s}{s}\n", .{ @tagName(method), target, if (auth) "auth" else "-", if (gzip) " gzip" else "" });
+        try s.log.print(s.gpa, "{s} {s} {s}{s}\n", .{ method, target, if (auth) "auth" else "-", if (gzip) " gzip" else "" });
         const path = target[0 .. std.mem.findScalar(u8, target, '?') orelse target.len];
         if (!std.mem.endsWith(u8, path, "/info/refs")) return .no;
         const repository = path[1 .. path.len - "/info/refs".len];
@@ -614,10 +603,10 @@ pub const HttpServer = struct {
     }
 
     /// A 429, with the `Retry-After` the options give, or a 500.
-    fn respondRefused(s: *HttpServer, request: *std.http.Server.Request, refused: Refused) !void {
-        if (refused == .failed) return request.respond("", .{ .status = .internal_server_error, .keep_alive = s.options.keep_alive });
+    fn respondRefused(s: *HttpServer, exchange: *http.Exchange, refused: Refused) !void {
+        if (refused == .failed) return exchange.respond("", .{ .status = .internal_server_error, .keep_alive = s.options.keep_alive });
         const after: []const std.http.Header = if (s.options.rate_limit.?.retry_after) |v| &.{.{ .name = "Retry-After", .value = v }} else &.{};
-        return request.respond("", .{ .status = .too_many_requests, .keep_alive = s.options.keep_alive, .extra_headers = after });
+        return exchange.respond("", .{ .status = .too_many_requests, .keep_alive = s.options.keep_alive, .headers = after });
     }
 
     /// Where a `GET` of `path` is redirected, or `null`: `/moved/<rest>`
@@ -633,42 +622,36 @@ pub const HttpServer = struct {
         return null;
     }
 
-    fn answer(s: *HttpServer, request: *std.http.Server.Request) !void {
+    fn carryOut(s: *HttpServer, exchange: *http.Exchange) !void {
         const io = s.io;
         const gpa = s.gpa;
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const method = request.head.method;
-        const target = try arena.dupe(u8, request.head.target);
-        var git_protocol: ?[]const u8 = null;
-        var authorization: ?[]const u8 = null;
-        var content_type: ?[]const u8 = null;
-        var content_encoding: ?[]const u8 = null;
-        var headers = request.iterateHeaders();
-        while (headers.next()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "git-protocol")) git_protocol = try arena.dupe(u8, header.value);
-            if (std.ascii.eqlIgnoreCase(header.name, "authorization")) authorization = try arena.dupe(u8, header.value);
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) content_type = try arena.dupe(u8, header.value);
-            if (std.ascii.eqlIgnoreCase(header.name, "content-encoding")) content_encoding = try arena.dupe(u8, header.value);
-            if (std.ascii.eqlIgnoreCase(header.name, "cookie")) try s.logCookie(header.value);
-        }
-        const refused = try s.logRequest(method, target, authorization != null, content_encoding != null);
-        if (refused != .no) return s.respondRefused(request, refused);
+        const request = exchange.request;
+        const target = request.target;
+        const git_protocol = request.headers.get("git-protocol");
+        const authorization = request.headers.get("authorization");
+        const content_type = request.headers.get("content-type");
+        const content_encoding = request.headers.get("content-encoding");
+        var cookies = request.headers.values("cookie");
+        while (cookies.next()) |cookie| try s.logCookie(cookie);
+        const refused = try s.logRequest(request.method.name, target, authorization != null, content_encoding != null);
+        if (refused != .no) return s.respondRefused(exchange, refused);
 
         const question = std.mem.findScalar(u8, target, '?');
         const path = target[0 .. question orelse target.len];
         const query = if (question) |q| target[q + 1 ..] else "";
 
-        if (method == .GET) if (try s.redirectFor(arena, path, query)) |location| {
-            return request.respond("", .{ .status = .found, .keep_alive = s.options.keep_alive, .extra_headers = &.{.{ .name = "Location", .value = location }} });
+        if (exchange.is(.get)) if (try s.redirectFor(arena, path, query)) |location| {
+            return exchange.respond("", .{ .status = .found, .keep_alive = s.options.keep_alive, .headers = &.{.{ .name = "Location", .value = location }} });
         };
-        if (s.options.files and method == .GET and std.mem.startsWith(u8, path, "/files/")) return s.serveFile(arena, request, path["/files/".len..]);
+        if (s.options.files and exchange.is(.get) and std.mem.startsWith(u8, path, "/files/")) return s.serveFile(arena, exchange, path["/files/".len..]);
         const stored = hostedAsIs(path) or (s.options.stored_packs and std.mem.endsWith(u8, path, "/objects/info/packs"));
-        if (s.options.static and !s.options.static_backend and method == .GET and stored) return s.serveFile(arena, request, path[1..]);
+        if (s.options.static and !s.options.static_backend and exchange.is(.get) and stored) return s.serveFile(arena, exchange, path[1..]);
 
         var remote_user: ?[]const u8 = null;
-        if (s.options.basic_auth) |auth| if (method == .POST or !s.options.post_auth_only) {
+        if (s.options.basic_auth) |auth| if (exchange.is(.post) or !s.options.post_auth_only) {
             const expected_plain = try arena.print("{s}:{s}", .{ auth.user, auth.password });
             const encoder = std.base64.standard.Encoder;
             const expected = try arena.alloc(u8, "Basic ".len + encoder.calcSize(expected_plain.len));
@@ -686,23 +669,18 @@ pub const HttpServer = struct {
                 try challenge.append(arena, basic);
                 if (s.options.bearer != null) try challenge.append(arena, bearer);
                 if (s.options.refusal_text != null) try challenge.append(arena, plain);
-                return request.respond(s.options.refusal_text orelse "", .{ .status = .unauthorized, .keep_alive = s.options.keep_alive, .extra_headers = challenge.items });
+                return exchange.respond(s.options.refusal_text orelse "", .{ .status = .unauthorized, .keep_alive = s.options.keep_alive, .headers = challenge.items });
             }
             remote_user = auth.user;
         };
 
-        var body: []const u8 = "";
-        if (method == .POST) {
-            var body_buffer: [8192]u8 = undefined;
-            const body_reader = try request.readerExpectContinue(&body_buffer);
-            body = try body_reader.allocRemaining(arena, .limited(1 << 30));
-        }
+        const body: []const u8 = if (exchange.is(.post)) try exchange.body(arena) else "";
 
         if (s.options.upload_pack) |program_path| {
             if ((std.mem.endsWith(u8, path, "/info/refs") and std.mem.eql(u8, query, "service=git-upload-pack")) or
                 std.mem.endsWith(u8, path, "/git-upload-pack"))
             {
-                return s.serveUploadPack(arena, request, program_path, path, body, git_protocol, content_encoding);
+                return s.serveUploadPack(arena, exchange, program_path, path, body, git_protocol, content_encoding);
             }
         }
 
@@ -710,12 +688,12 @@ pub const HttpServer = struct {
         try cgi_env.put("GIT_PROJECT_ROOT", s.root);
         try cgi_env.put("GIT_HTTP_EXPORT_ALL", "1");
         try cgi_env.put("PATH_INFO", path);
-        try cgi_env.put("REQUEST_METHOD", @tagName(method));
+        try cgi_env.put("REQUEST_METHOD", request.method.name);
         try cgi_env.put("QUERY_STRING", if (s.options.static) "" else query);
         try cgi_env.put("REMOTE_ADDR", "127.0.0.1");
         if (content_type) |ct| try cgi_env.put("CONTENT_TYPE", ct);
         if (content_encoding) |ce| try cgi_env.put("HTTP_CONTENT_ENCODING", ce);
-        if (method == .POST) try cgi_env.put("CONTENT_LENGTH", try arena.print("{d}", .{body.len}));
+        if (exchange.is(.post)) try cgi_env.put("CONTENT_LENGTH", try arena.print("{d}", .{body.len}));
         if (s.options.protocol_v2) {
             if (git_protocol) |value| try cgi_env.put("GIT_PROTOCOL", value);
         }
@@ -748,11 +726,11 @@ pub const HttpServer = struct {
             } else try response_headers.append(arena, .{ .name = name, .value = value });
         }
         if (s.options.set_cookie) |cookie| try response_headers.append(arena, .{ .name = "Set-Cookie", .value = cookie });
-        if (method == .POST) if (s.options.stall) |wait| try io.sleep(wait, .awake);
-        try request.respond(output[split + 4 ..], .{
+        if (exchange.is(.post)) if (s.options.stall) |wait| try io.sleep(wait, .awake);
+        try exchange.respond(output[split + 4 ..], .{
             .status = @fromBackingInt(@intCast(status)),
             .keep_alive = s.options.keep_alive,
-            .extra_headers = response_headers.items,
+            .headers = response_headers.items,
         });
     }
 };

@@ -18,33 +18,35 @@ const smart_http = @import("smart_http.zig");
 const testgit = @import("../testing/git.zig");
 const testlfs = @import("../testing/lfs.zig");
 const testnet = @import("../testing/net.zig");
+const testhttp = @import("../testing/http.zig");
+const Exchange = testhttp.Exchange;
 const url_mod = @import("url.zig");
 
 const test_who: object.Signature = .{ .name = "F", .email = "f@example.com", .when_secs = 1, .offset_minutes = 0 };
 
-/// An HTTP/1.1 server on 127.0.0.1 that answers every request as `answer`
+/// An HTTP/1.1 server on 127.0.0.1 that answers every request as `script`
 /// does, each connection served on its own.
 const Scripted = struct {
     gpa: Allocator,
     io: Io,
     listener: Io.net.Server,
     port: u16,
-    answer: *const Answer,
+    script: *const Answer,
     /// How many bytes of the bodies `pour` writes the connections took.
     poured: std.atomic.Value(usize) = .init(0),
     task: Io.Future(void) = undefined,
     handlers: Io.Group = .init,
     stopping: std.atomic.Value(bool) = .init(false),
 
-    const Answer = fn (s: *Scripted, request: *std.http.Server.Request) anyerror!void;
+    const Answer = fn (s: *Scripted, exchange: *Exchange) anyerror!void;
 
-    fn start(gpa: Allocator, io: Io, answer: *const Answer) !*Scripted {
+    fn start(gpa: Allocator, io: Io, script: *const Answer) !*Scripted {
         const s = try gpa.create(Scripted);
         errdefer gpa.destroy(s);
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
         var listener = try address.listen(io, .{});
         errdefer listener.deinit(io);
-        s.* = .{ .gpa = gpa, .io = io, .listener = listener, .port = listener.socket.address.getPort(), .answer = answer };
+        s.* = .{ .gpa = gpa, .io = io, .listener = listener, .port = listener.socket.address.getPort(), .script = script };
         s.task = io.concurrent(serve, .{s}) catch return error.SkipZigTest;
         return s;
     }
@@ -75,37 +77,23 @@ const Scripted = struct {
     }
 
     fn serveConnection(s: *Scripted, stream: Io.net.Stream) void {
-        defer stream.close(s.io);
-        // A client that hangs up ends its connection's service.
-        s.handle(stream) catch {};
+        testhttp.serve(s.gpa, s.io, stream, s);
     }
 
-    fn handle(s: *Scripted, stream: Io.net.Stream) !void {
-        var read_buffer: [16 * 1024]u8 = undefined;
-        var write_buffer: [16 * 1024]u8 = undefined;
-        var reader = stream.reader(s.io, &read_buffer);
-        var writer = stream.writer(s.io, &write_buffer);
-        var server = std.http.Server.init(&reader.interface, &writer.interface);
-        while (true) {
-            var request = server.receiveHead() catch return;
-            try s.answer(s, &request);
-        }
+    /// What `testhttp.serve` asks for each request.
+    pub fn answer(s: *Scripted, exchange: *Exchange) anyerror!void {
+        return s.script(s, exchange);
     }
 
     /// Answer with `poured_whole` bytes, more than a connection holds, as
     /// far as the client takes them.
-    fn pour(s: *Scripted, request: *std.http.Server.Request, status: std.http.Status, content_type: []const u8) !void {
-        var buffer: [1024]u8 = undefined;
-        var body = try request.respondStreaming(&buffer, .{ .respond_options = .{
-            .status = status,
-            .extra_headers = &.{.{ .name = "Content-Type", .value = content_type }},
-        } });
+    fn pour(s: *Scripted, exchange: *Exchange, status: std.http.Status, content_type: []const u8) !void {
+        const body = try exchange.streaming(.{ .status = status, .headers = &.{.{ .name = "Content-Type", .value = content_type }} });
         const block: [16 * 1024]u8 = @splat('x');
         while (s.poured.load(.monotonic) < poured_whole) {
-            try body.writer.writeAll(&block);
+            try body.writeAll(&block);
             _ = s.poured.fetchAdd(block.len, .monotonic);
         }
-        try body.end();
     }
 
     const poured_whole = 64 << 20;
@@ -113,11 +101,9 @@ const Scripted = struct {
     /// Answer once `before` bytes of the request's body came, and read no
     /// more of it: the connection stays open until the test ends, or for ten
     /// seconds, so a client that goes on sending waits for all of them.
-    fn answerEarly(s: *Scripted, request: *std.http.Server.Request, before: usize, status: std.http.Status, headers: []const std.http.Header, text: []const u8) !void {
-        var buffer: [4096]u8 = undefined;
-        const body = try request.readerExpectContinue(&buffer);
-        try body.discardAll(before);
-        try request.respond(text, .{ .status = status, .keep_alive = false, .extra_headers = headers });
+    fn answerEarly(s: *Scripted, exchange: *Exchange, before: usize, status: std.http.Status, headers: []const std.http.Header, text: []const u8) !void {
+        try exchange.request.reader(s.io).discardAll(before);
+        try exchange.respond(text, .{ .status = status, .keep_alive = false, .headers = headers });
         try s.io.sleep(.fromSeconds(10), .awake);
         return error.AnsweredEarly;
     }
@@ -127,26 +113,24 @@ const Scripted = struct {
 /// before it sends anything to keep: its advertisement, and the lone flush
 /// that asks about a credential. False for the push itself, which is the
 /// test's to answer.
-fn beforePush(request: *std.http.Server.Request) !bool {
-    if (request.head.method == .GET) {
-        try request.respond("001f# service=git-receive-pack\n0000" ++
+fn beforePush(exchange: *Exchange) !bool {
+    if (exchange.is(.get)) {
+        try exchange.respond("001f# service=git-receive-pack\n0000" ++
             "004b0000000000000000000000000000000000000000 capabilities^{}\x00report-status\n0000", .{
-            .extra_headers = &.{.{ .name = "Content-Type", .value = "application/x-git-receive-pack-advertisement" }},
+            .headers = &.{.{ .name = "Content-Type", .value = "application/x-git-receive-pack-advertisement" }},
         });
         return true;
     }
-    if (request.head.content_length != 4) return false;
-    try request.respond("", .{ .extra_headers = &.{receive_pack_result} });
+    if (exchange.request.length() != 4) return false;
+    try exchange.respond("", .{ .headers = &.{receive_pack_result} });
     return true;
 }
 
 const receive_pack_result: std.http.Header = .{ .name = "Content-Type", .value = "application/x-git-receive-pack-result" };
 const basic_challenge: std.http.Header = .{ .name = "WWW-Authenticate", .value = "Basic realm=\"relic\"" };
 
-fn carriesCredential(request: *const std.http.Server.Request) bool {
-    var headers = request.iterateHeaders();
-    while (headers.next()) |header| if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return true;
-    return false;
+fn carriesCredential(exchange: *const Exchange) bool {
+    return exchange.request.headers.get("authorization") != null;
 }
 
 /// A repository whose `main` holds `size` bytes that do not compress, its
@@ -169,8 +153,8 @@ test "a transfer whose caller stops taking it ends at once, the rest of its body
     const gpa = testing.allocator;
     const io = testing.io;
     const server = try Scripted.start(gpa, io, struct {
-        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
-            return s.pour(request, .ok, "application/octet-stream");
+        fn answer(s: *Scripted, exchange: *Exchange) anyerror!void {
+            return s.pour(exchange, .ok, "application/octet-stream");
         }
     }.answer);
     defer server.stop();
@@ -187,8 +171,8 @@ test "a refusal's text is read to 4 KiB, however long the server goes on" {
     const gpa = testing.allocator;
     const io = testing.io;
     const server = try Scripted.start(gpa, io, struct {
-        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
-            return s.pour(request, .forbidden, "text/plain; charset=utf-8");
+        fn answer(s: *Scripted, exchange: *Exchange) anyerror!void {
+            return s.pour(exchange, .forbidden, "text/plain; charset=utf-8");
         }
     }.answer);
     defer server.stop();
@@ -206,10 +190,10 @@ test "a redirect to a path whose query names a URL stays on its host" {
     const gpa = testing.allocator;
     const io = testing.io;
     const server = try Scripted.start(gpa, io, struct {
-        fn answer(_: *Scripted, request: *std.http.Server.Request) anyerror!void {
+        fn answer(_: *Scripted, exchange: *Exchange) anyerror!void {
             const location: std.http.Header = .{ .name = "Location", .value = "/there?from=http://elsewhere.invalid/" };
-            if (std.mem.eql(u8, request.head.target, "/file")) return request.respond("", .{ .status = .found, .extra_headers = &.{location} });
-            return request.respond("found", .{});
+            if (std.mem.eql(u8, exchange.request.target, "/file")) return exchange.respond("", .{ .status = .found, .headers = &.{location} });
+            return exchange.respond("found", .{});
         }
     }.answer);
     defer server.stop();
@@ -227,10 +211,10 @@ test "the words an HTTP server fails the first request with are the caller's to 
     const gpa = testing.allocator;
     const io = testing.io;
     const server = try Scripted.start(gpa, io, struct {
-        fn answer(_: *Scripted, request: *std.http.Server.Request) anyerror!void {
+        fn answer(_: *Scripted, exchange: *Exchange) anyerror!void {
             const plain: std.http.Header = .{ .name = "Content-Type", .value = "text/plain" };
-            const said: []const std.http.Header = if (std.mem.startsWith(u8, request.head.target, "/told.git/")) &.{plain} else &.{};
-            return request.respond("down until noon\n", .{ .status = .service_unavailable, .extra_headers = said });
+            const said: []const std.http.Header = if (std.mem.startsWith(u8, exchange.request.target, "/told.git/")) &.{plain} else &.{};
+            return exchange.respond("down until noon\n", .{ .status = .service_unavailable, .headers = said });
         }
     }.answer);
     defer server.stop();
@@ -256,11 +240,11 @@ test "a push the server refuses before the pack is whole ends with the server's 
     const gpa = testing.allocator;
     const io = testing.io;
     const server = try Scripted.start(gpa, io, struct {
-        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
-            if (try beforePush(request)) return;
-            const told = std.mem.startsWith(u8, request.head.target, "/told.git/");
+        fn answer(s: *Scripted, exchange: *Exchange) anyerror!void {
+            if (try beforePush(exchange)) return;
+            const told = std.mem.startsWith(u8, exchange.request.target, "/told.git/");
             const plain: std.http.Header = .{ .name = "Content-Type", .value = "text/plain" };
-            return s.answerEarly(request, 1 << 20, .payload_too_large, &.{plain}, if (told) "the pack is over the limit\n" else "");
+            return s.answerEarly(exchange, 1 << 20, .payload_too_large, &.{plain}, if (told) "the pack is over the limit\n" else "");
         }
     }.answer);
     defer server.stop();
@@ -287,10 +271,10 @@ test "a push asked for a credential before its pack is whole is sent again with 
     const gpa = testing.allocator;
     const io = testing.io;
     const server = try Scripted.start(gpa, io, struct {
-        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
-            if (try beforePush(request)) return;
-            if (!carriesCredential(request)) return s.answerEarly(request, 100 << 10, .unauthorized, &.{basic_challenge}, "");
-            return request.respond("000eunpack ok\n0017ok refs/heads/main\n0000", .{ .extra_headers = &.{receive_pack_result} });
+        fn answer(s: *Scripted, exchange: *Exchange) anyerror!void {
+            if (try beforePush(exchange)) return;
+            if (!carriesCredential(exchange)) return s.answerEarly(exchange, 100 << 10, .unauthorized, &.{basic_challenge}, "");
+            return exchange.respond("000eunpack ok\n0017ok refs/heads/main\n0000", .{ .headers = &.{receive_pack_result} });
         }
     }.answer);
     defer server.stop();
@@ -321,11 +305,11 @@ test "a credential the pack itself is refused with is erased, as git erases it" 
     const gpa = testing.allocator;
     const io = testing.io;
     const server = try Scripted.start(gpa, io, struct {
-        fn answer(s: *Scripted, request: *std.http.Server.Request) anyerror!void {
+        fn answer(s: *Scripted, exchange: *Exchange) anyerror!void {
             // The lone flush is taken with a credential, the push is not.
-            if (request.head.method == .POST and !carriesCredential(request)) return request.respond("", .{ .status = .unauthorized, .extra_headers = &.{basic_challenge} });
-            if (try beforePush(request)) return;
-            return s.answerEarly(request, 1 << 20, .unauthorized, &.{basic_challenge}, "");
+            if (exchange.is(.post) and !carriesCredential(exchange)) return exchange.respond("", .{ .status = .unauthorized, .headers = &.{basic_challenge} });
+            if (try beforePush(exchange)) return;
+            return s.answerEarly(exchange, 1 << 20, .unauthorized, &.{basic_challenge}, "");
         }
     }.answer);
     defer server.stop();

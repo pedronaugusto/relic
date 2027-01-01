@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const testing_io = @import("io.zig");
+const http = @import("http.zig");
 const expect = @import("shakedown").expect;
 const warp = @import("warp");
 const strand = @import("strand");
@@ -25,12 +26,12 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
-const http = std.http;
 
 const core = @import("relic_core");
 const program = core.process.program;
 const testgit = @import("git.zig");
 const testremote = @import("remote.zig");
+const uplink = @import("uplink");
 const lfsapi = @import("../lfs/api.zig");
 const byte_order = @import("../text.zig").order;
 
@@ -223,9 +224,10 @@ pub const Server = struct {
         stage: Stage = .head,
         since: Io.Timestamp,
         said: bool = false,
-        method: http.Method = .GET,
-        target_buffer: [120]u8 = undefined,
-        target_len: usize = 0,
+        /// The method and the target asked for, as far as they fit: the
+        /// request itself is gone before the connection is.
+        asked_buffer: [128]u8 = undefined,
+        asked_len: usize = 0,
 
         /// What it is waiting on.
         const Stage = enum { head, body, answer, git, close };
@@ -313,8 +315,8 @@ pub const Server = struct {
             for (s.connections.items) |c| {
                 if (c.said or c.since.durationTo(now).nanoseconds < still.connection.nanoseconds) continue;
                 c.said = true;
-                std.debug.print("the LFS server on port {d}: a connection has waited {d}s on its {t}: {t} {s}\n", .{
-                    s.port, c.since.durationTo(now).toSeconds(), c.stage, c.method, c.target_buffer[0..c.target_len],
+                std.debug.print("the LFS server on port {d}: a connection has waited {d}s on its {t}: {s}\n", .{
+                    s.port, c.since.durationTo(now).toSeconds(), c.stage, c.asked_buffer[0..c.asked_len],
                 });
             }
             if (s.moved.durationTo(now).nanoseconds < still.server.nanoseconds) continue;
@@ -542,10 +544,10 @@ pub const Server = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    fn logObject(s: *Server, method: http.Method, oid: []const u8, name: []const u8, value: ?[]const u8) !void {
+    fn logObject(s: *Server, method: []const u8, oid: []const u8, name: []const u8, value: ?[]const u8) !void {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        try s.object_log.print(s.gpa, "{s} {s} {s}={s}\n", .{ @tagName(method), oid, name, value orelse "-" });
+        try s.object_log.print(s.gpa, "{s} {s} {s}={s}\n", .{ method, oid, name, value orelse "-" });
     }
 
     fn serve(s: *Server) void {
@@ -562,10 +564,19 @@ pub const Server = struct {
         // Without room to list it, it is served all the same.
         const listed = s.list(&c);
         defer if (listed) s.unlist(&c);
-        defer stream.close(s.io);
-        s.handle(&c, stream) catch {};
+        http.serve(s.gpa, s.io, stream, Serving{ .server = s, .connection = &c });
         s.step(&c, .close);
     }
+
+    /// What `http.serve` asks for a connection's request.
+    const Serving = struct {
+        server: *Server,
+        connection: *Connection,
+
+        pub fn answer(on: Serving, exchange: *http.Exchange) !void {
+            return on.server.carryOut(on.connection, exchange);
+        }
+    };
 
     fn list(s: *Server, c: *Connection) bool {
         s.mutex.lockUncancelable(s.io);
@@ -605,70 +616,56 @@ pub const Server = struct {
         return null;
     }
 
-    fn handle(s: *Server, c: *Connection, stream: Io.net.Stream) !void {
+    fn carryOut(s: *Server, c: *Connection, exchange: *http.Exchange) !void {
         const io = s.io;
-        const gpa = s.gpa;
-        var read_buffer: [64 * 1024]u8 = undefined;
-        var write_buffer: [64 * 1024]u8 = undefined;
-        var reader = stream.reader(io, &read_buffer);
-        var writer = stream.writer(io, &write_buffer);
-        var server = http.Server.init(&reader.interface, &writer.interface);
-        var request = try server.receiveHead();
-
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const method = request.head.method;
-        c.method = method;
-        c.target_len = @min(request.head.target.len, c.target_buffer.len);
-        @memcpy(c.target_buffer[0..c.target_len], request.head.target[0..c.target_len]);
+        const request = exchange.request;
+        const method = request.method.name;
+        var asked: Io.Writer = .fixed(&c.asked_buffer);
+        asked.print("{s} {s}", .{ method, request.target }) catch {};
+        c.asked_len = asked.end;
         s.step(c, .body);
         // A request a client sent through this server as its proxy names
         // the whole URL; the host it was for is noted in the log.
-        var target = try arena.dupe(u8, request.head.target);
+        var target = request.target;
         var proxied_for: ?[]const u8 = null;
         if (std.mem.startsWith(u8, target, "http://")) {
             const slash = std.mem.findScalarPos(u8, target, "http://".len, '/') orelse target.len;
             proxied_for = target["http://".len..slash];
             target = target[slash..];
         }
-        const headers: RequestHeaders = try .read(arena, &request);
+        const headers: RequestHeaders = .read(request);
         const question = std.mem.findScalar(u8, target, '?');
         const path = target[0 .. question orelse target.len];
         const query = if (question) |q| target[q + 1 ..] else "";
 
-        if (method == .PUT) if (s.takeEarlyFault()) |f| {
-            var early_buffer: [4096]u8 = undefined;
-            const early = try request.readerExpectContinue(&early_buffer);
-            try early.discardAll(f.after.?);
-            try respondFault(&request, f);
+        if (exchange.is(.put)) if (s.takeEarlyFault()) |f| {
+            try request.reader(io).discardAll(f.after.?);
+            try respondFault(exchange, f);
             // Until the server stops, or long enough that a client that goes
             // on sending is seen to wait.
             return io.sleep(.fromSeconds(10), .awake);
         };
-        var body: []const u8 = "";
-        if (method == .POST or method == .PUT) {
-            var body_buffer: [8192]u8 = undefined;
-            const body_reader = try request.readerExpectContinue(&body_buffer);
-            body = try body_reader.allocRemaining(arena, .limited(1 << 30));
-        }
+        const body: []const u8 = if (exchange.is(.post) or exchange.is(.put)) try exchange.body(arena) else "";
         s.step(c, .answer);
 
         const lfs_at = std.mem.find(u8, path, "/info/lfs");
         if (lfs_at == null) {
-            const git_root = s.git_root orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
+            const git_root = s.git_root orelse return exchange.respond("", .{ .status = .not_found, .keep_alive = false });
             try s.logRequest(method, path, "-");
             s.step(c, .git);
-            return s.cgi(arena, &request, git_root, method, path, query, &headers, body);
+            return s.cgi(arena, exchange, git_root, method, path, query, &headers, body);
         }
         const prefix = path[0 .. lfs_at.? + "/info/lfs".len];
         const route = path[prefix.len..];
 
         // As a hosting service answers a request with two of them.
-        if (headers.authorizations > 1) return request.respond("{\"message\":\"Duplicate header: Authorization\"}", .{
+        if (headers.authorizations > 1) return exchange.respond("{\"message\":\"Duplicate header: Authorization\"}", .{
             .status = .bad_request,
             .keep_alive = false,
-            .extra_headers = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }},
+            .headers = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }},
         });
         const user = s.authenticate(headers.authorization);
         if (headers.range) |r| {
@@ -679,10 +676,10 @@ pub const Server = struct {
             try s.logRequest(method, route, logged);
         } else try s.logRequest(method, route, user orelse "?");
         if (user == null) {
-            return request.respond("{\"message\":\"Credentials needed\"}", .{
+            return exchange.respond("{\"message\":\"Credentials needed\"}", .{
                 .status = .unauthorized,
                 .keep_alive = false,
-                .extra_headers = &.{
+                .headers = &.{
                     .{ .name = "WWW-Authenticate", .value = "Basic realm=\"relic-lfs\"" },
                     .{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" },
                 },
@@ -693,57 +690,51 @@ pub const Server = struct {
             try arena.print("{s}{s}", .{ b, prefix })
         else
             try arena.print("http://127.0.0.1:{d}{s}", .{ s.port, prefix });
-        if (method == .POST and std.mem.eql(u8, route, "/objects/batch")) {
-            if (s.takeFault(.batch)) |f| return respondFault(&request, f);
+        if (exchange.is(.post) and std.mem.eql(u8, route, "/objects/batch")) {
+            if (s.takeFault(.batch)) |f| return respondFault(exchange, f);
             // A token is handed back in each action, as a hosting service
             // hands one back; a basic credential is not.
             const authorization = headers.authorization;
             const token: ?[]const u8 = if (authorization != null and std.mem.startsWith(u8, authorization.?, "RemoteAuth ")) authorization.? else null;
-            return s.batch(arena, &request, base, body, token);
+            return s.batch(arena, exchange, base, body, token);
         }
         if (std.mem.startsWith(u8, route, "/objects/") and route.len == "/objects/".len + 64) {
             const oid = route["/objects/".len..];
-            if (method == .GET) return s.serveDownload(arena, &request, oid, headers);
-            if (method == .PUT) return s.serveUpload(&request, oid, headers, body);
+            if (exchange.is(.get)) return s.serveDownload(arena, exchange, oid, headers);
+            if (exchange.is(.put)) return s.serveUpload(exchange, oid, headers, body);
         }
-        if (method == .POST and std.mem.eql(u8, route, "/verify")) return s.serveVerify(arena, &request, body);
+        if (exchange.is(.post) and std.mem.eql(u8, route, "/verify")) return s.serveVerify(arena, exchange, body);
         if (std.mem.startsWith(u8, route, "/locks")) {
-            if (!s.options.locking) return request.respond("", .{ .status = .not_found, .keep_alive = false });
-            if (s.takeFault(.locks)) |f| return respondFault(&request, f);
-            return s.locking(arena, &request, method, route, query, body, user.?);
+            if (!s.options.locking) return exchange.respond("", .{ .status = .not_found, .keep_alive = false });
+            if (s.takeFault(.locks)) |f| return respondFault(exchange, f);
+            return s.locking(arena, exchange, route, query, body, user.?);
         }
-        return request.respond("", .{ .status = .not_found, .keep_alive = false });
+        return exchange.respond("", .{ .status = .not_found, .keep_alive = false });
     }
 
     /// Send an object: whole, the range asked for, encoded when the server
     /// encodes and the client accepts it, or cut halfway by a fault.
-    fn serveDownload(s: *Server, arena: Allocator, request: *http.Server.Request, oid: []const u8, headers: RequestHeaders) !void {
-        try s.logObject(.GET, oid, "accept-encoding", headers.accept_encoding);
+    fn serveDownload(s: *Server, arena: Allocator, exchange: *http.Exchange, oid: []const u8, headers: RequestHeaders) !void {
+        try s.logObject("GET", oid, "accept-encoding", headers.accept_encoding);
         const fault = s.takeFault(.download);
-        if (fault) |f| if (!f.cut) return respondFault(request, f);
-        const held = try s.object(arena, oid) orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
+        if (fault) |f| if (!f.cut) return respondFault(exchange, f);
+        const held = try s.object(arena, oid) orelse return exchange.respond("", .{ .status = .not_found, .keep_alive = false });
         const bytes = try std.mem.concat(arena, u8, &.{ held, s.options.trailing });
-        if (fault != null) {
-            const out = request.server.out;
-            try out.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bytes.len});
-            try out.writeAll(bytes[0 .. bytes.len / 2]);
-            try out.flush();
-            return;
-        }
+        if (fault != null) return exchange.cut(bytes);
         if (headers.range) |r| {
             // `bytes=<first>-<last>`, as a client resuming asks.
             const spec = if (std.mem.startsWith(u8, r, "bytes=")) r["bytes=".len..] else "";
             const dash = std.mem.findScalar(u8, spec, '-') orelse spec.len;
             const first = std.fmt.parseInt(usize, spec[0..dash], 10) catch bytes.len;
             const last = if (dash + 1 < spec.len) std.fmt.parseInt(usize, spec[dash + 1 ..], 10) catch (bytes.len - 1) else bytes.len - 1;
-            if (first >= bytes.len or last < first) return request.respond("", .{ .status = .range_not_satisfiable, .keep_alive = false });
+            if (first >= bytes.len or last < first) return exchange.respond("", .{ .status = .range_not_satisfiable, .keep_alive = false });
             const end = @min(last + 1, bytes.len);
             std.debug.assert(first < end);
             std.debug.assert(end <= bytes.len);
             const content_range = try arena.print("bytes {d}-{d}/{d}", .{ first, end - 1, bytes.len });
             const rest = bytes[first..end];
             const in_zstd = s.options.encode_ranges;
-            return request.respond(if (in_zstd) try encodeZstd(arena, rest, s.zstdWindowLog()) else rest, .{ .status = .partial_content, .keep_alive = false, .extra_headers = &.{
+            return exchange.respond(if (in_zstd) try encodeZstd(arena, rest, s.zstdWindowLog()) else rest, .{ .status = .partial_content, .keep_alive = false, .headers = &.{
                 .{ .name = "Content-Type", .value = "application/octet-stream" },
                 .{ .name = "Content-Range", .value = content_range },
                 .{ .name = "Content-Encoding", .value = if (in_zstd) "zstd" else "identity" },
@@ -754,43 +745,43 @@ pub const Server = struct {
             const zstd = std.mem.find(u8, accepted, "zstd") != null;
             if (zstd or std.mem.find(u8, accepted, "gzip") != null) {
                 const encoded = if (zstd) try encodeZstd(arena, bytes, s.zstdWindowLog()) else try encodeGzip(arena, bytes);
-                return request.respond(encoded, .{ .keep_alive = false, .extra_headers = &.{
+                return exchange.respond(encoded, .{ .keep_alive = false, .headers = &.{
                     .{ .name = "Content-Type", .value = "application/octet-stream" },
                     .{ .name = "Content-Encoding", .value = if (zstd) "zstd" else "gzip" },
                 } });
             }
         }
-        return request.respond(bytes, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "application/octet-stream" }} });
+        return exchange.respond(bytes, .{ .keep_alive = false, .headers = &.{.{ .name = "Content-Type", .value = "application/octet-stream" }} });
     }
 
     /// Keep an uploaded object whose digest is its name.
-    fn serveUpload(s: *Server, request: *http.Server.Request, oid: []const u8, headers: RequestHeaders, body: []const u8) !void {
-        try s.logObject(.PUT, oid, "content-type", headers.content_type);
+    fn serveUpload(s: *Server, exchange: *http.Exchange, oid: []const u8, headers: RequestHeaders, body: []const u8) !void {
+        try s.logObject("PUT", oid, "content-type", headers.content_type);
         if (s.options.chunked_uploads) {
-            try s.logObject(.PUT, oid, "transfer-encoding", headers.transfer_encoding);
-            try s.logObject(.PUT, oid, "content-length", headers.content_length);
+            try s.logObject("PUT", oid, "transfer-encoding", headers.transfer_encoding);
+            try s.logObject("PUT", oid, "content-length", headers.content_length);
         }
-        if (s.takeFault(.upload)) |f| return respondFault(request, f);
-        if (!std.mem.eql(u8, &sha256Hex(body), oid)) return request.respond("", .{ .status = .bad_request, .keep_alive = false });
+        if (s.takeFault(.upload)) |f| return respondFault(exchange, f);
+        if (!std.mem.eql(u8, &sha256Hex(body), oid)) return exchange.respond("", .{ .status = .bad_request, .keep_alive = false });
         try s.putObject(oid, body);
-        return request.respond("", .{ .keep_alive = false });
+        return exchange.respond("", .{ .keep_alive = false });
     }
 
     /// Confirm the server holds the object at the size the client names.
-    fn serveVerify(s: *Server, arena: Allocator, request: *http.Server.Request, body: []const u8) !void {
-        if (s.takeFault(.verify)) |f| return respondFault(request, f);
+    fn serveVerify(s: *Server, arena: Allocator, exchange: *http.Exchange, body: []const u8) !void {
+        if (s.takeFault(.verify)) |f| return respondFault(exchange, f);
         const Want = struct { oid: []const u8, size: u64 };
         const want = strand.json.parseLeaky(Want, arena, body, .{ .ignore_unknown_fields = true }) catch
-            return request.respond("", .{ .status = .unprocessable_entity, .keep_alive = false });
-        const have = try s.object(arena, want.oid) orelse return request.respond("", .{ .status = .not_found, .keep_alive = false });
-        if (have.len != want.size) return request.respond("", .{ .status = .not_found, .keep_alive = false });
-        return request.respond("", .{ .keep_alive = false });
+            return exchange.respond("", .{ .status = .unprocessable_entity, .keep_alive = false });
+        const have = try s.object(arena, want.oid) orelse return exchange.respond("", .{ .status = .not_found, .keep_alive = false });
+        if (have.len != want.size) return exchange.respond("", .{ .status = .not_found, .keep_alive = false });
+        return exchange.respond("", .{ .keep_alive = false });
     }
 
-    fn logRequest(s: *Server, method: http.Method, path: []const u8, user: []const u8) !void {
+    fn logRequest(s: *Server, method: []const u8, path: []const u8, user: []const u8) !void {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        try s.log.print(s.gpa, "{s} {s} {s}\n", .{ @tagName(method), path, user });
+        try s.log.print(s.gpa, "{s} {s} {s}\n", .{ method, path, user });
     }
 
     fn authenticate(s: *Server, authorization: ?[]const u8) ?[]const u8 {
@@ -816,23 +807,23 @@ pub const Server = struct {
         return null;
     }
 
-    fn batch(s: *Server, arena: Allocator, request: *http.Server.Request, base: []const u8, body: []const u8, token: ?[]const u8) !void {
+    fn batch(s: *Server, arena: Allocator, exchange: *http.Exchange, base: []const u8, body: []const u8, token: ?[]const u8) !void {
         const auth_header = if (token) |t| try arena.print(",\"Authorization\":\"{s}\"", .{t}) else "";
         const Wanted = struct { oid: []const u8, size: u64 };
         const Ref = struct { name: ?[]const u8 = null };
         const Batch = struct { operation: []const u8, objects: []const Wanted, ref: ?Ref = null };
         const b = strand.json.parseLeaky(Batch, arena, body, .{ .ignore_unknown_fields = true }) catch
-            return request.respond("{\"message\":\"malformed batch\"}", .{ .status = .unprocessable_entity, .keep_alive = false });
+            return exchange.respond("{\"message\":\"malformed batch\"}", .{ .status = .unprocessable_entity, .keep_alive = false });
         {
             s.mutex.lockUncancelable(s.io);
             defer s.mutex.unlock(s.io);
             const name: []const u8 = if (b.ref) |r| (if (r.name) |n| try arena.print("\"{s}\"", .{n}) else "no name") else "no ref";
             try s.batch_refs.print(s.gpa, "{s} {s}\n", .{ b.operation, name });
         }
-        const json_header: []const http.Header = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }};
+        const json_header: []const std.http.Header = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }};
         if (!s.takeBatchAnswered()) {
             const text = try arena.print("{{\"transfer\":\"basic\",\"objects\":[{{\"oid\":\"{s}\",\"size\":1}}],\"hash_algo\":\"sha256\"}}", .{&sha256Hex("another object")});
-            return request.respond(text, .{ .keep_alive = false, .extra_headers = json_header });
+            return exchange.respond(text, .{ .keep_alive = false, .headers = json_header });
         }
         const upload = std.mem.eql(u8, b.operation, "upload");
         var out: std.Io.Writer.Allocating = .init(arena);
@@ -867,7 +858,7 @@ pub const Server = struct {
             try w.writeByte('}');
         }
         try w.writeAll("],\"hash_algo\":\"sha256\"}");
-        return request.respond(out.written(), .{ .keep_alive = false, .extra_headers = json_header });
+        return exchange.respond(out.written(), .{ .keep_alive = false, .headers = json_header });
     }
 
     fn newLockLocked(s: *Server, path: []const u8, owner: []const u8) !Lock {
@@ -882,41 +873,41 @@ pub const Server = struct {
         return lock;
     }
 
-    fn locking(s: *Server, arena: Allocator, request: *http.Server.Request, method: http.Method, route: []const u8, query: []const u8, body: []const u8, user: []const u8) !void {
+    fn locking(s: *Server, arena: Allocator, exchange: *http.Exchange, route: []const u8, query: []const u8, body: []const u8, user: []const u8) !void {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
-        const json_header: []const http.Header = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }};
+        const json_header: []const std.http.Header = &.{.{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" }};
 
-        if (method == .POST and std.mem.eql(u8, route, "/locks")) {
+        if (exchange.is(.post) and std.mem.eql(u8, route, "/locks")) {
             const Create = struct { path: []const u8 };
             const want = strand.json.parseLeaky(Create, arena, body, .{ .ignore_unknown_fields = true }) catch
-                return request.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .extra_headers = json_header });
+                return exchange.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .headers = json_header });
             for (s.locks.items) |l| {
                 if (!std.mem.eql(u8, l.path, want.path)) continue;
                 try w.writeAll("{\"lock\":");
                 try writeLock(w, l);
                 try w.writeAll(",\"message\":\"already created lock\"}");
-                return request.respond(out.written(), .{ .status = .conflict, .keep_alive = false, .extra_headers = json_header });
+                return exchange.respond(out.written(), .{ .status = .conflict, .keep_alive = false, .headers = json_header });
             }
             var lock = try s.newLockLocked(want.path, user);
             if (s.lock_answer_path) |p| lock.path = p;
             try w.writeAll("{\"lock\":");
             try writeLock(w, lock);
             try w.writeByte('}');
-            return request.respond(out.written(), .{ .status = .created, .keep_alive = false, .extra_headers = json_header });
+            return exchange.respond(out.written(), .{ .status = .created, .keep_alive = false, .headers = json_header });
         }
         if (s.options.lock_cursors) |cursors| {
             if (std.mem.eql(u8, route, "/locks") or std.mem.eql(u8, route, "/locks/verify")) {
-                if (s.lock_page >= cursors.len) return request.respond("{}", .{ .status = .bad_request, .keep_alive = false });
+                if (s.lock_page >= cursors.len) return exchange.respond("{}", .{ .status = .bad_request, .keep_alive = false });
                 s.lock_page += 1;
             }
         }
-        if (method == .POST and std.mem.eql(u8, route, "/locks/verify")) {
+        if (exchange.is(.post) and std.mem.eql(u8, route, "/locks/verify")) {
             const Verify = struct { cursor: ?[]const u8 = null, limit: ?usize = null };
             const v = strand.json.parseLeaky(Verify, arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
-                return request.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .extra_headers = json_header });
+                return exchange.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .headers = json_header });
             const pg = s.pageOf(v.cursor, v.limit);
             try w.writeAll("{\"ours\":[");
             var first = true;
@@ -937,18 +928,18 @@ pub const Server = struct {
             try w.writeByte(']');
             if (if (s.options.lock_cursors) |cs| cs[s.lock_page - 1] else pg.next) |next| try w.print(",\"next_cursor\":\"{s}\"", .{next});
             try w.writeByte('}');
-            return request.respond(out.written(), .{ .keep_alive = false, .extra_headers = json_header });
+            return exchange.respond(out.written(), .{ .keep_alive = false, .headers = json_header });
         }
-        if (method == .POST and std.mem.startsWith(u8, route, "/locks/") and std.mem.endsWith(u8, route, "/unlock")) {
+        if (exchange.is(.post) and std.mem.startsWith(u8, route, "/locks/") and std.mem.endsWith(u8, route, "/unlock")) {
             const id = route["/locks/".len .. route.len - "/unlock".len];
             const Unlock = struct { force: bool = false };
             const u = strand.json.parseLeaky(Unlock, arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
-                return request.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .extra_headers = json_header });
+                return exchange.respond("{\"message\":\"malformed\"}", .{ .status = .unprocessable_entity, .keep_alive = false, .headers = json_header });
             for (s.locks.items, 0..) |l, i| {
                 if (!std.mem.eql(u8, l.id, id)) continue;
                 if (!std.mem.eql(u8, l.owner, user) and !u.force) {
                     try w.writeAll("{\"message\":\"lock is owned by someone else\"}");
-                    return request.respond(out.written(), .{ .status = .forbidden, .keep_alive = false, .extra_headers = json_header });
+                    return exchange.respond(out.written(), .{ .status = .forbidden, .keep_alive = false, .headers = json_header });
                 }
                 var answered = l;
                 if (s.lock_answer_path) |p| answered.path = p;
@@ -957,11 +948,11 @@ pub const Server = struct {
                 try w.writeByte('}');
                 const removed = s.locks.orderedRemove(i);
                 defer freeLock(s.gpa, removed);
-                return request.respond(out.written(), .{ .keep_alive = false, .extra_headers = json_header });
+                return exchange.respond(out.written(), .{ .keep_alive = false, .headers = json_header });
             }
-            return request.respond("{\"message\":\"unable to find lock\"}", .{ .status = .not_found, .keep_alive = false, .extra_headers = json_header });
+            return exchange.respond("{\"message\":\"unable to find lock\"}", .{ .status = .not_found, .keep_alive = false, .headers = json_header });
         }
-        if (method == .GET and std.mem.eql(u8, route, "/locks")) {
+        if (exchange.is(.get) and std.mem.eql(u8, route, "/locks")) {
             var path_filter: ?[]const u8 = null;
             var id_filter: ?[]const u8 = null;
             var cursor: ?[]const u8 = null;
@@ -989,9 +980,9 @@ pub const Server = struct {
             try w.writeByte(']');
             if (if (s.options.lock_cursors) |cs| cs[s.lock_page - 1] else pg.next) |next| try w.print(",\"next_cursor\":\"{s}\"", .{next});
             try w.writeByte('}');
-            return request.respond(out.written(), .{ .keep_alive = false, .extra_headers = json_header });
+            return exchange.respond(out.written(), .{ .keep_alive = false, .headers = json_header });
         }
-        return request.respond("", .{ .status = .not_found, .keep_alive = false });
+        return exchange.respond("", .{ .status = .not_found, .keep_alive = false });
     }
 
     const Page = struct { start: usize, end: usize, next: ?[]const u8 };
@@ -1012,9 +1003,9 @@ pub const Server = struct {
     fn cgi(
         s: *Server,
         arena: Allocator,
-        request: *http.Server.Request,
+        exchange: *http.Exchange,
         root: []const u8,
-        method: http.Method,
+        method: []const u8,
         path: []const u8,
         query: []const u8,
         headers: *const RequestHeaders,
@@ -1024,14 +1015,14 @@ pub const Server = struct {
         try cgi_env.put("GIT_PROJECT_ROOT", root);
         try cgi_env.put("GIT_HTTP_EXPORT_ALL", "1");
         try cgi_env.put("PATH_INFO", path);
-        try cgi_env.put("REQUEST_METHOD", @tagName(method));
+        try cgi_env.put("REQUEST_METHOD", method);
         try cgi_env.put("QUERY_STRING", query);
         try cgi_env.put("REMOTE_ADDR", "127.0.0.1");
         try cgi_env.put("REMOTE_USER", "tester");
         if (headers.content_type) |ct| try cgi_env.put("CONTENT_TYPE", ct);
         if (headers.content_encoding) |ce| try cgi_env.put("HTTP_CONTENT_ENCODING", ce);
         if (headers.git_protocol) |gp| try cgi_env.put("GIT_PROTOCOL", gp);
-        if (method == .POST) try cgi_env.put("CONTENT_LENGTH", try arena.print("{d}", .{body.len}));
+        if (exchange.is(.post)) try cgi_env.put("CONTENT_LENGTH", try arena.print("{d}", .{body.len}));
         var outcome = try program.run(s.gpa, s.io, .{ .environ = &cgi_env }, .{ .argv = &.{ "git", "-c", "http.receivepack=true", "http-backend" } }, .{
             .input = body,
             .timeout = git_time,
@@ -1043,7 +1034,7 @@ pub const Server = struct {
             return error.MalformedCgiResponse;
         };
         var status: u16 = 200;
-        var response_headers: std.ArrayList(http.Header) = .empty;
+        var response_headers: std.ArrayList(std.http.Header) = .empty;
         var lines = std.mem.splitSequence(u8, output[0..split], "\r\n");
         while (lines.next()) |line| {
             const colon = std.mem.findScalar(u8, line, ':') orelse continue;
@@ -1053,11 +1044,11 @@ pub const Server = struct {
                 status = std.fmt.parseInt(u16, value[0..3], 10) catch 500;
             } else try response_headers.append(arena, .{ .name = name, .value = value });
         }
-        try request.respond(output[split + 4 ..], .{ .status = @fromBackingInt(@intCast(status)), .keep_alive = false, .extra_headers = response_headers.items });
+        try exchange.respond(output[split + 4 ..], .{ .status = @fromBackingInt(@intCast(status)), .keep_alive = false, .headers = response_headers.items });
     }
 };
 
-/// The request headers the LFS server reads, copied out of the head.
+/// The request headers the LFS server reads, as long as the request.
 const RequestHeaders = struct {
     authorization: ?[]const u8 = null,
     /// How many `Authorization` headers there are.
@@ -1072,28 +1063,27 @@ const RequestHeaders = struct {
     transfer_encoding: ?[]const u8 = null,
     content_length: ?[]const u8 = null,
 
-    fn read(arena: Allocator, request: *const http.Server.Request) !RequestHeaders {
-        var headers: RequestHeaders = .{};
-        var it = request.iterateHeaders();
-        while (it.next()) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) headers.transfer_encoding = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "content-length")) headers.content_length = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) headers.accept_encoding = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-                headers.authorization = try arena.dupe(u8, h.value);
-                headers.authorizations += 1;
-            }
-            if (std.ascii.eqlIgnoreCase(h.name, "content-type")) headers.content_type = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "content-encoding")) headers.content_encoding = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "git-protocol")) headers.git_protocol = try arena.dupe(u8, h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "range")) headers.range = try arena.dupe(u8, h.value);
-        }
-        return headers;
+    fn read(request: *const uplink.server.Request) RequestHeaders {
+        const sent = &request.headers;
+        var authorizations: usize = 0;
+        var each = sent.values("authorization");
+        while (each.next()) |_| authorizations += 1;
+        return .{
+            .authorization = sent.get("authorization"),
+            .authorizations = authorizations,
+            .content_type = sent.get("content-type"),
+            .content_encoding = sent.get("content-encoding"),
+            .git_protocol = sent.get("git-protocol"),
+            .range = sent.get("range"),
+            .accept_encoding = sent.get("accept-encoding"),
+            .transfer_encoding = sent.get("transfer-encoding"),
+            .content_length = sent.get("content-length"),
+        };
     }
 };
 
-fn respondFault(request: *http.Server.Request, f: Fault) !void {
-    var headers: [3]http.Header = undefined;
+fn respondFault(exchange: *http.Exchange, f: Fault) !void {
+    var headers: [3]std.http.Header = undefined;
     var n: usize = 0;
     headers[n] = .{ .name = "Content-Type", .value = "application/vnd.git-lfs+json" };
     n += 1;
@@ -1105,7 +1095,7 @@ fn respondFault(request: *http.Server.Request, f: Fault) !void {
         headers[n] = .{ .name = "Location", .value = l };
         n += 1;
     }
-    return request.respond("{\"message\":\"injected fault\"}", .{ .status = @fromBackingInt(@intCast(f.status)), .keep_alive = false, .extra_headers = headers[0..n] });
+    return exchange.respond("{\"message\":\"injected fault\"}", .{ .status = @fromBackingInt(@intCast(f.status)), .keep_alive = false, .headers = headers[0..n] });
 }
 
 fn writeLock(w: *std.Io.Writer, l: Lock) !void {
