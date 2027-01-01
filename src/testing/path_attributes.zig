@@ -82,6 +82,12 @@ const spellings = [_][]const u8{
     ":(attr:bar=x=y)",                   ":(attrib:foo)",
 };
 
+/// A pathspec that names nothing here. git's `ls-files` keeps of its index
+/// only what is under the directory its pathspecs share, and a
+/// `.gitattributes` above that one goes with the rest, where no other
+/// command loses it. Beside one with nothing in common none does.
+const apart = ":(literal)none of these";
+
 test "an attr: pathspec is read and refused as git ls-files does, and names what it names" {
     const io = testing.io;
     const gpa = testing.allocator;
@@ -95,7 +101,10 @@ test "an attr: pathspec is read and refused as git ls-files does, and names what
         defer index.deinit();
         for (spellings) |spec| {
             errdefer std.debug.print("pathspec [{s}], the files {t}\n", .{ spec, files });
-            var told = try git.capture(io, &.{ "ls-files", "--", spec });
+            // One that only excludes names every other path, and shares no
+            // directory.
+            const excludes = std.mem.find(u8, spec, "exclude") != null;
+            var told = try git.capture(io, if (excludes) &.{ "ls-files", "--", spec } else &.{ "ls-files", "--", spec, apart });
             defer told.deinit(gpa);
             try told.expectEnd(&.{ 0, 128 });
             var parsed = repo.parsePathspec(gpa, io, &.{spec}, .{ .index = &index }) catch |err| {
@@ -252,7 +261,9 @@ const Reading = enum {
                 defer walk.deinit();
                 walk.paths = &paths;
                 try walk.push(try named(io, &repo, "HEAD"));
-                while (try walk.next(io)) |commit| try w.print("{f}\n", .{commit.oid});
+                // The walk marks a commit that changes nothing named, which
+                // `git log` leaves out.
+                while (try walk.next(io)) |commit| if (!commit.treesame) try w.print("{f}\n", .{commit.oid});
             },
             .archive, .archive_worktree => archive.archive(gpa, io, w, .{ .repo = &repo, .treeish = try named(io, &repo, "HEAD~1") }, .{
                 .pathspecs = specs,
@@ -310,6 +321,31 @@ const Changing = enum {
             .stash_all => &.{ "stash", "push", "-q", "-a", "--" },
             .stash_keep_index => &.{ "stash", "push", "-q", "-k", "--" },
         };
+    }
+
+    /// What git is asked in place of `specs` once the files of attributes
+    /// are gone. `git stash push` runs one command of git's after another,
+    /// each of which reads the attributes anew, and the first takes the files
+    /// that are gone out of the index: the next names other paths than it
+    /// did, and git ends there with the stash made and the working tree as it
+    /// was. relic names the paths once, so git is given the same by name.
+    fn askedByName(c: Changing, arena: Allocator, io: Io, git: *testgit.Repo, specs: []const []const u8) ![]const []const u8 {
+        const listings: []const []const []const u8 = switch (c) {
+            .add, .clean, .remove => return specs,
+            .stash, .stash_keep_index => &.{&.{"--cached"}},
+            .stash_untracked => &.{ &.{"--cached"}, &.{ "--others", "--exclude-standard" } },
+            .stash_all => &.{ &.{"--cached"}, &.{"--others"} },
+        };
+        var names: std.ArrayList([]const u8) = .empty;
+        for (listings) |listing| {
+            const told = try git.run(io, try std.mem.concat(arena, []const u8, &.{ &.{"ls-files"}, listing, &.{"--"}, specs }));
+            defer testing.allocator.free(told);
+            var lines = std.mem.tokenizeScalar(u8, told, '\n');
+            while (lines.next()) |line| try names.append(arena, try arena.dupe(u8, line));
+        }
+        // With none named git would take everything.
+        try testing.expect(names.items.len != 0);
+        return names.items;
     }
 
     fn run(c: Changing, io: Io, git: *testgit.Repo, specs: []const []const u8) !void {
@@ -373,7 +409,8 @@ test "add, clean, rm and stash take by an attr: pathspec what git's take" {
             for ([_][]const u8{ "loose.c", "loose.txt", "low/new.c", "low/new.h", "new/u.c", "new/u.h", "new/u.txt", "kept/u.c", "kept/u.txt", "a.log", "built/u.c" }) |path| try git.writeFile(io, path, "new\n");
             try arrange(io, git, files);
         }
-        var told = try theirs.capture(io, try std.mem.concat(arena, []const u8, &.{ command.typed(), askedOfGit(specs, files) }));
+        const of_git = askedOfGit(specs, files);
+        var told = try theirs.capture(io, try std.mem.concat(arena, []const u8, &.{ command.typed(), if (files == .gone) try command.askedByName(arena, io, &theirs, of_git) else of_git }));
         defer told.deinit(gpa);
         const answered = command.run(io, &ours, specs);
         if ((told.code != 0) != std.meta.isError(answered)) {
