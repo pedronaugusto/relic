@@ -686,7 +686,7 @@ test "a working tree whose volume cannot be asked has no monitor, and a local on
 }
 
 test "a daemon that closes before the end of its answer gives none, and no read waits where it can miss that" {
-    if (!unix_read_misses_end or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (!testing_io.unix_read_misses_end or builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_instance.deinit();
@@ -708,5 +708,4 @@ test "a daemon that closes before the end of its answer gives none, and no read 
     try testing_io.expectNoneWaited(&layer);
 }
 
-const unix_read_misses_end = @import("../fs/unix_socket.zig").unix_read_misses_end;
 const testing_io = @import("../testing/io.zig");

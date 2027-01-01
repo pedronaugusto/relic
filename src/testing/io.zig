@@ -6,7 +6,6 @@ const builtin = @import("builtin");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const reactor = @import("reactor");
-const unix_socket = @import("../fs/unix_socket.zig");
 const Io = std.Io;
 const shakedown = @import("shakedown");
 const hash = @import("../hash/hash.zig");
@@ -261,10 +260,13 @@ pub const Heard = struct {
             // one exchange in 3,000 never ended on Windows, and one in
             // 28,000 on macOS. So read, none in 139,567 on the one, and none
             // in 5,406,672 on the other.
-            const n = unix_socket.readUnix(h.io, stream, h.bytes[h.len..]) catch |err| {
-                if (err != error.ConnectionResetByPeer and err != error.SocketUnconnected) return err;
-                h.reset = true;
-                return;
+            const n = reactor.net.readUnix(h.io, stream, h.bytes[h.len..], .none) catch |err| switch (err) {
+                error.ConnectionResetByPeer, error.SocketUnconnected => {
+                    h.reset = true;
+                    return;
+                },
+                error.Timeout, error.ConcurrencyUnavailable => unreachable, // unreachable: a read with no time to keep has neither
+                else => |e| return e,
             };
             if (n == 0) return;
             h.len += n;
@@ -288,6 +290,11 @@ pub const Heard = struct {
         return h.bytes[0..h.len];
     }
 };
+
+/// Whether `reactor.net.readUnix` makes no read that waits: where the system's
+/// own, begun just as the other end shuts or closes the socket, can miss that
+/// and wait for good, on Windows (OpenJDK's JDK-8279916) and on macOS.
+pub const unix_read_misses_end = builtin.target.os.tag == .windows or builtin.target.os.tag.isDarwin();
 
 /// An `Io` that counts the reads of a socket: all of std's, those of them
 /// begun with nothing there yet, neither bytes nor the end, each of which
@@ -323,7 +330,7 @@ fn countEarly(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.O
 
 /// Returns once a read through `layer` has found nothing there, so what comes
 /// next comes late, however late that read began; `error.Timeout` when none
-/// does. On macOS `unix_socket.readUnix` waits outside the `Io`, before any read,
+/// does. On macOS `reactor.net.readUnix` waits outside the `Io`, before any read,
 /// and is given a while instead.
 pub fn untilEmpty(layer: *EarlyReads, io: Io) Io.Event.WaitTimeoutError!void {
     if (builtin.target.os.tag.isDarwin()) {

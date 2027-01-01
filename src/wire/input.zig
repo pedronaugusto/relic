@@ -2,11 +2,11 @@
 //! server or a helper program says, and the files the wire reads (a cookie
 //! jar, a credential store, a pinned key), come in through the functions
 //! here and nowhere else in the layer, but what a credential daemon says,
-//! which `fs/unix_socket.zig` reads; everything
-//! else parses what these hand back as the untrusted input it is. A whole
-//! file is held to a limit named here; a reader made here is read through
-//! the parser above it, which holds each read to its own bound (a pkt-line's
-//! length, a request's most, a credential's).
+//! which reactor's `net.readUnix` and `net.unixReader` read; everything else
+//! parses what these hand back as the untrusted input it is. A whole file is
+//! held to a limit named here; a reader made here is read through the parser
+//! above it, which holds each read to its own bound (a pkt-line's length, a
+//! request's most, a credential's).
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
@@ -52,7 +52,7 @@ pub fn programError(stderr: Io.File, io: Io, buffer: []u8) Io.File.ReadStreaming
 }
 
 /// A reader over a socket of the network: a `git://` server. One over a unix
-/// socket is made by `fs/unix_socket.zig`.
+/// socket is reactor's `net.unixReader`.
 pub fn socket(stream: Io.net.Stream, io: Io, buffer: []u8) Io.net.Stream.Reader {
     return stream.reader(io, buffer);
 }

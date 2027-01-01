@@ -32,7 +32,7 @@ const testremote = @import("../testing/remote.zig");
 const testlfs = @import("../testing/lfs.zig");
 const object = @import("../object/object.zig");
 const url_mod = @import("url.zig");
-const unix_socket = @import("../fs/unix_socket.zig");
+const reactor = @import("reactor");
 const warning = @import("../report.zig").warning;
 const testnet = @import("../testing/net.zig");
 
@@ -782,7 +782,7 @@ fn releaseHeld(io: Io, release: []const u8) void {
     const stream = address.connect(io) catch return;
     defer stream.close(io);
     var buf: [64]u8 = undefined;
-    var r = unix_socket.unixSocket(stream, io, &buf);
+    var r = reactor.net.unixReader(stream, io, &buf);
     // The end of the connection, however it comes, is the grandchild's.
     _ = r.interface.discardRemaining() catch return;
 }

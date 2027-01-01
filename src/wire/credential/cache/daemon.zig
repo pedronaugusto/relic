@@ -18,7 +18,7 @@ const Io = std.Io;
 
 const parts_mod = @import("../parts.zig");
 const cache = @import("../cache.zig");
-const unix_socket = @import("../../../fs/unix_socket.zig");
+const reactor = @import("reactor");
 const credential = @import("../../credential.zig");
 const decimal = @import("../../../text.zig").decimal;
 const date = @import("../../../text.zig").date;
@@ -277,7 +277,7 @@ pub const Daemon = struct {
                 // The writer fails only for want of memory.
                 const room = into.interface.writableSliceGreedy(1) catch return error.OutOfMemory;
                 const most = @min(room.len, max_request + 1 - into.interface.end);
-                const n = unix_socket.readUnix(d.io, stream, room[0..most]) catch |err| switch (err) {
+                const n = reactor.net.readUnix(d.io, stream, room[0..most], .none) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
                     else => return .served,
                 };
@@ -495,7 +495,6 @@ pub const InProcess = struct {
 };
 
 const shakedown = @import("shakedown");
-const reactor = @import("reactor");
 const testing_io = @import("../../../testing/io.zig");
 const url_mod = @import("../../url.zig");
 
@@ -813,7 +812,7 @@ test "a cancel that stops the read of a request is the daemon's end, not a clien
     var w = client.writer(io, &buf);
     try w.interface.writeAll("action=get\nprotocol=https\nhost=example.com\n\n");
     try w.interface.flush();
-    // What `unix_socket.readUnix` asks of the `Io` before it has a byte: on Windows
+    // What `reactor.net.readUnix` asks of the `Io` before it has a byte: on Windows
     // the driver, twice, that the socket never block and for what is there;
     // elsewhere a read. Each is canceled before it takes anything.
     const windows = builtin.target.os.tag == .windows;
@@ -864,7 +863,7 @@ test "a request that ends itself is served while its client's sending side stays
 }
 
 test "no read of a request waits where such a read can miss the end" {
-    if (!unix_socket.unix_read_misses_end) return error.SkipZigTest;
+    if (!testing_io.unix_read_misses_end) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);

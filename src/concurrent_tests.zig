@@ -66,7 +66,6 @@ test {
     _ = @import("checkout/checkout.zig");
     _ = @import("checkout/fsmonitor.zig");
     _ = @import("fs/fs.zig");
-    _ = @import("fs/unix_socket.zig");
     _ = @import("grep.zig");
     _ = @import("hooks.zig");
     _ = @import("lfs/server.zig");

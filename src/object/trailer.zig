@@ -924,11 +924,11 @@ pub fn parsePlaceholderOptions(arena: Allocator, text: []const u8) Allocator.Err
             options.only_trailers = true;
             at += m.len;
         } else if (matchArg(rest, "separator")) |m| {
-            options.separator = try expandArg(arena, m.value orelse "");
+            options.separator = try percent.expandArg(arena, m.value orelse "");
             if (m.value == null) options.separator = null;
             at += m.len;
         } else if (matchArg(rest, "key_value_separator")) |m| {
-            options.key_value_separator = try expandArg(arena, m.value orelse "");
+            options.key_value_separator = try percent.expandArg(arena, m.value orelse "");
             if (m.value == null) options.key_value_separator = null;
             at += m.len;
         } else if (matchBool(rest, "only", &options.only_trailers) orelse
@@ -965,29 +965,4 @@ fn matchBool(text: []const u8, name: []const u8, out: *bool) ?usize {
         out.* = config_mod.parseBool(v) catch return null;
     } else out.* = true;
     return m.len;
-}
-
-/// git's `expand_string_arg`: `%%`, `%n` and `%xNN`.
-fn expandArg(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
-        i += 1;
-        if (c != '%') {
-            try out.append(arena, c);
-            continue;
-        }
-        if (i < text.len and text[i] == '%') {
-            try out.append(arena, '%');
-            i += 1;
-        } else if (i < text.len and text[i] == 'n') {
-            try out.append(arena, '\n');
-            i += 1;
-        } else if (i + 2 < text.len and text[i] == 'x' and percent.hexPair(text[i + 1], text[i + 2]) != null) {
-            try out.append(arena, percent.hexPair(text[i + 1], text[i + 2]).?);
-            i += 3;
-        } else try out.append(arena, '%');
-    }
-    return out.items;
 }

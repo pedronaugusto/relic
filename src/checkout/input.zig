@@ -7,7 +7,7 @@ const std = @import("std");
 const disk_names = @import("../fs.zig").disk_names;
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
-const unix_socket = @import("../fs/unix_socket.zig");
+const reactor = @import("reactor");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -62,7 +62,7 @@ pub fn pipeReader(io: Io, from: Io.File, buffer: []u8) Io.File.Reader {
 /// pkt-line protocol read through it bounds each packet. Its sending side stays open, and a
 /// daemon that closes before the end of its answer is heard all the same.
 pub fn streamReader(io: Io, from: Io.net.Stream, buffer: []u8) Io.net.Stream.Reader {
-    return unix_socket.unixSocket(from, io, buffer);
+    return reactor.net.unixReader(from, io, buffer);
 }
 
 test "a read past its limit fails, and a link's target is the link's" {

@@ -16,7 +16,6 @@ const Self = @This();
 const std = @import("std");
 const aegis = @import("aegis");
 const fs = @import("../../fs/fs.zig");
-const unix_socket = @import("../../fs/unix_socket.zig");
 const SecretBytes = aegis.SecretBytes;
 const reactor = @import("reactor");
 const Allocator = std.mem.Allocator;
@@ -208,7 +207,7 @@ pub fn request(gpa: Allocator, io: Io, socket: []const u8, req: Request) Self.Er
         // No buffer of the reader's: each read lands in `answer`'s own
         // storage, wiped as it grows and when it is let go. None waits, for
         // a request that did not all go was not shut either.
-        var r = unix_socket.unixSocket(stream.borrow().*, io, &.{});
+        var r = reactor.net.unixReader(stream.borrow().*, io, &.{});
         const answered: aegis.io.ReadEnd = .fromStream(&r);
         // One byte past the most an answer may be says it is longer.
         while (into.interface.end <= max_request) {
@@ -240,7 +239,7 @@ const testing_io = @import("../../testing/io.zig");
 const expect = @import("shakedown").expect;
 
 /// An `Io` whose reads of a socket fail: std's as `failure`, and on Windows
-/// `unix_socket.readUnix`'s that found nothing there, as the driver's `answer`.
+/// `reactor.net.readUnix`'s that found nothing there, as the driver's `answer`.
 const FailedReads = struct {
     failure: Io.Operation.NetRead.Error,
     answer: if (windows) Io.Operation.DeviceIoControl.Result else void,
@@ -277,7 +276,7 @@ test "a daemon gone before it answered is no answer, whether the read is reset o
     var server = try address.listen(io, .{});
     defer server.deinit(io);
     // Where a read is made only of what is there, the end has to be.
-    const lets_go = unix_socket.unix_read_misses_end and !FailedReads.windows;
+    const lets_go = testing_io.unix_read_misses_end and !FailedReads.windows;
     for ([_]FailedReads{
         .{ .failure = error.ConnectionResetByPeer, .answer = if (FailedReads.windows) .{ .u = .{ .Status = .CONNECTION_RESET }, .Information = 0 } },
         .{ .failure = error.SocketUnconnected, .answer = if (FailedReads.windows) .{ .u = .{ .Status = .REMOTE_DISCONNECT }, .Information = 0 } },
@@ -334,7 +333,7 @@ test "a daemon gone before all of a request went is read for the answer it left"
 }
 
 test "no read waits for the answer to a request that did not all go, where such a read can miss the end" {
-    if (!unix_socket.unix_read_misses_end) return error.SkipZigTest;
+    if (!testing_io.unix_read_misses_end) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

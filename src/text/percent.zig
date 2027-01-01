@@ -34,6 +34,32 @@ pub fn escapeAt(text: []const u8, at: usize) ?u8 {
     return hexPair(text[at + 1], text[at + 2]);
 }
 
+/// git's `expand_string_arg`: `%%`, `%n` and `%xNN` in the value of a
+/// format placeholder's option, such as `%(trailers:separator=%x2C)`.
+pub fn expandArg(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        i += 1;
+        if (c != '%') {
+            try out.append(a, c);
+            continue;
+        }
+        if (i < text.len and text[i] == '%') {
+            try out.append(a, '%');
+            i += 1;
+        } else if (i < text.len and text[i] == 'n') {
+            try out.append(a, '\n');
+            i += 1;
+        } else if (i + 2 < text.len and text[i] == 'x' and hexPair(text[i + 1], text[i + 2]) != null) {
+            try out.append(a, hexPair(text[i + 1], text[i + 2]).?);
+            i += 3;
+        } else try out.append(a, '%');
+    }
+    return out.items;
+}
+
 /// What decoding does with an escape that names a zero byte.
 pub const Nul = enum {
     /// Decode it, as git's `url_decode` does.

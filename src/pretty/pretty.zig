@@ -677,31 +677,6 @@ const State = struct {
     }
 };
 
-/// git's `expand_string_arg`: `%%`, `%n` and `%xNN` in an option's value.
-fn expandArg(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
-        i += 1;
-        if (c != '%') {
-            try out.append(a, c);
-            continue;
-        }
-        if (i < text.len and text[i] == '%') {
-            try out.append(a, '%');
-            i += 1;
-        } else if (i < text.len and text[i] == 'n') {
-            try out.append(a, '\n');
-            i += 1;
-        } else if (i + 2 < text.len and text[i] == 'x' and percent.hexPair(text[i + 1], text[i + 2]) != null) {
-            try out.append(a, percent.hexPair(text[i + 1], text[i + 2]).?);
-            i += 3;
-        } else try out.append(a, '%');
-    }
-    return out.items;
-}
-
 /// `%(decorate)` and `%(decorate:<options>)`. Options git does not know,
 /// or no closing parenthesis, leave it as it stands.
 fn decorate(st: *State, out: *std.ArrayList(u8), ph: []const u8) Error!usize {
@@ -724,7 +699,7 @@ fn decorate(st: *State, out: *std.ArrayList(u8), ph: []const u8) Error!usize {
                         value = ph[start..p];
                     } else if (p >= ph.len or (ph[p] != ',' and ph[p] != ')')) matched = false;
                     if (matched and p < ph.len) {
-                        @field(opts, name) = try expandArg(st.a, value);
+                        @field(opts, name) = try percent.expandArg(st.a, value);
                         at = if (ph[p] == ',') p + 1 else p;
                         continue :outer;
                     }
