@@ -326,24 +326,66 @@ test "a tree deeper than sixty-four directories, and a zip of more entries than 
     defer repo.deinit(io);
     try compare(gpa, io, &git, &repo, &.{"HEAD"}, try oidOf(gpa, io, &git, "HEAD"), .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
 
-    // Seventy thousand entries: the end record holds 65535, and git adds
-    // the zip64 end record and its locator.
-    info.clearRetainingCapacity();
-    for (0..70000) |i| try info.print(gpa, "100644 {s}\tmany/{d}\n", .{ std.mem.trim(u8, blob, "\n"), i });
-    gpa.free(try git.runInput(io, &.{ "update-index", "--add", "--index-info" }, info.items));
-    try git.exec(io, &.{ "commit", "-q", "-m", "many" });
-    // The testing allocator takes a stack trace at every allocation, which
-    // over seventy thousand blobs is most of a minute in a Debug build; the
-    // tree above has already proved this path frees what it takes.
-    const fast = std.heap.smp_allocator;
-    var again = try Repository.open(fast, io, git.dir, .{});
-    defer again.deinit(io);
-    const theirs = try git.run(io, &.{ "archive", "--format=zip", "-0", "HEAD" });
-    defer gpa.free(theirs);
-    const mine = try ours(fast, io, &again, try oidOf(gpa, io, &git, "HEAD"), .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
-    defer fast.free(mine);
-    try expect.equal(theirs.len, mine.len);
-    try std.testing.expect(std.mem.eql(u8, theirs, mine));
+    // The end record counts 65535 entries, and past them git adds the zip64 end record and its locator:
+    // the most without them, and seventy thousand.
+    for ([_]usize{ 65535, 70000 }) |entries| {
+        try git.exec(io, &.{ "read-tree", "--empty" });
+        info.clearRetainingCapacity();
+        for (0..entries) |i| try info.print(gpa, "100644 {s}\t{d}\n", .{ std.mem.trim(u8, blob, "\n"), i });
+        gpa.free(try git.runInput(io, &.{ "update-index", "--add", "--index-info" }, info.items));
+        try git.exec(io, &.{ "commit", "-q", "-m", "many" });
+        // The testing allocator takes a stack trace at every allocation, which
+        // over seventy thousand blobs is most of a minute in a Debug build; the
+        // tree above has already proved this path frees what it takes.
+        const fast = std.heap.smp_allocator;
+        var again = try Repository.open(fast, io, git.dir, .{});
+        defer again.deinit(io);
+        const theirs = try git.run(io, &.{ "archive", "--format=zip", "-0", "HEAD" });
+        defer gpa.free(theirs);
+        const mine = try ours(fast, io, &again, try oidOf(gpa, io, &git, "HEAD"), .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+        defer fast.free(mine);
+        try expect.equal(theirs.len, mine.len);
+        try std.testing.expect(std.mem.eql(u8, theirs, mine));
+        try std.testing.expectEqual(entries > 65535, std.mem.find(u8, theirs[theirs.len - 128 ..], "PK\x06\x07") != null);
+    }
+}
+
+test "names that are not ASCII or no UTF-8, links that hold a NUL and a time past 2038 are archived byte for byte as git archives them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var git = try testgit.Repo.init(gpa, io, &.{});
+    defer git.deinit();
+    try git.isolated.?.put("TZ", "UTC");
+    const blob = try git.runInput(io, &.{ "hash-object", "-w", "--stdin" }, "x\n");
+    defer gpa.free(blob);
+    const file = std.mem.trim(u8, blob, "\n");
+    // Given to the index alone: no working tree holds them on every system.
+    var info: std.ArrayList(u8) = .empty;
+    defer info.deinit(gpa);
+    // In the header's own name, in its prefix and name, and in a `path` record.
+    for ([_][]const u8{ "\u{e9}.txt", "\xff.txt", repeat("\u{e9}", 60) ++ "/" ++ repeat("\u{e9}", 40), repeat("\u{e9}", 120) }) |name| {
+        try info.print(gpa, "100644 {s} 0\t", .{file});
+        try info.appendSlice(gpa, name);
+        try info.append(gpa, 0);
+    }
+    // In the header's own link, and in a `linkpath` record.
+    for ([_][]const u8{ "to\x00more", "to\x00" ++ repeat("t", 150) }, 0..) |target, i| {
+        const link = try git.runInput(io, &.{ "hash-object", "-w", "--stdin" }, target);
+        defer gpa.free(link);
+        try info.print(gpa, "120000 {s} 0\tlink{d}\x00", .{ std.mem.trim(u8, link, "\n"), i });
+    }
+    gpa.free(try git.runInput(io, &.{ "update-index", "-z", "--add", "--index-info" }, info.items));
+    try git.exec(io, &.{ "commit", "-q", "-m", "names and links" });
+    var repo = try Repository.open(gpa, io, git.dir, .{});
+    defer repo.deinit(io);
+    const head = try oidOf(gpa, io, &git, "HEAD");
+    try compare(gpa, io, &git, &repo, &.{"HEAD"}, head, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    // Past what 31 bits hold, and past 32, of which a zip's entry keeps the low ones.
+    inline for (.{ 4_000_000_000, 5_000_000_000 }) |seconds| {
+        const at = std.fmt.comptimePrint("--mtime=@{d}", .{seconds});
+        try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", at, "HEAD" }, head, .{ .format = .zip, .level = 0, .mtime = @import("../text.zig").date.timestamp(seconds), .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
+    }
 }
 
 test "a zip marks an entry text or binary by its diff driver, as git's entry_is_binary does" {
