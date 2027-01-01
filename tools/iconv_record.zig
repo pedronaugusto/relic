@@ -112,9 +112,12 @@ const win32 = struct {
     const load_with_altered_search_path: u32 = 0x8;
 };
 
+/// Why `dllIconv` has none: no DLL there, or one that exports no iconv.
+pub const DllError = error{ DllNotLoaded, NoIconvOpen, NoIconv, WindowsOnly, InvalidUtf8 } || Allocator.Error;
+
 /// The iconv a DLL at the absolute `path` exports, as GNU libiconv names it
 /// (`libiconv_open`, `libiconv`) or as iconv.h does; on Windows.
-pub fn dllIconv(a: Allocator, path: []const u8) !Iconv {
+pub fn dllIconv(a: Allocator, path: []const u8) DllError!Iconv {
     if (comptime @import("builtin").target.os.tag == .windows) {
         const backslashed = try a.dupe(u8, path);
         std.mem.replaceScalar(u8, backslashed, '/', '\\');
@@ -378,9 +381,15 @@ fn readRun(bytes: []const u8, got: ?Text) Run {
     return r;
 }
 
+/// Text or bytes longer than a record's line holds, or no characters.
+const ConversionError = error{ ReadsAsMore, WritesAsMore, Utf8CannotEncodeSurrogateHalf, CodepointTooLarge };
+
+/// Why an iconv is not measured.
+pub const MeasureError = ConversionError || Allocator.Error || Io.Writer.Error;
+
 /// The table of `c`, as `Table` reads it: `marks` are bytes after which
 /// letters are measured besides those `c` reads as a mark itself.
-pub fn recordTable(a: Allocator, w: *Io.Writer, c: Converter, l: Label) !void {
+pub fn recordTable(a: Allocator, w: *Io.Writer, c: Converter, l: Label) MeasureError!void {
     const space = l.space;
     const extra_marks = &l.marks;
     var marks: [256]bool = @splat(false);
@@ -472,7 +481,7 @@ pub fn tabled(tag: []const u8) bool {
 /// composing windows-1255 and -1258; characters past the Basic
 /// Multilingual Plane for Big5 and GB18030, which write them; and marks
 /// after the bytes `legacy` (src/text/legacy.zig) reads as one.
-pub fn labels(a: Allocator, comptime xg: type, comptime legacy: type) ![]Label {
+pub fn labels(a: Allocator, comptime xg: type, comptime legacy: type) Allocator.Error![]Label {
     var list: std.ArrayList(Label) = .empty;
     var encodings: std.ArrayList(xg.Encoding) = .empty;
     for (xg.labels()) |l| {
@@ -505,10 +514,13 @@ pub fn labels(a: Allocator, comptime xg: type, comptime legacy: type) ![]Label {
     return list.items;
 }
 
+/// Why `record` writes none: not measured, not read back, or not what the iconv does.
+pub const RecordError = MeasureError || Recorded.ParseError || Table.HoldError || error{LabelLost};
+
 /// Measures each of `labels` through `iconv` into `w`, a table once for
 /// the labels that convert alike, then reads the record back and holds it
 /// to the iconv over everything it states.
-pub fn record(a: Allocator, w: *Io.Writer, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, to_measure: []const Label) !void {
+pub fn record(a: Allocator, w: *Io.Writer, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, to_measure: []const Label) RecordError!void {
     var whole: std.ArrayList(u8) = .empty;
     for (0..part_count) |part| try whole.appendSlice(a, try measurePart(a, iconv, source, library, to_measure, @intCast(part)));
     const text = whole.items;
@@ -526,7 +538,7 @@ pub fn record(a: Allocator, w: *Io.Writer, iconv: Iconv, source: [2][]const u8, 
 pub const part_count = 6;
 
 /// Part `part` of the record of `all` through `iconv`, unchecked.
-pub fn measurePart(a: Allocator, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, all: []const Label, part: u8) ![]const u8 {
+pub fn measurePart(a: Allocator, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, all: []const Label, part: u8) MeasureError![]const u8 {
     var mine: std.ArrayList(Label) = .empty;
     for (all) |l| if (l.part == part) try mine.append(a, l);
     return measure(a, iconv, source, library, mine.items);
@@ -572,7 +584,7 @@ pub fn withoutSource(a: Allocator, part: []const u8) Allocator.Error![]u8 {
 }
 
 /// One part's record of `to_measure` through `iconv`, unchecked.
-pub fn measure(a: Allocator, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, to_measure: []const Label) ![]const u8 {
+pub fn measure(a: Allocator, iconv: Iconv, source: [2][]const u8, library: [2][]const u8, to_measure: []const Label) MeasureError![]const u8 {
     var out: Io.Writer.Allocating = .init(a);
     const o = &out.writer;
     try o.print("format {d}\nsource {s} {s}\nlibrary {s} {s}\n", .{ format, source[0], source[1], library[0], library[1] });
@@ -606,7 +618,10 @@ pub const Recorded = struct {
     /// Each label's table; null where the iconv refuses it.
     labels: std.StringHashMapUnmanaged(?*const Table) = .empty,
 
-    pub fn parse(a: Allocator, text: []const u8) !Recorded {
+    /// A line that is none of a record's, or another format.
+    pub const ParseError = error{ BadRecord, OtherFormat, InvalidLength, NoSpaceLeft } || ConversionError || std.fmt.ParseIntError || Allocator.Error;
+
+    pub fn parse(a: Allocator, text: []const u8) ParseError!Recorded {
         var r: Recorded = .{ .source = undefined, .library = undefined };
         var source: ?[2][]const u8 = null;
         var library: ?[2][]const u8 = null;
@@ -823,8 +838,11 @@ pub const Table = struct {
         }
     }
 
+    /// The iconv does otherwise, or was asked what the table does not state.
+    pub const HoldError = error{ RecordDiffers, NotMeasured, Utf8CannotEncodeSurrogateHalf, CodepointTooLarge } || Allocator.Error;
+
     /// Fails unless the table reads and writes as `c` does over everything measured.
-    pub fn holdTo(t: *const Table, a: Allocator, c: Converter) !void {
+    pub fn holdTo(t: *const Table, a: Allocator, c: Converter) HoldError!void {
         var mine: [64]u8 = undefined;
         var theirs: [64]u8 = undefined;
         for (try keys(a, t.space, &t.marks)) |key| {
