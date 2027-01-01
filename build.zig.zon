@@ -39,8 +39,8 @@
         },
 
         .hold = .{
-            .url = "git+https://github.com/pedronaugusto/hold?ref=v0.6.1#dfd20a9e656029e044bc1285c40acbea7e94fb16",
-            .hash = "hold-0.6.1-jtBiepiyDQA80n4GzpBburUiikAYuN8FNkXQV1rQrqGS",
+            .url = "git+https://github.com/pedronaugusto/hold?ref=v0.6.2#490c0ae6451784b5152ae2f3fa5a4295ffd9230e",
+            .hash = "hold-0.6.2-jtBieiS_DQABs9OShthP_dRNW2JVXtwQ4mHPEhxypg3o",
         },
 
         .almanac = .{
