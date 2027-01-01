@@ -35,12 +35,17 @@ pub const Points = struct {
     parked: u32 = 0,
 };
 
-/// The caller's `Io` with every `checkCancel` counted, stopping at
-/// `Points.stop_at`.
+/// The caller's `Io` with every `checkCancel` a cancel can reach counted,
+/// stopping at `Points.stop_at`.
 pub const Counter = shakedown.Layer(Points, .{ .checkCancel = checkCancel });
 
 fn checkCancel(userdata: ?*anyopaque) Io.Cancelable!void {
     const l = Counter.of(userdata);
+    // Under cancel protection this is no point: no cancel is told there, so
+    // what cleans up is not running on, and a stop there would never end.
+    const protection = l.base.swapCancelProtection(.blocked);
+    _ = l.base.swapCancelProtection(protection);
+    if (protection == .blocked) return l.base.checkCancel();
     const n = l.state.seen.fetchAdd(1, .monotonic) + 1;
     if (l.state.stop_at != 0 and n > l.state.stop_at) _ = l.state.after_stop.fetchAdd(1, .monotonic);
     if (n != l.state.stop_at) return l.base.vtable.checkCancel(l.base.userdata);

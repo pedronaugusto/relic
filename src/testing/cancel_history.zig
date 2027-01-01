@@ -10,6 +10,7 @@ const testing = std.testing;
 const cancel = @import("cancel.zig");
 const testgit = @import("git.zig");
 const testremote = @import("remote.zig");
+const fs_mod = @import("../fs/fs.zig");
 const hash = @import("../hash/hash.zig");
 const object = @import("../object/object.zig");
 const repo_mod = @import("../repo/repo.zig");
@@ -95,13 +96,17 @@ const Run = struct {
         return n;
     }
 
-    /// bisect's next step between `v0` and `main`, which checks nothing out:
-    /// the search alone.
+    /// bisect's next step between `v0` and `main`: the search alone where it
+    /// was started with `--no-checkout`, else the commit checked out too.
     fn bisected(io: Io, r: *const Run) !void {
         var repo = try open(io, r);
         defer repo.deinit(io);
         var report = try bisect.nextStep(testing.allocator, io, &repo, .{ .who = who, .grants = .none });
         report.deinit();
+    }
+
+    fn backdateIndex(r: *const Run) !void {
+        try fs_mod.setTimestamps(testing.io, r.repo.dir, ".git/index", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
     }
 
     fn run(r: *const Run, io: Io) !void {
@@ -143,6 +148,20 @@ const Run = struct {
         // In the walk, in the distance, then in the weights.
         for ([_]u64{ bisect_points / 4, bisect_points - length - length / 2, bisect_points - length / 2 }) |at| {
             try cancel.expectCanceled(io, at, 0, bisected, .{r});
+        }
+        try r.repo.exec(testing.io, &.{ "bisect", "reset" });
+
+        // With the commit checked out, over an index older than its files,
+        // as one written in their second is to git: its write looks at every
+        // file. Canceled there, the lock it holds is given up and no more.
+        try r.repo.exec(testing.io, &.{ "bisect", "start", "main", "v0" });
+        try backdateIndex(r);
+        const written = try pointsOf(io, bisected, .{r});
+        try testing.expect(written > bisect_points + length);
+        for ([_]u64{ written - length, written - length / 2 }) |at| {
+            try backdateIndex(r);
+            try cancel.expectCanceled(io, at, 0, bisected, .{r});
+            try testing.expectError(error.FileNotFound, r.repo.dir.access(testing.io, ".git/index.lock", .{}));
         }
     }
 
