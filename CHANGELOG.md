@@ -29,7 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Pins uplink 0.19.0; developed on preflight 0.29.0.
+- Pins airlock 0.11.1 and uplink 0.19.0; developed on preflight 0.29.0.
 - In a program that runs relic on a `reactor.Runtime`, each sync of a file or a directory is made on the runtime's `sync` lane: the task waits for the disk, and the worker goes on with its other tasks. With any other `Io` a sync is made on the calling thread, as before. There is nothing to set.
 
 ### Fixed

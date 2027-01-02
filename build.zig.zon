@@ -29,8 +29,8 @@
         },
 
         .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.11.0#5d936f8b090b518b29121425685200e001e3a375",
-            .hash = "airlock-0.11.0-rfvu6O4FDwC4anKvjtU_cpP8ENCdwzObOlSGTHgitWci",
+            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.11.1#5a27289680d2df7b20a3b8769f5c238e37e657a2",
+            .hash = "airlock-0.11.1-rfvu6HFFDwCgF2Mxjwt62yG2i-V3x4SusLmIdhlmdP3-",
         },
 
         .warp = .{
