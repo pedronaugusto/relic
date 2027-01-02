@@ -101,9 +101,15 @@ fn expectSameMerge(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8
 /// `expectSameMerge`, with the commits `ours` and `theirs` name already
 /// read from git: a history merged several ways asks once.
 fn expectSameMergeOf(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const u8, theirs: []const u8, tips: [2]Oid, options: ort.Options) !void {
-    var git = try repo.capture(io, &.{ "merge-tree", "--write-tree", "-z", "--messages", ours, theirs });
-    defer git.deinit(gpa);
+    const git = try repo.runToEnd(io, &.{ "merge-tree", "--write-tree", "-z", "--messages", ours, theirs });
+    defer gpa.free(git.stdout);
+    defer gpa.free(git.stderr);
     const expected = git.stdout;
+    // On a few histories an assertion stops git's merge before it writes a
+    // tree, and it prints none. There the merge has to stop too, on the
+    // same checks. Git exits 1 on a merge with conflicts, and prints its tree.
+    const stopped = expected.len == 0;
+    try if (stopped) testgit.expectStopped(git.term, git.stderr) else testgit.expectEnd(git.term, git.stderr, &.{ 0, 1 });
 
     const git_dir = try repo.gitDir(io);
     defer git_dir.close(io);
@@ -113,9 +119,7 @@ fn expectSameMergeOf(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const 
     opts.labels.ours = ours;
     opts.labels.theirs = theirs;
     const merged = ort.commits(gpa, io, &db, .{ .ours = tips[0], .theirs = tips[1], .bases = null }, opts);
-    // On a few histories git's merge fails before it writes a tree, and
-    // prints none. There the merge has to stop too, on the same checks.
-    if (expected.len == 0 and git.code > 1) {
+    if (stopped) {
         if (merged) |r| {
             var result = r;
             result.deinit();
@@ -139,8 +143,8 @@ fn expectSameMergeOf(gpa: Allocator, io: Io, repo: *testgit.Repo, ours: []const 
         return error.TestExpectedEqual;
     } // git exits 1 on an unclean merge, whether or not a path is left
     // conflicted: a directory rename split conflicts with none.
-    if ((git.code == 0) != result.isClean()) {
-        std.debug.print("merge of {s} and {s}: git exited {d}, ours clean is {}\n", .{ ours, theirs, git.code, result.isClean() });
+    if ((git.term.exited == 0) != result.isClean()) {
+        std.debug.print("merge of {s} and {s}: git ended {any}, ours clean is {}\n", .{ ours, theirs, git.term, result.isClean() });
         return error.TestExpectedEqual;
     }
 }
@@ -421,10 +425,11 @@ test "a rename both ways that a directory rename lands on a directory stops wher
     try commitAll(io, &repo, "topic");
 
     // Merged into topic, git's merge fails without a tree, and so does this.
-    var git = try repo.capture(io, &.{ "merge-tree", "--write-tree", "topic", "main" });
-    defer git.deinit(gpa);
+    const git = try repo.runToEnd(io, &.{ "merge-tree", "--write-tree", "topic", "main" });
+    defer gpa.free(git.stdout);
+    defer gpa.free(git.stderr);
+    try testgit.expectStopped(git.term, git.stderr);
     try std.testing.expectEqualStrings("", git.stdout);
-    try std.testing.expect(git.code > 1);
     try expectSameMerge(gpa, io, &repo, "topic", "main", .{});
     // Merged into main the file is on the other side, and both finish.
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
@@ -454,10 +459,11 @@ test "a rename a directory rename lands on a directory, whose source is also mov
     try repo.exec(io, &.{ "mv", "src", "moved1" });
     try commitAll(io, &repo, "topic");
 
-    var git = try repo.capture(io, &.{ "merge-tree", "--write-tree", "main", "topic" });
-    defer git.deinit(gpa);
+    const git = try repo.runToEnd(io, &.{ "merge-tree", "--write-tree", "main", "topic" });
+    defer gpa.free(git.stdout);
+    defer gpa.free(git.stderr);
+    try testgit.expectStopped(git.term, git.stderr);
     try std.testing.expectEqualStrings("", git.stdout);
-    try std.testing.expect(git.code > 1);
     try expectSameMerge(gpa, io, &repo, "main", "topic", .{});
     try expectSameMerge(gpa, io, &repo, "topic", "main", .{});
 }

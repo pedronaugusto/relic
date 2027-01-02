@@ -1485,8 +1485,9 @@ test "merge.log lists the merged commits as git's fmt-merge-msg does" {
     }.inFormat);
 }
 
-/// Settings git's merge dies on, given as values or as bare names in the config file.
-const DyingSetting = struct { settings: []const [2][]const u8, bare: ?[]const u8 = null, err: anyerror };
+/// Settings git's merge dies on, given as values or as bare names in the config file. `asserted` is one
+/// git reads and then stops at by an assertion: SIGABRT where there are signals, a code of its own on Windows.
+const DyingSetting = struct { settings: []const [2][]const u8, bare: ?[]const u8 = null, asserted: bool = false, err: anyerror };
 
 /// Each of `cases` against git's, each in a pair of its own. A pair is several
 /// processes of git's, slow to start on macOS and Windows, so a test holds a few.
@@ -1509,10 +1510,11 @@ fn expectMergesRefused(cases: []const DyingSetting) !void {
             }
         }
         pair.git.report_failures = false;
-        var theirs = try pair.git.capture(io, &.{ "merge", "--no-edit", "a" });
-        defer theirs.deinit(gpa);
-        errdefer std.debug.print("git {d}: {s}\n", .{ theirs.code, theirs.stderr });
-        try std.testing.expect(theirs.code != 0);
+        const theirs = try pair.git.runToEnd(io, &.{ "merge", "--no-edit", "a" });
+        defer gpa.free(theirs.stdout);
+        defer gpa.free(theirs.stderr);
+        errdefer std.debug.print("git {any}: {s}\n", .{ theirs.term, theirs.stderr });
+        try if (case.asserted) testgit.expectStopped(theirs.term, theirs.stderr) else testgit.expectRefusal(theirs.term, theirs.stderr);
         {
             var repo = try pair.open(io);
             defer repo.deinit(io);
@@ -1540,7 +1542,7 @@ test "a merge setting git dies on refuses every merge: merge.verbosity and the r
         .{ .settings = &.{}, .bare = "verbosity", .err = error.InvalidMergeSetting },
         .{ .settings = &.{.{ "merge.renamelimit", "x" }}, .err = error.InvalidMergeSetting },
         .{ .settings = &.{}, .bare = "renamelimit", .err = error.InvalidMergeSetting },
-        .{ .settings = &.{.{ "merge.renamelimit", "-2" }}, .err = error.InvalidMergeSetting },
+        .{ .settings = &.{.{ "merge.renamelimit", "-2" }}, .asserted = true, .err = error.InvalidMergeSetting },
         .{ .settings = &.{.{ "diff.renamelimit", "3000000000" }}, .err = error.InvalidMergeSetting },
     });
 }

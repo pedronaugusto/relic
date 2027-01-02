@@ -1128,6 +1128,16 @@ pub fn expectRefusal(term: conduit.Child.Term, stderr: []const u8) error{GitFail
     return gitFailed(term, stderr);
 }
 
+/// `expectRefusal` for a git that an assertion of its own may stop: SIGABRT ends it where there are
+/// signals, an exit of its own where there are none. Any other signal is git's failure.
+pub fn expectStopped(term: conduit.Child.Term, stderr: []const u8) error{GitFailed}!void {
+    switch (term) {
+        .signal => |signal| if (signal == .ABRT) return,
+        else => {},
+    }
+    return expectRefusal(term, stderr);
+}
+
 fn gitFailed(term: conduit.Child.Term, stderr: []const u8) error{GitFailed} {
     std.debug.print("git failed ({any}), where the test expects another end of it. It said:\n{s}\n", .{ term, stderr });
     return error.GitFailed;
