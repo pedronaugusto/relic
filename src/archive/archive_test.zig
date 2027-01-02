@@ -531,7 +531,8 @@ test "a tar filter's command reads the tar as it is made, and one that stops rea
     defer gpa.free(theirs.stderr);
     switch (theirs.term) {
         .exited => |code| try std.testing.expect(code != 0),
-        .signal => |signal| try expect.equal(.PIPE, signal),
+        // Windows has no such signal to name.
+        .signal => |signal| if (builtin.target.os.tag == .windows) return error.TestUnexpectedResult else try expect.equal(.PIPE, signal),
         else => return error.TestUnexpectedResult,
     }
     var short: Io.Writer.Allocating = .init(gpa);
