@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.35.0] - 2027-01-02
+
 ### Breaking
 
 - `repo.pathspec.Pathspec.matches`, `repo.pathspec.Pathspec.matchesEntry`, `repo.pathspec.Pathspec.how` and `repo.pathspec.Pathspec.howSeen` take an `Io` first and can fail, with `repo.pathspec.MatchError`: an `attr:` item reads files. Migration: `try paths.matches(io, path)`. Without an `attr:` item none of them fails.
@@ -29,8 +31,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Pins airlock 0.11.1, hold 0.6.3, strand 0.21.1 and uplink 0.19.1; developed on preflight 0.29.0.
 - In a program that runs relic on a `reactor.Runtime`, each sync of a file or a directory is made on the runtime's `sync` lane: the task waits for the disk, and the worker goes on with its other tasks. With any other `Io` a sync is made on the calling thread, as before. There is nothing to set.
+- Pins airlock 0.11.1, hold 0.6.3, strand 0.21.1 and uplink 0.19.1; developed on preflight 0.29.0.
 
 ### Fixed
 
@@ -3090,7 +3092,8 @@ Decisions worth knowing before reading the source:
 - **`working-tree-encoding` and a required filter are refusals, with the
   value.** Passing the bytes through would write a blob git would not write.
 
-[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.34.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/relic/compare/v0.35.0...HEAD
+[0.35.0]: https://github.com/pedronaugusto/relic/compare/v0.34.0...v0.35.0
 [0.34.0]: https://github.com/pedronaugusto/relic/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/pedronaugusto/relic/compare/v0.32.1...v0.33.0
 [0.32.1]: https://github.com/pedronaugusto/relic/compare/v0.32.0...v0.32.1
