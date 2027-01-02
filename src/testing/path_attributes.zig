@@ -113,11 +113,18 @@ test "an attr: pathspec is read and refused as git ls-files does, and names what
                 continue;
             };
             defer parsed.deinit();
-            try testing.expectEqual(0, told.code);
             var ours: std.ArrayList(u8) = .empty;
             defer ours.deinit(gpa);
-            for (index.entries.items) |entry| if (try parsed.matchesEntry(io, entry.path, entry.mode == .gitlink)) try ours.print(gpa, "{s}\n", .{entry.path});
-            try testing.expectEqualStrings(told.stdout, ours.items);
+            const missing = for (index.entries.items) |entry| {
+                const is_named = parsed.matchesEntry(io, entry.path, entry.mode == .gitlink) catch |err| switch (err) {
+                    // The mode of a file that is gone is asked, and git ends there.
+                    error.PathspecFileMissing => break true,
+                    else => return err,
+                };
+                if (is_named) try ours.print(gpa, "{s}\n", .{entry.path});
+            } else false;
+            try testing.expectEqual(@as(u8, if (missing) 128 else 0), told.code);
+            if (!missing) try testing.expectEqualStrings(told.stdout, ours.items);
         }
     }
 }

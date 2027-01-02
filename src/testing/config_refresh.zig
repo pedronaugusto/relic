@@ -268,7 +268,10 @@ test "includeIf hasconfig:remote.*.url: holds for the URLs of every file, as it 
     // A file an includeIf brings in may not set a URL itself: git refuses
     // the whole read, and so does this.
     try home_tmp.dir.writeFile(io, .{ .sub_path = ".gitconfig-main", .data = "[remote \"sneaky\"]\n\turl = https://elsewhere.org/x\n" });
-    try testing.expect(try gitWithHome(gpa, io, proj, home, &.{ "config", "--get", "test.work" }) == null);
+    const refused = try runWithHome(gpa, io, proj, home, &.{ "config", "--get", "test.work" });
+    defer gpa.free(refused.stderr);
+    defer gpa.free(refused.stdout);
+    try testgit.expectEnd(refused.term, refused.stderr, &.{128});
     try expect.failure(error.RemoteUrlInConditionalInclude, repo.refreshConfig(io, .{}));
 }
 
@@ -380,6 +383,17 @@ test "an includeIf's gitdir: names a repository by the link it was reached throu
 /// `null` when it exits 1, which is what `git config --get` does for a name
 /// that is not set.
 fn gitWithHome(gpa: std.mem.Allocator, io: Io, cwd: Io.Dir, home: []const u8, args: []const []const u8) !?[]u8 {
+    const result = try runWithHome(gpa, io, cwd, home, args);
+    defer gpa.free(result.stderr);
+    defer gpa.free(result.stdout);
+    try testgit.expectEnd(result.term, result.stderr, &.{ 0, 1 });
+    if (result.term.exited != 0) return null;
+    const value = try gpa.dupe(u8, std.mem.trimEnd(u8, result.stdout, "\n"));
+    return value;
+}
+
+/// `gitWithHome`, however git ends; both streams are the caller's.
+fn runWithHome(gpa: std.mem.Allocator, io: Io, cwd: Io.Dir, home: []const u8, args: []const []const u8) !testgit.RunResult {
     var environ: std.process.Environ.Map = .init(gpa);
     defer environ.deinit();
     const path = try testgit.searchPath(gpa);
@@ -390,13 +404,7 @@ fn gitWithHome(gpa: std.mem.Allocator, io: Io, cwd: Io.Dir, home: []const u8, ar
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{ testgit.program(), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false" });
     try argv.appendSlice(gpa, args);
-    const result = try testgit.run(gpa, io, .{ .argv = argv.items, .cwd = .{ .dir = cwd }, .environ_map = &environ });
-    defer gpa.free(result.stderr);
-    defer gpa.free(result.stdout);
-    try testgit.expectEnd(result.term, result.stderr, &.{ 0, 1 });
-    if (result.term.exited != 0) return null;
-    const value = try gpa.dupe(u8, std.mem.trimEnd(u8, result.stdout, "\n"));
-    return value;
+    return testgit.run(gpa, io, .{ .argv = argv.items, .cwd = .{ .dir = cwd }, .environ_map = &environ });
 }
 
 /// Every `test.*` value git reads in `proj` against what the repository

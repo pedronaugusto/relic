@@ -382,9 +382,10 @@ test "names that are not ASCII or no UTF-8, links that hold a NUL and a time pas
     const head = try oidOf(gpa, io, &git, "HEAD");
     try compare(gpa, io, &git, &repo, &.{"HEAD"}, head, .{ .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", "HEAD" }, head, .{ .format = .zip, .level = 0, .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
-    // Past what 31 bits hold, and past 32, of which a zip's entry keeps the low ones.
+    // Past what 31 bits hold, and past 32, of which a zip's entry keeps the low ones. With its zone the
+    // time is read as it stands: without one git reads a year past 2099 as the time now.
     inline for (.{ 4_000_000_000, 5_000_000_000 }) |seconds| {
-        const at = std.fmt.comptimePrint("--mtime=@{d}", .{seconds});
+        const at = std.fmt.comptimePrint("--mtime=@{d} +0000", .{seconds});
         try compare(gpa, io, &git, &repo, &.{ "--format=zip", "-0", at, "HEAD" }, head, .{ .format = .zip, .level = 0, .mtime = @import("../text.zig").date.timestamp(seconds), .grants = .{ .programs = null, .hooks = null, .filters = .configured } });
     }
 }
@@ -523,9 +524,16 @@ test "a tar filter's command reads the tar as it is made, and one that stops rea
     try std.testing.expect(out.fullCount() > blob.len);
     try std.testing.expect(counting.peak_bytes < blob.len / 4);
 
-    var theirs = try git.capture(io, &.{ "archive", "--format=short", "HEAD" });
-    defer theirs.deinit(gpa);
-    try std.testing.expect(theirs.code != 0);
+    // git writes on to the command that has gone: the signal for that ends
+    // it, and where there is none its write fails.
+    const theirs = try git.runToEnd(io, &.{ "archive", "--format=short", "HEAD" });
+    defer gpa.free(theirs.stdout);
+    defer gpa.free(theirs.stderr);
+    switch (theirs.term) {
+        .exited => |code| try std.testing.expect(code != 0),
+        .signal => |signal| try expect.equal(.PIPE, signal),
+        else => return error.TestUnexpectedResult,
+    }
     var short: Io.Writer.Allocating = .init(gpa);
     defer short.deinit();
     try expect.failure(error.FilterFailed, archive_mod.archive(gpa, io, &short.writer, .{ .repo = &repo, .treeish = head }, .{ .format = .{ .filtered = "short" }, .grants = grants }));

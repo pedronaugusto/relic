@@ -410,6 +410,23 @@ pub const Repo = struct {
     /// (`Captured.expectEnd`). A git that a signal ended has answered
     /// nothing, and is `error.GitFailed`.
     pub fn capture(r: *Repo, io: Io, args: []const []const u8) !Captured {
+        const result = try r.runToEnd(io, args);
+        const code: u8 = switch (result.term) {
+            .exited => |c| @truncate(c),
+            else => {
+                defer r.gpa.free(result.stdout);
+                defer r.gpa.free(result.stderr);
+                return gitFailed(result.term, result.stderr);
+            },
+        };
+        return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr };
+    }
+
+    /// `capture` for a git that a signal may end, as a write to a program
+    /// that stopped reading ends it where there are signals: how it ended,
+    /// and both streams, the caller's to free with the repository's
+    /// allocator.
+    pub fn runToEnd(r: *Repo, io: Io, args: []const []const u8) !RunResult {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(r.gpa);
         try argv.append(r.gpa, program());
@@ -421,20 +438,11 @@ pub const Repo = struct {
             own = try isolatedEnviron(r.gpa, no_home);
             break :blk &own.?;
         };
-        const result = try harness.run(r.gpa, io, .{
+        return harness.run(r.gpa, io, .{
             .argv = argv.items,
             .cwd = .{ .dir = r.dir },
             .environ_map = environ_map,
         });
-        const code: u8 = switch (result.term) {
-            .exited => |c| @truncate(c),
-            else => {
-                defer r.gpa.free(result.stdout);
-                defer r.gpa.free(result.stderr);
-                return gitFailed(result.term, result.stderr);
-            },
-        };
-        return .{ .code = code, .stdout = result.stdout, .stderr = result.stderr };
     }
 
     /// Writes `edits` into the repository's own configuration with relic's
@@ -1100,8 +1108,6 @@ pub const RunOptions = struct {
     environ_map: ?*const Environ.Map,
 };
 
-/// How a program `run` started ended, and what it wrote, both the caller's
-/// to free with the allocator `run` was given.
 /// That git ended as the test expects it to: by an exit of its own, with one
 /// of `codes`. Any other end is git's failure and not a difference of relic's:
 /// the test says so, with git's words, before it compares what git printed.
@@ -1127,6 +1133,8 @@ fn gitFailed(term: conduit.Child.Term, stderr: []const u8) error{GitFailed} {
     return error.GitFailed;
 }
 
+/// How a program `run` started ended, and what it wrote, both the caller's
+/// to free with the allocator `run` was given.
 pub const RunResult = struct {
     term: conduit.Child.Term,
     stdout: []u8,
