@@ -23,8 +23,8 @@
         },
 
         .uplink = .{
-            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.19.0#bd0dd7128d7322ad46407aa33a7724542845bdd8",
-            .hash = "uplink-0.19.0-0eVSJpcRRQDeHgQXfpNh5AzgzrNziafRsaLfhdSYjfcR",
+            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.19.1#f6043d6fa29aa78f82ecda82c27a1af7746bc06d",
+            .hash = "uplink-0.19.1-0eVSJvURRQDsp4Zv7IwoKS9P_1WrSEJMXRQwP0OBVc2p",
             .lazy = true,
         },
 
@@ -39,8 +39,8 @@
         },
 
         .hold = .{
-            .url = "git+https://github.com/pedronaugusto/hold?ref=v0.6.2#490c0ae6451784b5152ae2f3fa5a4295ffd9230e",
-            .hash = "hold-0.6.2-jtBieiS_DQABs9OShthP_dRNW2JVXtwQ4mHPEhxypg3o",
+            .url = "git+https://github.com/pedronaugusto/hold?ref=v0.6.3#2ae514b7b802c29855348c5712594d513b57b5d4",
+            .hash = "hold-0.6.3-jtBietW2DQDNBl-yyxacoUI5icPPdagxCiJU7jmP0Hn9",
         },
 
         .almanac = .{
@@ -56,8 +56,8 @@
         },
 
         .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.21.0#393de4959c5c2912c0ddfaac747ce3fc29ba1707",
-            .hash = "strand-0.21.0-8LNWVtVNOQAVTcC7LzpY3LFi6-t6yUdBaunp2BRGi3oF",
+            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.21.1#6b7dcc808041c7d5a88846b787b88b32edeb9124",
+            .hash = "strand-0.21.1-8LNWVn9OOQAUdQ0RuYJjhPZhbp1UxXNFAOkC_R1SQ-rS",
             .lazy = true,
         },
         .xenoglyph = .{
