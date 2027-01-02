@@ -23,8 +23,8 @@
         },
 
         .uplink = .{
-            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.18.0#dfd801d465ab762e6740fbedb57b539690df4603",
-            .hash = "uplink-0.18.0-0eVSJmphQwBejamIimWDsaGgdSY9C12ZzE-fdvMt0WoJ",
+            .url = "git+https://github.com/pedronaugusto/uplink?ref=v0.19.0#bd0dd7128d7322ad46407aa33a7724542845bdd8",
+            .hash = "uplink-0.19.0-0eVSJpcRRQDeHgQXfpNh5AzgzrNziafRsaLfhdSYjfcR",
             .lazy = true,
         },
 
@@ -34,8 +34,8 @@
         },
 
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.8.0#7aaeb5c8c4f82403d979364047096488cfb7a12e",
-            .hash = "warp-0.8.0-JASxFUo7OwCUVNwBbaF5IUVum2Gi7jtHsDWCp_WlsvLs",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.8.1#5ed9944b3d400c61dca22f0198ad5176f9e9cecd",
+            .hash = "warp-0.8.1-JASxFXN6OwDhnlJKrcQnIwAlOpHU4pAedsdvestjQl_Z",
         },
 
         .hold = .{
@@ -61,8 +61,8 @@
             .lazy = true,
         },
         .xenoglyph = .{
-            .url = "git+https://github.com/pedronaugusto/xenoglyph?ref=v0.8.0#ef8dc1ac9a61036fde8352eb0d261eaff96207b4",
-            .hash = "xenoglyph-0.8.0-YKXZlXT1VwDuXe5tjtdUL3Y4Dlz1nGPAZUOIAwZXDd6K",
+            .url = "git+https://github.com/pedronaugusto/xenoglyph?ref=v0.8.1#4f85ec1218b10d61af708e5c86dbb5e4f83458de",
+            .hash = "xenoglyph-0.8.1-YKXZlVhadgDexM9vEbTJoY3TB2A2YiiAXWdUL87KzvuE",
         },
 
         .reactor = .{
@@ -102,8 +102,8 @@
     },
     .tools = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.28.1#33f5b90fee310441ec88ee654b5074f76d8b14ad",
-            .hash = "preflight-0.28.1-LX1Zwnz7SwCjm9fUlSsgExoFMLZKirYMukAoWeVVS1C-",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.29.0#a6ad9bdcf238241566299a30899a04a6f658af6c",
+            .hash = "preflight-0.29.0-LX1ZwgfPTgABSX_uFSJH1WlEbDAbLwmFjhe2DIwdNbBp",
         },
     },
 }

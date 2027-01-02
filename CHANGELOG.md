@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `archive.Error` gains `PrefixHoldsNul`, for an `archive.Options.prefix` that holds a NUL, which was written into the names. Migration: add the name to a switch without an `else`.
 - `relic_lfs.transfer.writeBatchRequest` takes an arena before the writer and a `relic_lfs.transfer.BatchRequestOptions` last, and can fail with `OutOfMemory`. Migration: pass the arena the request is made in, and `.{ .ref = ref }` for the ref.
 - `relic_lfs.locks.writeLockAnswer`, `relic_lfs.locks.writeListPage`, `relic_lfs.locks.writeVerifyPage` and `relic_lfs.locks.writeLockList`, take an arena before the writer, and can fail with `OutOfMemory`; `relic_lfs.locks.WriteAnswerError` gains it. Migration: pass the arena the answer is made in.
+- relic is on uplink 0.19: a program that uses it beside relic moves to it. Migration: pin the same in its manifest.
 
 ### Added
 
@@ -28,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Pins uplink 0.19.0, warp 0.8.1 and xenoglyph 0.8.1; developed on preflight 0.29.0.
 - In a program that runs relic on a `reactor.Runtime`, each sync of a file or a directory is made on the runtime's `sync` lane: the task waits for the disk, and the worker goes on with its other tasks. With any other `Io` a sync is made on the calling thread, as before. There is nothing to set.
 
 ### Fixed
